@@ -1,0 +1,89 @@
+"""Job and Pod state as the reconcile loop needs it, decoupled from the client objects."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+
+
+@dataclass(frozen=True)
+class JobState:
+    name: str
+    uid: str
+    failed_reason: str | None = None  # e.g. "DeadlineExceeded", "BackoffLimitExceeded"
+    succeeded: bool = False
+
+
+@dataclass(frozen=True)
+class PodState:
+    name: str
+    phase: str  # Pending, Running, Succeeded, Failed, Unknown
+    started: bool = False
+    terminated: bool = False
+    exit_code: int | None = None
+    termination_message: str | None = None
+    terminated_reason: str | None = None  # e.g. "Error", "OOMKilled"
+    waiting_reason: str | None = None  # e.g. "ImagePullBackOff", "CreateContainerConfigError"
+
+
+@dataclass(frozen=True)
+class LogLine:
+    at: datetime
+    text: str
+
+
+def job_state_from(obj) -> JobState:
+    failed_reason = None
+    succeeded = False
+    for cond in (obj.status.conditions or []) if obj.status else []:
+        if cond.status != "True":
+            continue
+        if cond.type == "Failed":
+            failed_reason = cond.reason or "Failed"
+        elif cond.type == "Complete":
+            succeeded = True
+    return JobState(name=obj.metadata.name, uid=obj.metadata.uid, failed_reason=failed_reason,
+                    succeeded=succeeded)
+
+
+def pod_state_from(obj, container: str) -> PodState:
+    status = obj.status
+    for cs in status.container_statuses or []:
+        if cs.name != container:
+            continue
+        state = cs.state
+        if state and state.terminated:
+            t = state.terminated
+            return PodState(
+                name=obj.metadata.name, phase=status.phase, started=True, terminated=True,
+                exit_code=t.exit_code, termination_message=t.message, terminated_reason=t.reason,
+            )
+        if state and state.running:
+            return PodState(name=obj.metadata.name, phase=status.phase, started=True)
+        if state and state.waiting:
+            return PodState(name=obj.metadata.name, phase=status.phase, waiting_reason=state.waiting.reason)
+    return PodState(name=obj.metadata.name, phase=status.phase or "Pending")
+
+
+def parse_log(raw: str) -> list[LogLine]:
+    """Parse `kubectl logs --timestamps` style output: `<RFC3339Nano> <text>` per line."""
+    lines = []
+    for row in raw.splitlines():
+        stamp, _, text = row.partition(" ")
+        try:
+            at = _parse_rfc3339(stamp)
+        except ValueError:
+            continue
+        lines.append(LogLine(at=at, text=text))
+    return lines
+
+
+def _parse_rfc3339(stamp: str) -> datetime:
+    # Kubernetes uses nanoseconds; Python keeps microseconds.
+    if stamp.endswith("Z"):
+        stamp = stamp[:-1] + "+00:00"
+    main, _, rest = stamp.partition(".")
+    if rest:
+        frac, sign, tz = rest.partition("+") if "+" in rest else rest.partition("-")
+        stamp = f"{main}.{frac[:6].ljust(6, '0')}{sign}{tz}"
+    return datetime.fromisoformat(stamp)

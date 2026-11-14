@@ -1,0 +1,184 @@
+"""Thin async wrapper around the official Kubernetes client.
+
+The client is synchronous; every call runs in a worker thread. The reconcile loop only talks
+to this class, so tests can replace it with an in-memory fake.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+from datetime import datetime
+from functools import partial
+
+from kubernetes import client, config
+from kubernetes.client.rest import ApiException
+
+from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, CONTAINER, LABEL_TASK
+from taskpod.k8s.watch import JobState, LogLine, PodState, job_state_from, parse_log, pod_state_from
+
+
+@dataclass(frozen=True)
+class SecretInfo:
+    name: str
+    task_id: str | None
+    created: datetime
+    annotations: dict[str, str]
+
+
+def load_config() -> None:
+    try:
+        config.load_incluster_config()
+    except config.ConfigException:
+        config.load_kube_config()
+
+
+class Cluster:
+    def __init__(self, sandbox_namespace: str, system_namespace: str):
+        self.sandbox_ns = sandbox_namespace
+        self.system_ns = system_namespace
+        self._core = client.CoreV1Api()
+        self._batch = client.BatchV1Api()
+        self._node = client.NodeV1Api()
+
+    async def _call(self, fn, *args, **kwargs):
+        return await asyncio.to_thread(partial(fn, *args, **kwargs))
+
+    # Per-task Secrets and Jobs, sandbox namespace
+
+    async def create_secret(self, manifest: dict) -> None:
+        try:
+            await self._call(self._core.create_namespaced_secret, self.sandbox_ns, manifest)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+
+    async def create_job(self, manifest: dict) -> None:
+        try:
+            await self._call(self._batch.create_namespaced_job, self.sandbox_ns, manifest)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+
+    async def set_secret_owner(self, secret_name: str, job: JobState) -> None:
+        owner = {"apiVersion": "batch/v1", "kind": "Job", "name": job.name, "uid": job.uid}
+        await self._call(
+            self._core.patch_namespaced_secret, secret_name, self.sandbox_ns,
+            {"metadata": {"ownerReferences": [owner]}},
+        )
+
+    async def update_git_token(self, secret_name: str, token: str, minted_at: str) -> None:
+        body = {
+            "metadata": {"annotations": {ANNOTATION_GIT_TOKEN_MINTED: minted_at}},
+            "data": {"git-token": base64.b64encode(token.encode()).decode()},
+        }
+        await self._call(self._core.patch_namespaced_secret, secret_name, self.sandbox_ns, body)
+
+    async def get_job(self, name: str) -> JobState | None:
+        try:
+            obj = await self._call(self._batch.read_namespaced_job, name, self.sandbox_ns)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return job_state_from(obj)
+
+    async def get_pod(self, job_name: str) -> PodState | None:
+        pods = await self._call(
+            self._core.list_namespaced_pod, self.sandbox_ns, label_selector=f"job-name={job_name}"
+        )
+        if not pods.items:
+            return None
+        newest = max(pods.items, key=lambda p: p.metadata.creation_timestamp)
+        return pod_state_from(newest, CONTAINER)
+
+    async def pod_logs(self, pod_name: str) -> list[LogLine]:
+        try:
+            raw = await self._call(
+                self._core.read_namespaced_pod_log, pod_name, self.sandbox_ns,
+                container=CONTAINER, timestamps=True,
+            )
+        except ApiException as exc:
+            if exc.status in (400, 404):  # container not started yet, or pod gone
+                return []
+            raise
+        return parse_log(raw)
+
+    async def delete_job(self, name: str) -> None:
+        try:
+            await self._call(
+                self._batch.delete_namespaced_job, name, self.sandbox_ns,
+                propagation_policy="Foreground",
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    async def delete_secret(self, name: str) -> None:
+        try:
+            await self._call(self._core.delete_namespaced_secret, name, self.sandbox_ns)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    async def list_task_jobs(self) -> list[tuple[str, str]]:
+        jobs = await self._call(self._batch.list_namespaced_job, self.sandbox_ns, label_selector=LABEL_TASK)
+        return [(j.metadata.name, j.metadata.labels[LABEL_TASK]) for j in jobs.items]
+
+    async def list_task_secrets(self) -> list[SecretInfo]:
+        secrets = await self._call(
+            self._core.list_namespaced_secret, self.sandbox_ns, label_selector=LABEL_TASK
+        )
+        return [
+            SecretInfo(
+                name=s.metadata.name,
+                task_id=(s.metadata.labels or {}).get(LABEL_TASK),
+                created=s.metadata.creation_timestamp,
+                annotations=s.metadata.annotations or {},
+            )
+            for s in secrets.items
+        ]
+
+    async def get_secret_annotations(self, name: str) -> dict[str, str] | None:
+        try:
+            s = await self._call(self._core.read_namespaced_secret, name, self.sandbox_ns)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return s.metadata.annotations or {}
+
+    # User token Secrets, system namespace
+
+    async def read_user_secret(self, name: str) -> str | None:
+        try:
+            s = await self._call(self._core.read_namespaced_secret, name, self.system_ns)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        value = (s.data or {}).get("token")
+        return base64.b64decode(value).decode() if value else None
+
+    async def write_user_secret(self, name: str, stored: str) -> None:
+        body = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": name, "namespace": self.system_ns,
+                         "labels": {"app.kubernetes.io/managed-by": "taskpod"}},
+            "type": "Opaque",
+            "stringData": {"token": stored},
+        }
+        try:
+            await self._call(self._core.create_namespaced_secret, self.system_ns, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+            await self._call(self._core.replace_namespaced_secret, name, self.system_ns, body)
+
+    # Isolation
+
+    async def runtime_classes(self) -> list[tuple[str, str]]:
+        items = await self._call(self._node.list_runtime_class)
+        return [(rc.metadata.name, rc.handler) for rc in items.items]
