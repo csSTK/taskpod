@@ -44,8 +44,12 @@ def test_max_turns_capture():
     assert map_result("max_turns.jsonl")[0] == "max_turns"
 
 
-def test_plan_limit_synthetic():
-    assert map_result("plan_limit.synthetic.jsonl")[0] == "plan_limit"
+def test_plan_limit_from_cli_source():
+    assert map_result("plan_limit.from-source.jsonl")[0] == "plan_limit"
+
+
+def test_transient_capacity_429_is_not_plan_limit():
+    assert map_result("capacity_429.from-source.jsonl")[0] == "error"
 
 
 def test_no_result_event_is_error(tmp_path):
@@ -198,9 +202,13 @@ def test_no_changes(sandbox):
 
 @needs_image
 def test_token_rejected(sandbox):
-    _, result = run_entrypoint(sandbox, "bad_token")
+    proc, result = run_entrypoint(sandbox, "bad_token")
     assert result["result"] == "token_rejected"
     assert remote_branches(sandbox) == ["main"]
+    # The raw final events are kept in the task log as a sample for the result mapping.
+    events = [line for line in proc.stdout.splitlines() if line.startswith("[taskpod] claude event: ")]
+    assert any('"api_error_status":401' in line and '"type":"result"' in line for line in events)
+    assert all('"type":"assistant"' not in line for line in events)
 
 
 @needs_image

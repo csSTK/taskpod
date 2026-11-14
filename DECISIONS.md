@@ -7,7 +7,8 @@ Newest milestone first.
 
 **Acceptance: all 9 M1 tests pass** (8 test functions in `tests/e2e/test_m1.py`, tests 1 and 2
 combined) on 2026-11-14. Setup: kind v0.33.0, Kubernetes v1.37.0, isolation `plain`, Claude Code
-2.1.311, GitHub App `taskpod-dev-csstk` on `csSTK/taskpod-e2e`. Runtime 8 min 17 s.
+2.1.311, GitHub App `taskpod-dev-csstk` on `csSTK/taskpod-e2e`. Runtime 8 min 17 s. Run again
+after the result-mapping change: 8 passed in 10 min 5 s.
 
 ### Verified against the real Claude Code CLI (2.1.311, 2026-11-14)
 
@@ -21,15 +22,32 @@ combined) on 2026-11-14. Setup: kind v0.33.0, Kubernetes v1.37.0, isolation `pla
   `result` event that has `is_error: true`, `api_error_status: 401` and
   `subtype: "success"`. The subtype alone is therefore not enough. The mapping uses
   `is_error` and `api_error_status`.
-- **Result mapping** (`runner/result.jq`), taken from the last `result` event:
-  `error_max_turns` → `max_turns`; not `is_error` → `ok`; 401/403 → `token_rejected`;
-  429, or a `rate_limit_event` with `status: "rejected"`, or "usage limit" in the text →
-  `plan_limit`; anything else → `error`. The captures are in `runner/tests/fixtures/`, with local
-  paths and account usage numbers removed.
-- **`plan_limit` is not confirmed yet.** No real limit hit was available.
-  `plan_limit.synthetic.jsonl` follows the shape of the real events (`rate_limit_event` was
-  seen in a successful run with `status: "allowed"`). Capture a real one when it happens and
-  replace the synthetic fixture.
+- **Result mapping** (`runner/result.jq`). When an API call fails, the CLI emits an assistant
+  message with `is_api_error_message: true` and an `error` field, which takes one of a fixed
+  set of values defined in the CLI. The real invalid-token capture has
+  `error: "authentication_failed"`. Mapping, in order:
+  - `error_max_turns` → `max_turns`
+  - not `is_error` → `ok`
+  - `authentication_failed` / `oauth_org_not_allowed` / `account_on_hold` → `token_rejected`
+  - non-transient `rate_limit` / `billing_error` → `plan_limit`
+  - any other `error` value → `error`
+  - fallbacks without that field: 401/403 → `token_rejected`; a rejected `rate_limit_event`
+    or usage-limit text → `plan_limit`
+
+  The real captures are in `runner/tests/fixtures/`, with local paths and account usage
+  numbers removed.
+- **`plan_limit`: confirmed from the CLI source, not from a real limit hit.** In CLI 2.1.311,
+  a 429 for a subscriber with rate limit info returns `error: "rate_limit"` with detail
+  `usage_limit_reached`. A 429 from temporary capacity also uses `rate_limit`, but is marked
+  transient; it maps to `error`, not `plan_limit`, so a busy API is not reported as the user's
+  plan limit. The two `*.from-source.jsonl` fixtures follow that code and the real event
+  shapes; they are not captures. The serialized name of the transient flag
+  (`apiErrorIsTransient` vs `api_error_is_transient`) is not confirmed, so both are checked.
+  Hitting a real limit on purpose would use up a user's plan, so it was not done.
+- **Failure samples are kept automatically.** On any result other than `ok`, the entrypoint
+  writes the final `result`, `rate_limit_event` and `api_retry` events (no message content)
+  to the task log as `[taskpod] claude event: …`. The first real limit hit therefore leaves its
+  exact output in `task_events`. Turn that into a fixture and drop the `from-source` one.
 - **Env var names.** `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and `DISABLE_AUTOUPDATER` were
   set on the captured runs without error. They are not yet checked against the settings
   reference page; the egress test in M3 will show whether other hosts are still contacted.

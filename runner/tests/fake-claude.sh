@@ -9,7 +9,7 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   noop)      cat /fixtures/ok.jsonl ;;
   bad_token) cat /fixtures/invalid_token.jsonl; exit 1 ;;
   max_turns) echo "half" >> README.md; cat /fixtures/max_turns.jsonl; exit 1 ;;
-  plan)      cat /fixtures/plan_limit.synthetic.jsonl; exit 1 ;;
+  plan)      cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
   crash)     echo "segfault-ish" >&2; exit 139 ;;
   long)      echo "x" >> README.md
              summary="$(for i in $(seq 1 3000); do printf 'é"\n'; done)"

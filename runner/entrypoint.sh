@@ -92,6 +92,12 @@ claude -p "$(cat "$TASK_PROMPT")" \
 IFS=$'\t' read -r CODE SUMMARY < <(jq -nR -r -f "$LIB_DIR/result.jq" < "$CLAUDE_LOG") || true
 CODE="${CODE:-error}"
 if [ "$CODE" != "ok" ]; then
+  # Keep the raw final events in the task log, so every failure leaves a real sample for
+  # the result mapping (DECISIONS.md: plan_limit). Only error and limit events, no content.
+  jq -R -c 'fromjson? | select(.type == "result" or .type == "rate_limit_event"
+             or (.type == "system" and .subtype == "api_retry"))
+            | del(.usage, .modelUsage, .model_usage_since_last_result, .subagent_stats, .permission_denials)' \
+    < "$CLAUDE_LOG" | tail -n 5 | sed 's/^/[taskpod] claude event: /' || true
   if [ "$CODE" = "error" ] && [ -s "$WORKDIR/claude.stderr" ]; then
     SUMMARY="${SUMMARY:-$(tail -c 1000 "$WORKDIR/claude.stderr")}"
   fi

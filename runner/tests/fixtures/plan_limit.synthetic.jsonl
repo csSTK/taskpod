@@ -1,3 +1,0 @@
-{"type":"system","subtype":"init","session_id":"00000000-0000-0000-0000-000000000000","model":"claude-sonnet-5-5","permissionMode":"bypassPermissions","apiKeySource":"none"}
-{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"00000000-0000-0000-0000-000000000000"}
-{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":429,"num_turns":1,"result":"Claude usage limit reached.","session_id":"00000000-0000-0000-0000-000000000000"}
