@@ -1,0 +1,728 @@
+# Taskpod: Build Spec (v1)
+
+Status: draft for implementation. Product name: Taskpod. All identifiers (namespaces, env vars, CLI, chart) use `taskpod`.
+
+This file is the single source of truth for building v1. It is written so that a coding agent or a developer can implement it milestone by milestone. Each milestone has acceptance tests; a milestone is done only when all of its tests pass.
+
+---
+
+## 1. Purpose
+
+A self-hosted service for one team. A user submits a task (usually the text of a Jira ticket) for a Git repository. The service starts an isolated sandbox pod on Kubernetes, runs a headless Claude Code session in it against that repository, pushes the result as a branch and opens a pull request.
+
+Each task runs with the Claude credentials of the user who submitted it.
+
+### Goals for v1
+
+- Installable on any conformant Kubernetes cluster (1.27+) with one `helm install`.
+- One install serves one team.
+- Web task page with login, per-user token storage, task list and live log.
+- One sandbox pod per task, deleted after the task.
+- Output is always a pull request, never a direct push to a protected branch.
+
+### Non-goals for v1
+
+- Several teams in one install (run one install per team instead).
+- Billing, quotas across teams, usage reports.
+- Any hosted or multi-customer offering.
+- Jira webhook intake (planned for v1.1; the API must not block it).
+- Interactive sessions. Tasks are one-shot.
+
+---
+
+## 2. Usage restrictions (must ship with the product)
+
+The following notice must be shown in three places: the README, the Helm install notes (`NOTES.txt`), and a one-time confirmation screen at each user's first login. The first-login confirmation is stored (see `users.accepted_notice_at`).
+
+> This tool is for one team or one person per installation.
+> Each user signs in with their own Claude seat and saves only their own token.
+> Sharing one token between people is not allowed.
+> Offering this tool as a hosted service to third parties is prohibited by its licence and, as we understand them, by Anthropic's terms for subscription logins.
+
+Open items for the project owner, not for the implementer:
+
+- Check the last sentence against Anthropic's current terms before release.
+- Choose a licence that actually forbids hosted use. Standard permissive licences (MIT, Apache-2.0) do not.
+
+---
+
+## 3. Architecture
+
+```
+ Task page (browser)
+        |
+        v
+ +---------------------------+        +----------------------------+
+ | Orchestrator (API + UI)   |        | Sandbox namespace          |
+ |  - auth (OIDC / local)    | create |  Job -> Pod (runner image) |
+ |  - task log (Postgres)    |------->|   clone -> claude -p ->    |
+ |  - token vault (Secrets)  |  Job   |   commit -> push branch    |
+ |  - Git host client        |        |                            |
+ +---------------------------+        +-------------+--------------+
+        |                                           |
+        | open PR via API                           | HTTPS via egress proxy
+        v                                           v
+     Git host  <------------------------------  allowlisted hosts only
+                                                (Anthropic, Git host)
+```
+
+Components:
+
+| Component | Runs as | Responsibility |
+| --- | --- | --- |
+| Orchestrator | Deployment in namespace `taskpod-system` | API, task page, auth, creates and watches Jobs, opens PRs |
+| Postgres | StatefulSet in `taskpod-system` (or external) | Task log and user records. Never stores tokens in clear text |
+| Token vault | Kubernetes Secrets in `taskpod-system` | One Secret per user, value encrypted by the orchestrator |
+| Sandbox | Job in namespace `taskpod-sandbox` | One per task. Runs the runner image |
+| Egress proxy | Deployment in `taskpod-system` | Forward proxy with a host allowlist; the only way out of the sandbox |
+| Preflight | Helm hook Job | Checks the cluster and writes a report |
+| Cleanup | CronJob | Removes leftovers and expired tasks |
+
+Two namespaces are mandatory. The orchestrator's service account may create Jobs, Secrets and read Pod logs only in `taskpod-sandbox`.
+
+---
+
+## 4. Tech stack
+
+Chosen for v1: **Python 3.12**.
+
+- Web framework: FastAPI, served by uvicorn.
+- Kubernetes: official `kubernetes` Python client (async variant acceptable).
+- Database: Postgres 16 via SQLAlchemy 2 (async) and Alembic migrations.
+- Auth: Authlib for OIDC; `argon2-cffi` for local account passwords.
+- Encryption: `cryptography` (AES-256-GCM).
+- Git host API: `httpx`; GitHub first, behind a small interface so GitLab can follow.
+- Task page: server-rendered templates (Jinja2) with HTMX. No separate front-end build.
+- Tests: pytest; integration tests against `kind`.
+- Packaging: one container image for the orchestrator, one for the runner, one Helm chart.
+
+Why Python and not Rust: the service is I/O glue between HTTP, Postgres and the Kubernetes API, with no performance-critical path. Python keeps v1 small. A Rust rewrite (axum + kube-rs + sqlx) is possible later without changing this spec's API, data model or chart.
+
+---
+
+## 5. Repository layout
+
+```
+.
+├── BUILD_SPEC.md
+├── README.md
+├── LICENSE
+├── orchestrator/
+│   ├── pyproject.toml
+│   ├── Dockerfile
+│   ├── alembic/
+│   ├── src/taskpod/
+│   │   ├── main.py            # app factory, routes
+│   │   ├── config.py          # settings from env
+│   │   ├── auth/              # oidc.py, local.py, sessions.py
+│   │   ├── api/               # tasks.py, tokens.py, health.py
+│   │   ├── ui/                # templates, static
+│   │   ├── db/                # models.py, repo.py
+│   │   ├── vault.py           # encrypt/decrypt, user Secrets
+│   │   ├── k8s/               # jobs.py, watch.py, runtime.py
+│   │   ├── git/               # base.py, github.py
+│   │   └── worker.py          # reconcile loop
+│   └── tests/
+├── runner/
+│   ├── Dockerfile
+│   └── entrypoint.sh
+├── preflight/
+│   └── preflight.py
+├── chart/taskpod/
+│   ├── Chart.yaml
+│   ├── values.yaml
+│   └── templates/
+└── tests/e2e/                 # kind-based end-to-end tests
+```
+
+---
+
+## 6. Configuration
+
+All orchestrator settings come from environment variables, set by the chart.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `TASKPOD_DATABASE_URL` | Postgres URL | from chart |
+| `TASKPOD_MASTER_KEY` | 32-byte key, base64, for token encryption | generated at install |
+| `TASKPOD_SESSION_SECRET` | Cookie signing key | generated at install |
+| `TASKPOD_AUTH_MODE` | `oidc` or `local` | `local` |
+| `TASKPOD_OIDC_ISSUER`, `TASKPOD_OIDC_CLIENT_ID`, `TASKPOD_OIDC_CLIENT_SECRET` | OIDC settings | empty |
+| `TASKPOD_MODEL_AUTH` | `subscription`, `api_key`, `bedrock`, `vertex` | `subscription` |
+| `TASKPOD_GIT_PROVIDER` | `github` (v1) | `github` |
+| `TASKPOD_GIT_HOST` | Host name of the Git server | `github.com` |
+| `TASKPOD_GITHUB_APP_ID` | GitHub App used for all Git access | required |
+| `TASKPOD_GITHUB_APP_PRIVATE_KEY` | Private key of that App | required |
+| `TASKPOD_ALLOWED_REPOS` | Comma-separated `owner/name` patterns | required |
+| `TASKPOD_SANDBOX_NAMESPACE` | Namespace for Jobs | `taskpod-sandbox` |
+| `TASKPOD_RUNNER_IMAGE` | Runner image reference | from chart |
+| `TASKPOD_RUNTIME_CLASS` | `auto`, a RuntimeClass name, or `none` | `auto` |
+| `TASKPOD_TASK_TIMEOUT_SECONDS` | Hard limit per task | `3600` |
+| `TASKPOD_MAX_TURNS` | Max agent turns per task | `80` |
+| `TASKPOD_MAX_PARALLEL_PER_USER` | Running tasks per user | `2` |
+| `TASKPOD_EGRESS_PROXY_URL` | Proxy URL injected into sandboxes | from chart |
+| `TASKPOD_PIPELINE_DEFAULT` | `plain` or `wavework`; can be overridden per repo | `plain` |
+| `TASKPOD_RUNNER_IMAGE_WAVEWORK` | Runner image for the `wavework` pipeline | from chart |
+| `TASKPOD_REPO_PIPELINES` | JSON map `owner/name` to pipeline | `{}` |
+| `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` | Hard limit per task on the `wavework` pipeline | `3600` |
+| `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER` | Running `wavework` tasks per user | `1` |
+| `TASKPOD_NEEDS_INPUT_DAYS` | Days a task may wait for answers before it is cancelled | `14` |
+| `TASKPOD_BRANCH_RETENTION_DAYS` | Days before work branches of failed tasks without a PR are deleted | `7` |
+
+Only `subscription` must be implemented in v1. The other `TASKPOD_MODEL_AUTH` values must be accepted by the config parser and fail with a clear "not implemented in v1" error, so the switch exists.
+
+---
+
+## 7. Data model
+
+Postgres. All timestamps are UTC.
+
+### `users`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid, pk | |
+| `subject` | text, unique | OIDC `sub`, or local user name |
+| `email` | text | |
+| `display_name` | text | |
+| `is_admin` | bool | first user becomes admin |
+| `password_hash` | text, null | local mode only |
+| `has_token` | bool | true when a vault Secret exists |
+| `token_saved_at` | timestamptz, null | |
+| `token_expires_at` | timestamptz, null | saved_at + 365 days, for the expiry warning |
+| `accepted_notice_at` | timestamptz, null | usage notice confirmation |
+| `created_at` | timestamptz | |
+
+### `tasks`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid, pk | |
+| `user_id` | uuid, fk users | submitter; also whose token is used |
+| `ticket_key` | text, null | for example `SHOP-142` |
+| `title` | text | |
+| `prompt` | text | full task text given to Claude |
+| `repo` | text | `owner/name` |
+| `base_branch` | text | default `main` |
+| `work_branch` | text | `claude/<ticket_key>-<short id>`, or `claude/task-<short id>` without a ticket key. Always unique per task |
+| `pipeline` | text | `plain` or `wavework`, fixed when the task is created |
+| `questions` | text, null | Latest round of questions from the pipeline; all rounds are in `task_events` |
+| `answers` | text, null | Latest round of answers; all rounds are in `task_events` |
+| `status` | text | see section 9 |
+| `failure_reason` | text, null | machine-readable code |
+| `failure_detail` | text, null | human-readable |
+| `attempt` | int | Starts at 1; incremented each time the task is requeued after `needs_input` |
+| `job_name` | text, null | Job of the current attempt |
+| `isolation` | text, null | `kata`, `gvisor`, `plain` |
+| `pr_url` | text, null | |
+| `commit_sha` | text, null | |
+| `created_at`, `started_at`, `finished_at` | timestamptz | |
+
+### `task_events`
+
+Append-only log lines for the live log view.
+
+| Column | Type |
+| --- | --- |
+| `id` | bigserial, pk |
+| `task_id` | uuid, fk tasks |
+| `at` | timestamptz |
+| `stage` | text |
+| `line` | text |
+
+Tokens never appear in any table. Every line written to `task_events` passes through a redaction filter that masks the user's token, the Git token and anything matching `sk-ant-[A-Za-z0-9_-]+`.
+
+---
+
+## 8. HTTP API
+
+JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pages. All endpoints except `/healthz`, `/readyz` and the login routes require a session.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /healthz`, `GET /readyz` | Liveness and readiness |
+| `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` | OIDC flow |
+| `POST /auth/local/login` | Local mode login |
+| `GET /api/me` | Current user, `has_token`, `token_expires_at`, notice state |
+| `POST /api/me/accept-notice` | Record the usage notice confirmation |
+| `PUT /api/me/token` | Save or replace the user's Claude token. Body: `{"token": "..."}` |
+| `DELETE /api/me/token` | Remove the user's token |
+| `POST /api/tasks` | Create a task. Body below |
+| `GET /api/tasks` | List own tasks (admins: all, with `?all=1`) |
+| `GET /api/tasks/{id}` | Task detail |
+| `GET /api/tasks/{id}/events` | Server-sent events stream of log lines |
+| `POST /api/tasks/{id}/cancel` | Cancel a `queued`, `starting`, `running` or `needs_input` task |
+| `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": "..."}`. Requeues the task |
+| `GET /api/admin/preflight` | Latest preflight report (admin) |
+
+`POST /api/tasks` body:
+
+```json
+{
+  "repo": "owner/name",
+  "title": "Fix date format in invoice PDF",
+  "prompt": "Full ticket text or instructions",
+  "ticket_key": "SHOP-142",
+  "base_branch": "main"
+}
+```
+
+Rules for `POST /api/tasks`:
+
+- 403 if the user has not accepted the usage notice.
+- 409 with code `no_token` if the user has no token saved.
+- 403 with code `repo_not_allowed` if `repo` does not match `TASKPOD_ALLOWED_REPOS`.
+- The task's user is always the session user. There is no field to submit on behalf of someone else.
+- Returns 201 with the task; status is `queued`.
+
+`PUT /api/me/token` never returns or logs the token. The token cannot be read back through any endpoint.
+
+---
+
+## 9. Task lifecycle
+
+```
+queued -> starting -> running -> pushing -> done
+   ^         |           |          |
+   |         |           +--> needs_input   (user answers -> back to queued)
+   +---------------------------- answer
+   |         |           |          |
+   +---------+-----------+----------+--> failed
+   +---------+-----------+-------------> cancelled   (also from needs_input)
+```
+
+| Status | Meaning |
+| --- | --- |
+| `queued` | Accepted, waiting for a free slot for this user |
+| `starting` | Job and per-task Secret created, pod not yet running |
+| `running` | Runner is working |
+| `pushing` | Runner finished; orchestrator opens the PR |
+| `needs_input` | The pipeline had questions it could not settle alone. Pod is gone; the task waits for the user's answers, then returns to `queued` |
+| `done` | PR exists, `pr_url` set |
+| `failed` | See `failure_reason` |
+| `cancelled` | Cancelled by the user or an admin |
+
+`failure_reason` codes: `no_token`, `token_rejected`, `plan_limit`, `clone_failed`, `no_changes`, `timeout`, `max_turns`, `push_failed`, `pr_failed`, `pod_error`, `pipeline_not_installed`, `internal`.
+
+A reconcile loop (`worker.py`) runs every 5 seconds and on Job watch events:
+
+1. For each user, promote `queued` tasks to `starting` while both limits hold: the user's active tasks in total stay at or below `TASKPOD_MAX_PARALLEL_PER_USER`, and the user's active `wavework` tasks stay at or below `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER`. Select rows with `SELECT ... FOR UPDATE SKIP LOCKED` so a later move to several replicas is safe.
+2. For `starting`: create the per-task Secret and the Job (section 10).
+3. For `starting` and `running`: read Job and Pod state; stream new pod log lines to `task_events`.
+4. When the pod terminates, read its termination message (section 10.3) and move to `pushing`, `needs_input` or `failed`. For `needs_input`, read the questions from the pod log (section 10.5) before deleting the Job.
+5. For `pushing`: open the PR through the Git host API, store `pr_url`, move to `done`.
+6. On every terminal state and on `needs_input`: delete the Job (propagation `Foreground`) and the per-task Secret. Do not rely on `ttlSecondsAfterFinished` for this.
+
+Rules that belong to the lifecycle:
+
+- Answering a `needs_input` task increments `tasks.attempt` and returns it to `queued`. Its previous Job and Secret are already deleted at that point (step 6).
+- A `needs_input` task that waits longer than `TASKPOD_NEEDS_INPUT_DAYS` is set to `cancelled` by the cleanup CronJob.
+- A `needs_input` task has no pod and does not count towards `TASKPOD_MAX_PARALLEL_PER_USER`. Active means `starting`, `running` or `pushing`.
+- Every round of questions and answers is appended to `task_events` (stages `questions` and `answers`). `tasks.questions` and `tasks.answers` hold the latest round only. On requeue, all earlier rounds are added to the prompt.
+- Git token refresh: GitHub App installation tokens expire after one hour and cannot be extended. While a task is `starting` or `running`, the loop mints a new token every 45 minutes and updates the per-task Secret (section 10.2).
+- Work branches are unique per task (see `tasks.work_branch`), so a resubmitted ticket never collides with an earlier attempt. The cleanup CronJob deletes remote work branches of `failed` and `cancelled` tasks that have no PR after `TASKPOD_BRANCH_RETENTION_DAYS`. It only ever deletes branches recorded in `tasks`.
+
+The loop must be idempotent and safe to restart: all state lives in Postgres and Kubernetes, none in memory. Only one orchestrator replica runs the loop (use a Kubernetes Lease for leader election, or set replicas to 1 in v1 and document it).
+
+---
+
+## 10. Sandbox
+
+### 10.1 Runner image
+
+Base: `ubuntu:24.04`. Contents:
+
+- `git`, `ca-certificates`, `curl`, `jq`, `ripgrep`, build basics.
+- Claude Code CLI, installed with the official native installer. Pin the version with a build argument and record it as an image label.
+- A non-root user `runner` (uid 10001) with home `/home/runner` and a writable `/work`.
+- `entrypoint.sh`.
+
+Teams may replace the image with their own (to add language toolchains). The contract is: the image provides `git`, `claude` and `/entrypoint.sh` behaving as below.
+
+### 10.2 Job specification
+
+One Job per attempt in `taskpod-sandbox`, name `taskpod-task-<short id>-<attempt>`, so a requeued task never collides with its earlier Job and runs stay distinct in logs.
+
+- `backoffLimit: 0`, `activeDeadlineSeconds`: the timeout of the task's pipeline (`TASKPOD_TASK_TIMEOUT_SECONDS` for `plain`, `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` for `wavework`), `ttlSecondsAfterFinished: 600`.
+- `restartPolicy: Never`, `automountServiceAccountToken: false`.
+- `runtimeClassName`: per section 12.
+- Security context: `runAsNonRoot: true`, `runAsUser: 10001`, `allowPrivilegeEscalation: false`, drop all capabilities, `seccompProfile: RuntimeDefault`.
+- Resources: requests 500m CPU / 1Gi memory, limits 2 CPU / 4Gi memory, ephemeral storage limit 10Gi. All configurable in chart values.
+- `/work` is an `emptyDir`.
+- Labels: `taskpod/task-id`, `taskpod/user-id`.
+
+Environment, from a per-task Secret with the same name as the Job that has an `ownerReference` to the Job:
+
+| Variable | Value |
+| --- | --- |
+| `CLAUDE_CODE_OAUTH_TOKEN` | The submitting user's token, decrypted by the orchestrator |
+| `HTTPS_PROXY`, `HTTP_PROXY` | `TASKPOD_EGRESS_PROXY_URL` |
+| `NO_PROXY` | empty |
+
+Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`.
+
+The prompt is mounted as a file at `/task/prompt.md` from the same Secret.
+
+The Git token is not an environment variable. It is a GitHub App installation token for this one repository (`contents: write` only), stored under key `git-token` in the per-task Secret and mounted as the file `/secrets/git/token` through a normal volume mount, without `subPath`, so the kubelet picks up updates. The git credential helper reads that file on every git call. The orchestrator replaces the token every 45 minutes (section 9), so a push late in a long task still works.
+
+Hard rules:
+
+- `ANTHROPIC_API_KEY` must never be set in the pod in `subscription` mode. If it is present, Claude Code uses it instead of the subscription token.
+- The `--bare` flag must not be used. Bare mode does not read `CLAUDE_CODE_OAUTH_TOKEN`.
+
+### 10.3 Entrypoint contract
+
+`entrypoint.sh` does, in order:
+
+1. Configure git identity and a credential helper that reads `/secrets/git/token` on every call (do not put the token into the clone URL or the git config).
+2. `git clone` the repo into `/work/repo`, check out `TASKPOD_BASE_BRANCH`, create `TASKPOD_WORK_BRANCH`.
+3. Run Claude Code headless in `/work/repo` with the prompt from `/task/prompt.md`, streaming JSON output, with `TASKPOD_MAX_TURNS` and without interactive permission prompts.
+4. If there are no changes, exit with result `no_changes`.
+5. Commit all changes with message `<TASKPOD_TITLE>` and a trailer `Task: <task id>`, then push `TASKPOD_WORK_BRANCH`.
+6. Write a JSON result to `/dev/termination-log` and exit.
+
+Reference invocation for step 3. Verify every flag against the current Claude Code CLI reference before relying on it:
+
+```bash
+claude -p "$(cat /task/prompt.md)" \
+  --output-format stream-json --verbose \
+  --max-turns "$TASKPOD_MAX_TURNS" \
+  --dangerously-skip-permissions
+```
+
+The prompt given to Claude is wrapped by the entrypoint with fixed instructions: work only inside the repository, do not push, do not open pull requests, run the project's tests if they exist, and finish with a short summary of the change. Pushing is done by the entrypoint, not by the agent.
+
+Termination message format:
+
+```json
+{"result": "ok", "commit": "<sha>", "summary": "<last assistant message, max 2000 chars>"}
+```
+
+`result` is one of `ok`, `no_changes`, `needs_input`, `pipeline_not_installed`, `clone_failed`, `token_rejected`, `plan_limit`, `max_turns`, `push_failed`, `error`. The entrypoint maps Claude Code's exit state and final JSON event to these codes. The mapping for `token_rejected` and `plan_limit` depends on the CLI's actual error output and must be confirmed with a real run during M1.
+
+Additional entrypoint rules:
+
+- Assert at start that the process is not root; exit with `error` otherwise. Custom team images must not break this silently.
+- Write the stream-JSON output to a file and derive the result code from the final result event (its subtype and error text) with `jq`, not from the exit code. Capture a real sample of each failure during M1 and keep the samples as test fixtures.
+- The termination message is limited to 4096 bytes by Kubernetes. Truncate the summary by bytes, not characters.
+
+### 10.4 Pull request
+
+The orchestrator, not the pod, opens the PR with its own GitHub App token (`pull_requests: write`). Sandboxes never receive a token with that right:
+
+- Title: task title, prefixed with the ticket key when present.
+- Body: the runner's summary, the submitting user's name, the task id, and a line stating that the change was produced by an automated Claude Code session and needs human review.
+- Base: `base_branch`. Head: `work_branch`.
+
+### 10.5 Pipelines
+
+A pipeline is how the work is done inside the sandbox. Everything outside the sandbox (auth, vault, Job, egress, PR) is the same for all pipelines. The pipeline is chosen per repo through the chart value `git.repoPipelines`, passed to the orchestrator as `TASKPOD_REPO_PIPELINES`, falling back to `TASKPOD_PIPELINE_DEFAULT`. It is stored on the task. There is no UI or database setting for it in v1.
+
+Contract every pipeline must meet:
+
+- Input: the cloned repo on `TASKPOD_WORK_BRANCH`, the prompt file, the environment from 10.2.
+- Output: commits on `TASKPOD_WORK_BRANCH` pushed to the remote, and the termination message from 10.3.
+- It must never push to `TASKPOD_BASE_BRANCH` and never open or merge a pull request.
+
+#### `plain`
+
+Sections 10.1 to 10.3 as written: one `claude -p` call, the entrypoint commits and pushes.
+
+#### `wavework`
+
+Runs the team's existing wavework pipeline (https://github.com/csSTK/wavework) inside the sandbox, so tasks are planned into waves, implemented by sub-agents in worktrees, reviewed and checked red-before-green exactly as developers do locally.
+
+Runner image `runner-wavework` = the base runner image plus Node.js 22+ and `bd` (beads). `gh` is left out on purpose: `/watch-ci` is not used, and the agent should have as few ways to reach GitHub as possible.
+
+Preconditions, checked by the entrypoint before any model call: the repo contains `.claude/wavework.json` and is set up for beads. Otherwise exit with `pipeline_not_installed`. Taskpod never runs `wavework init` on a repo.
+
+Steps:
+
+1. Run the `text-to-task` skill headless with the prompt to create an epic with child beads. The wrapper instructs it not to wait for answers: if the request is too vague, it must output its clarifying questions and stop. The entrypoint then prints one marker line to stdout, `TASKPOD_QUESTIONS <json array of strings>`, and exits with result `needs_input`. The termination message carries only the result code, because questions can exceed its 4096-byte limit. The orchestrator reads the marker line from the pod log and stores the questions.
+2. Run the `next-task` skill for the created epic.
+3. If the run produced no commits, exit with `no_changes`, as `plain` does. Otherwise verify that all new commits are on `TASKPOD_WORK_BRANCH` and pushed. Write the termination message with the last commit and the run summary.
+
+Required changes in wavework (owner: wavework maintainers, tracked outside this repo):
+
+| Need | Why | Until it exists |
+| --- | --- | --- |
+| Push target override, for example env `WAVEWORK_PUSH_BRANCH` | `/next-task` pushes to `baseBranch`; Taskpod needs the work branch | Entrypoint tries a local, uncommitted override of `baseBranch`. Must be proven in M1b with sub-agent worktrees. The Git token cannot write to a protected base branch, so a wrong push fails instead of landing |
+| Non-interactive mode for `text-to-task` | No one can answer questions in a pod | Wrapper prompt as in step 1 |
+| Dashboard off by env, or a machine-readable run log | The localhost dashboard is unreachable in a pod | Ignore the dashboard in v1 |
+
+To verify first in M1b, before anything else is built on it: that wavework's skills run correctly under `claude -p` (headless), including sub-agents and git worktrees. Record the exact invocation in `DECISIONS.md`.
+
+Rules specific to this pipeline:
+
+- wavework runs several sub-agents plus reviewers per task and uses several times more of the user's plan than `plain`. `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER` (default 1) is an additional limit inside the general one, not a separate allowance: with the defaults a user can run 2 `plain` tasks, or 1 `wavework` and 1 `plain`, never 3 tasks. `plan_limit` must be handled cleanly mid-run: whatever was pushed to the work branch stays, the task fails, no PR is opened.
+- `TASKPOD_MAX_TURNS` applies to the top-level session only. Sub-agents are not limited by it. The timeout `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` (default 3600) is therefore the only cost limit for this pipeline. This is an accepted risk for v1; raise the timeout only once there is real usage data.
+- Beads created during the run are part of the branch and therefore of the PR.
+- The `Task: <task id>` commit trailer is required only for `plain`. For `wavework`, the task id is in the PR body.
+- `/watch-ci` is not used in v1. CI runs on the PR as for any other branch.
+- The task page shows the pipeline name on each task. Showing wavework's wave and sub-agent data there is a later feature.
+
+---
+
+## 11. Token vault
+
+- A user saves the token they created with `claude setup-token` through `PUT /api/me/token`.
+- The orchestrator encrypts it with AES-256-GCM using `TASKPOD_MASTER_KEY` and a random 96-bit nonce, with the user id as associated data.
+- Stored as Secret `taskpod-user-<user id>` in `taskpod-system`, key `token` = base64(nonce || ciphertext || tag).
+- Decryption happens only when a Job is created. The plaintext exists in orchestrator memory for that call and in the per-task Secret in `taskpod-sandbox`.
+- The per-task Secret is deleted with the Job. The cleanup CronJob deletes any per-task Secret older than the larger of the two pipeline timeouts + 15 minutes, and never one whose task is still `starting` or `running`.
+- Deleting the user token deletes the Secret and sets `has_token = false`.
+- The task page shows a warning from 30 days before `token_expires_at`.
+
+RBAC: only the orchestrator service account can read Secrets in `taskpod-system`. No human role is created by the chart with that right.
+
+Known and accepted limitation: the agent inside the sandbox can read its own environment and mounted secrets, so it can see the user's Claude token and the Git token for the duration of the task. This is bounded by (a) the egress allowlist, (b) the Git token's limits: one repository, `contents: write` only, refreshed only while the task runs so the last token expires at most one hour after the pod ends, and a repository ruleset that lets the App write only to `claude/**` branches, (c) the pod's lifetime. For the `plain` pipeline, a stronger variant is allowed if it fits M1: clone and agent run as two init containers in that order, and the main container pushes. This ordering matters: init containers run one after another, while ordinary containers all start together, so a push container cannot otherwise wait for the agent. Only the clone init container and the main container mount the Git token. The agent's log and result are then read from its init container. Record the choice in `DECISIONS.md`. The `wavework` pipeline pushes from inside the agent container, so it needs the token there. Document this in the README.
+
+---
+
+## 12. Isolation auto-detect
+
+At startup and every 10 minutes the orchestrator lists `RuntimeClass` objects.
+
+- `TASKPOD_RUNTIME_CLASS=auto`: prefer a RuntimeClass whose handler contains `kata`, then one whose handler is `gvisor` or `runsc`. If none exists, use no RuntimeClass.
+- A specific name: use it; fail task creation with `internal` if it does not exist.
+- `none`: never set one.
+
+The selected mode is stored per task in `tasks.isolation` and shown on the task page. When the mode is `plain`, the task page shows a permanent banner: "Sandboxes on this cluster share the node kernel. Install gVisor or Kata Containers for stronger isolation."
+
+The chart does not try to install a node runtime. That requires node-level access and differs per provider.
+
+---
+
+## 13. Network
+
+Standard Kubernetes NetworkPolicy filters by IP and port, not by host name. A host allowlist therefore needs a proxy.
+
+- `taskpod-sandbox` gets a default-deny policy for ingress and egress.
+- One allow rule: egress from sandbox pods to the egress proxy pods in `taskpod-system` on the proxy port, plus DNS to the cluster DNS service.
+- The egress proxy is a forward proxy (for example Squid or tinyproxy) that permits `CONNECT` only to hosts in `egress.allowedHosts`.
+- Default `egress.allowedHosts`: `api.anthropic.com`, the configured Git host and its API host. Confirm the complete list of hosts Claude Code needs in subscription mode against its network documentation during M3, and add them.
+- Teams can add hosts (package registries) in chart values.
+
+If the cluster's network plugin does not enforce NetworkPolicy, the proxy is still configured through `HTTPS_PROXY`, but a pod could bypass it. Preflight detects this and the task page shows a warning.
+
+---
+
+## 14. Authentication of users
+
+- `oidc` mode: authorization code flow with PKCE. User record created on first login from `sub`, `email`, `name`.
+- `local` mode: the chart creates one admin account with a generated password, printed in `NOTES.txt` as a command to read it from a Secret. Admins create further accounts in the UI.
+- Sessions: signed, `HttpOnly`, `Secure`, `SameSite=Lax` cookies; 12-hour lifetime. CSRF protection on all state-changing routes.
+- Optional `auth.allowedEmailDomains` in chart values restricts who may log in.
+
+---
+
+## 15. Task page
+
+Server-rendered. Pages:
+
+1. **Login.**
+2. **Usage notice** (first login only): the text from section 2 and a confirm button.
+3. **Tasks**: form (repo dropdown from allowed repos, title, ticket key, prompt text area) and a table of the user's tasks with status and PR link.
+4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button.
+5. **My token**: save or replace token, expiry date, delete. Short instructions: run `claude setup-token` on your own machine and paste the result.
+6. **Admin**: users, all tasks, preflight report.
+
+There is no control to choose another user for a task.
+
+---
+
+## 16. Helm chart
+
+Chart name `taskpod`. Key values:
+
+```yaml
+image:
+  orchestrator: { repository: "", tag: "" }
+  runner:       { repository: "", tag: "" }
+  runnerWavework: { repository: "", tag: "" }
+
+auth:
+  mode: local            # local | oidc
+  oidc: { issuer: "", clientId: "", clientSecretRef: "" }
+  allowedEmailDomains: []
+
+modelAuth: subscription  # subscription | api_key | bedrock | vertex
+pipelineDefault: plain   # plain | wavework
+
+git:
+  provider: github
+  host: github.com
+  githubApp: { appId: "", privateKeySecretRef: "" }
+  repoPipelines: {}      # "owner/name": wavework
+  allowedRepos: []
+
+sandbox:
+  namespace: taskpod-sandbox
+  runtimeClass: auto
+  timeoutSeconds: 3600
+  maxTurns: 80
+  maxParallelPerUser: 2
+  waveworkTimeoutSeconds: 3600
+  waveworkMaxParallelPerUser: 1
+  branchRetentionDays: 7
+  needsInputDays: 14
+  resources: {}
+
+egress:
+  allowedHosts: [api.anthropic.com]
+
+postgres:
+  bundled: true
+  externalUrlSecretRef: ""
+  storage: 5Gi
+
+ingress:
+  enabled: false
+  host: ""
+  className: ""
+  tls: {}
+```
+
+Templates: namespaces, service accounts, Role and RoleBinding (orchestrator rights limited to `taskpod-sandbox` plus its own Secrets), orchestrator Deployment and Service, optional Ingress, Postgres StatefulSet, egress proxy Deployment, Service and ConfigMap, NetworkPolicies, generated Secrets (`TASKPOD_MASTER_KEY`, session secret, local admin password) that survive `helm upgrade` (use `lookup`), preflight hook Job, cleanup CronJob, `NOTES.txt` with the usage notice.
+
+### Preflight
+
+Runs as a `pre-install` and `pre-upgrade` hook and on demand from the admin page. Writes its report to a ConfigMap `taskpod-preflight`.
+
+| Check | Fail or warn |
+| --- | --- |
+| Kubernetes version >= 1.27 | fail |
+| Can create Jobs and Secrets in the sandbox namespace | fail |
+| RuntimeClass for Kata or gVisor present | warn |
+| NetworkPolicy enforced (start two pods, verify a denied connection is blocked) | warn |
+| Default StorageClass present when `postgres.bundled` | fail |
+| DNS resolves the Git host from inside the cluster | fail |
+| Egress proxy reaches `api.anthropic.com:443` | fail |
+| Ingress class exists when `ingress.enabled` | fail |
+
+A failed check stops the install with a readable message naming the check and the fix.
+
+---
+
+## 17. Logging and observability
+
+- Orchestrator logs structured JSON to stdout.
+- Pod logs are streamed into `task_events` after redaction.
+- `/metrics` in Prometheus format: tasks by status, task duration histogram, queue length, failures by reason.
+- Audit lines (who submitted what, token saved or deleted, admin actions) go to the same log with `audit=true`.
+
+---
+
+## 18. Milestones and acceptance tests
+
+Implement in order. Do not start a milestone before the previous one passes.
+
+### M1: one task in a pod
+
+Scope: runner image, entrypoint, Job creation, reconcile loop, GitHub client, Postgres schema. No UI, no auth; a CLI command `taskpod submit` creates a task for a seeded user whose token is read from a manually created Secret.
+
+Acceptance:
+
+1. On a `kind` cluster, `taskpod submit --repo <test repo> --title "Add a line to README" --prompt "..."` ends with status `done` and a PR on the test repo containing the change.
+2. After completion, no Job, Pod or per-task Secret for the task remains in `taskpod-sandbox`.
+3. A prompt that changes nothing ends in `failed` with `no_changes`.
+4. With `TASKPOD_TASK_TIMEOUT_SECONDS=30` and a long task, the task ends in `failed` with `timeout` and the pod is gone.
+5. An invalid Claude token ends in `failed` with `token_rejected`.
+6. Neither token appears in `task_events` or orchestrator logs (test greps for both).
+7. Killing and restarting the orchestrator while a task is `running` still ends in the correct terminal state.
+8. Token refresh: with the refresh interval set to 1 minute for the test, the file `/secrets/git/token` in a running pod changes, and a push made after the first token was revoked succeeds.
+9. Submitting the same ticket twice produces two different work branches.
+
+### M1b: wavework pipeline
+
+Scope: `runner-wavework` image, pipeline selection, `needs_input` status and requeue, section 10.5.
+
+Acceptance:
+
+1. Headless check: on a test repo with wavework installed, the documented invocation runs `text-to-task` and `next-task` under `claude -p` to completion. If this fails, stop and report; do not build workarounds without the project owner.
+2. A clear task on that repo ends in `done` with a PR whose commits were produced by wavework (beads and review artefacts present).
+3. The base branch of the test repo has no new commits after the run. The PR is the only change.
+4. A deliberately vague task ends in `needs_input` with the questions stored; after answers are supplied the task requeues and ends in `done`.
+5. A repo without `.claude/wavework.json` on this pipeline fails with `pipeline_not_installed` before any model call.
+6. The same test repo on pipeline `plain` still passes M1 test 1.
+7. Questions longer than 4096 bytes arrive complete in `task_events`.
+8. Two rounds of questions on one task are both kept and both reach the prompt of the third run. Each run has its own Job name, and answering within seconds of the questions appearing starts the next run without an `AlreadyExists` error.
+9. With the default limits, a user with one active `wavework` task can start one `plain` task; a second `wavework` task and a third task of any kind stay `queued`.
+10. With `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` set higher than `TASKPOD_TASK_TIMEOUT_SECONDS`, a `wavework` task runs past the general timeout and its Secret is not removed by the cleanup job while it runs.
+
+Verify and record in `DECISIONS.md` during M1b:
+
+- Dependencies: whether the repo's wavework scripts need `node_modules`. If yes, the entrypoint runs `npm ci` and `registry.npmjs.org` must be in `egress.allowedHosts` for repos on this pipeline.
+- Dashboard hook: that wavework's `SessionStart` hook neither slows down nor breaks `claude -p`. If it does, the entrypoint works around it until wavework can switch the dashboard off by env.
+- Beads persistence: that beads created by `bd` end up in committed files before the "everything pushed" check. Add an explicit export or sync step if the installed beads version needs one.
+
+### M2: task page and users
+
+Scope: local auth, sessions, usage notice, token vault, all API endpoints in section 8, UI pages in section 15, per-user parallel limit, cancel.
+
+Acceptance:
+
+1. A new user must accept the usage notice before any other page works.
+2. A user without a token gets 409 `no_token` on task creation and a clear message in the UI.
+3. Saving a token creates an encrypted Secret; the stored value does not contain the token in clear text; no endpoint returns it.
+4. User A cannot see or cancel user B's tasks. There is no way to submit a task as another user (API test with a forged `user_id` field).
+5. A third task by one user stays `queued` while two are active, then starts.
+6. Cancel on a running task ends in `cancelled` and removes the pod within 30 seconds.
+7. The live log shows lines while the task runs.
+
+### M3: Helm chart and cluster portability
+
+Scope: chart, preflight, isolation auto-detect, egress proxy, NetworkPolicies, OIDC mode.
+
+Acceptance:
+
+1. `helm install` on a fresh `kind` cluster with only required values gives a working install; M1 test 1 passes through the UI.
+2. Preflight fails the install with a readable message when the GitHub App Secret is missing.
+3. On a cluster with a gVisor RuntimeClass, tasks record `isolation = gvisor`; without one, `plain`, and the banner is shown.
+4. From inside a sandbox pod, a request to a host not on the allowlist fails; a request to the Git host succeeds (on a cluster that enforces NetworkPolicy).
+5. `helm upgrade` keeps `TASKPOD_MASTER_KEY`; tokens saved before the upgrade still work.
+6. OIDC login works against a test provider (for example Dex or Keycloak in `kind`).
+7. `helm uninstall` removes everything except the Postgres volume claim, and documents how to remove that.
+
+### M4: hardening and completeness
+
+Scope: limits, cleanup CronJob, metrics, audit lines, allowed repo patterns, token expiry warning, README, licence file, `NOTES.txt`.
+
+Acceptance:
+
+1. A task for a repo outside `allowedRepos` is rejected with `repo_not_allowed`.
+2. A per-task Secret left behind (simulated crash) is removed by the cleanup job.
+3. A user whose token expires within 30 days sees the warning.
+4. The usage notice appears in README, `NOTES.txt` and at first login, with identical wording.
+5. `/metrics` exposes the metrics in section 17.
+6. Pod security: the sandbox pod passes the Kubernetes `restricted` Pod Security Standard.
+
+### M5: install test on three clusters
+
+Run the full end-to-end suite on: `kind`, one managed cloud cluster, one on-prem or self-managed cluster. Record for each: Kubernetes version, network plugin, isolation mode, preflight report, test results. Fix what fails; anything that cannot be fixed becomes a documented requirement.
+
+### Later (not v1)
+
+Jira webhook intake, `api_key` / `bedrock` / `vertex` model auth, GitLab provider, audit export.
+
+---
+
+## 19. Rules for the implementer
+
+- Follow this spec. Where it is silent, choose the simplest option and note the choice in `DECISIONS.md`.
+- Where this spec says "verify" or "confirm", check the current official documentation or test against the real tool, and record the result in `DECISIONS.md`. Do not guess CLI flags or host names.
+- Every milestone ends with its acceptance tests automated under `tests/`.
+- No secret value in logs, events, error messages or test output.
+- No feature that lets one user act with another user's token.
+
+---
+
+## 20. Open items for the project owner
+
+1. Confirm with Anthropic's current terms that running users' subscription tokens through this service is allowed for a team, and confirm the usage notice wording. Do this before M2, not before release. If the answer is no, `modelAuth: api_key` becomes the v1 default and must be implemented in M2.
+2. Choose the licence.
+3. Create a GitHub App installed only on the allowed repositories, with `contents: write` and `pull_requests: write`. Add a repository ruleset so the App can create and update only `claude/**` branches. Protecting the base branch alone is not enough, because `contents: write` would otherwise let the App change or delete other people's branches. Confirm the exact ruleset setup in GitHub's documentation.
+4. Decide `auth.mode` and, for OIDC, register a client with your provider.
+5. Provide a test repository and one real Claude token for the M1 tests.
+6. Decide where images are published (registry) and who may pull them.
+7. Decide which repositories use the `wavework` pipeline, and schedule the wavework changes listed in section 10.5.
