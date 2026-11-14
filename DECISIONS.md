@@ -5,6 +5,10 @@ Newest milestone first.
 
 ## M1
 
+**Acceptance: all 9 M1 tests pass** (8 test functions in `tests/e2e/test_m1.py`, tests 1 and 2
+combined) on 2026-11-14. Setup: kind v0.33.0, Kubernetes v1.37.0, isolation `plain`, Claude Code
+2.1.311, GitHub App `taskpod-dev-csstk` on `csSTK/taskpod-e2e`. Runtime 8 min 17 s.
+
 ### Verified against the real Claude Code CLI (2.1.311, 2026-11-14)
 
 - **Flags.** `-p`, `--output-format stream-json`, `--verbose`, `--dangerously-skip-permissions`
