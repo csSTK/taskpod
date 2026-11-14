@@ -1,6 +1,7 @@
 # Maps Claude Code stream-json output to a Taskpod result code (BUILD_SPEC 10.3).
 # Usage: jq -nR -r -f result.jq < claude.jsonl
-# Prints: <code>\t<summary>. Decided from the final events, never from the exit code.
+# Prints the code on the first line and the summary (last assistant text) after it.
+# Decided from the final events, never from the exit code.
 #
 # Primary signal: the `error` field the CLI sets on its API error message
 # (`is_api_error_message: true`). Its values come from a fixed set in the CLI
@@ -29,4 +30,4 @@ def transient: (.apiErrorIsTransient // .api_error_is_transient // false) == tru
    elif $limit == "rejected" or ($text | test("usage limit reached|weekly usage limit|usage credit limit"; "i"))
         then "plan_limit"
    else "error" end) as $code
-| "\($code)\t\($text | gsub("[\t\r]"; " "))"
+| "\($code)\n\($text | gsub("\r"; ""))"

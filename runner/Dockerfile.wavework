@@ -1,0 +1,33 @@
+# Taskpod runner image for the `wavework` pipeline (BUILD_SPEC 10.5):
+# the base runner plus Node.js 22+ and beads (`bd`). `gh` is left out on purpose.
+ARG BASE_IMAGE=taskpod-runner:dev
+FROM ${BASE_IMAGE}
+
+ARG NODE_VERSION=22.23.5
+ARG BEADS_VERSION=1.3.4
+ARG TARGETARCH
+LABEL io.taskpod.pipeline="wavework" \
+      io.taskpod.node-version="${NODE_VERSION}" \
+      io.taskpod.beads-version="${BEADS_VERSION}"
+
+USER root
+RUN set -eu; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) node_arch=x64; beads_arch=amd64 ;; \
+      arm64) node_arch=arm64; beads_arch=arm64 ;; \
+      *) echo "unsupported architecture" >&2; exit 1 ;; \
+    esac; \
+    apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/*; \
+    cd /tmp; \
+    node_tar="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${node_tar}"; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" | grep " ${node_tar}\$" | sha256sum -c -; \
+    tar -xJf "${node_tar}" -C /usr/local --strip-components=1 --no-same-owner; \
+    beads_tar="beads_${BEADS_VERSION}_linux_${beads_arch}.tar.gz"; \
+    curl -fsSLO "https://github.com/gastownhall/beads/releases/download/v${BEADS_VERSION}/${beads_tar}"; \
+    curl -fsSL "https://github.com/gastownhall/beads/releases/download/v${BEADS_VERSION}/checksums.txt" | grep " ${beads_tar}\$" | sha256sum -c -; \
+    tar -xzf "${beads_tar}" bd; install -m 0755 bd /usr/local/bin/bd; \
+    rm -rf /tmp/*; \
+    HOME=/tmp node --version; HOME=/tmp bd --version; rm -rf /tmp/.config
+
+USER 10001

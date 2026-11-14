@@ -9,6 +9,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import select
 
 from conftest import CLAUDE_TOKEN, make_settings
@@ -16,6 +17,7 @@ from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent
 from taskpod.git.base import PullRequestSpec
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED
+from taskpod.redact import Redactor
 from taskpod.worker import Worker
 
 
@@ -344,3 +346,69 @@ async def test_named_runtime_class_missing_fails_task(sessions, user, cluster, g
     await worker.tick()
     task = await load(sessions, task_id)
     assert (task.status, task.failure_reason) == ("failed", "internal")
+
+
+async def _ask(worker, cluster, sessions, task_id, questions: list[str]) -> str:
+    """Run the current attempt until it ends in needs_input with these questions."""
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.log(name, "TASKPOD_QUESTIONS " + json.dumps(questions))
+    cluster.terminate(name, json.dumps({"result": "needs_input"}), exit_code=1)
+    await worker.tick()
+    assert (await load(sessions, task_id)).status == "needs_input"
+    return name
+
+
+async def answer(sessions, task_id, text):
+    async with sessions() as s, s.begin():
+        task = await s.get(Task, task_id, with_for_update=True)
+        await repo.answer_task(s, task, text, Redactor())
+
+
+async def test_answers_requeue_as_next_attempt_and_reach_the_prompt(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user, pipeline="wavework")
+
+    first = await _ask(worker, cluster, sessions, task_id, ["Which PDF?"])
+    await answer(sessions, task_id, "The invoice PDF.")
+    task = await load(sessions, task_id)
+    assert (task.status, task.attempt, task.job_name) == ("queued", 2, None)
+
+    second = await _ask(worker, cluster, sessions, task_id, ["Which date format?"])
+    assert second != first and second.endswith("-2")  # no name clash with the first attempt
+    await answer(sessions, task_id, "ISO 8601.")
+
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.attempt, task.job_name.endswith("-3")) == ("starting", 3, True)
+    prompt = cluster.secrets[task.job_name].data["prompt.md"]
+    assert prompt.startswith("Add the line 'hello' to README.md")
+    # M1b test 8: both rounds reach the third run, in order
+    assert prompt.index("### Round 1") < prompt.index("- Which PDF?") < prompt.index("The invoice PDF.")
+    assert prompt.index("### Round 2") < prompt.index("- Which date format?") < prompt.index("ISO 8601.")
+    assert prompt.index("The invoice PDF.") < prompt.index("### Round 2")
+    log = await events(sessions, task_id)
+    assert log.count("[answers] The invoice PDF.") == 1 and log.count("[answers] ISO 8601.") == 1
+
+
+async def test_answer_only_for_needs_input(sessions, user, cluster, git):
+    task_id = await submit(sessions, user)
+    with pytest.raises(repo.NotWaitingForInput):
+        await answer(sessions, task_id, "too early")
+
+
+async def test_long_questions_are_stored_complete(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user, pipeline="wavework")
+    questions = [f"Question {i}: " + "x" * 100 for i in range(60)]
+    await _ask(worker, cluster, sessions, task_id, questions)
+    task = await load(sessions, task_id)
+    assert len(task.questions.encode()) > 4096
+    assert json.loads(task.questions) == questions
+
+
+async def test_pipeline_comes_from_repo_settings(sessions, user):
+    settings = make_settings(repo_pipelines={"acme/shop": "wavework"})
+    assert settings.pipeline_for("acme/shop") == "wavework"
+    assert settings.pipeline_for("acme/other") == "plain"

@@ -148,8 +148,35 @@ def _task_json(task: Task) -> dict:
         "task_id": str(task.id), "status": task.status, "failure_reason": task.failure_reason,
         "failure_detail": task.failure_detail, "work_branch": task.work_branch,
         "job_name": task.job_name, "isolation": task.isolation, "pr_url": task.pr_url,
-        "commit_sha": task.commit_sha, "attempt": task.attempt,
+        "commit_sha": task.commit_sha, "attempt": task.attempt, "pipeline": task.pipeline,
+        "questions": task.questions,
     }
+
+
+async def _answer(args) -> None:
+    """Answer the questions of a `needs_input` task and requeue it (M1b stand-in for the API)."""
+    from taskpod.redact import Redactor
+
+    settings = _settings()
+    answers = Path(args.answers_file).read_text() if args.answers_file else args.answers
+    if not answers or not answers.strip():
+        sys.exit("--answers or --answers-file is required")
+    engine = repo.make_engine(settings.database_url)
+    sessions = repo.make_sessionmaker(engine)
+    async with sessions() as s, s.begin():
+        task = await s.get(Task, uuid.UUID(args.task_id), with_for_update=True)
+        if task is None:
+            sys.exit("no such task")
+        try:
+            await repo.answer_task(s, task, answers, Redactor())
+        except repo.NotWaitingForInput as exc:
+            print(json.dumps({"error": "not_needs_input", "detail": str(exc)}))
+            sys.exit(EXIT_REJECTED)
+        task_id = task.id
+    print(json.dumps({"task_id": str(task_id), "status": TaskStatus.QUEUED}), flush=True)
+    if args.wait:
+        await _follow(sessions, task_id, args.timeout)
+    await engine.dispose()
 
 
 async def _show(args) -> None:
@@ -188,6 +215,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--wait", action="store_true", help="follow the log until the task ends")
     p.add_argument("--timeout", type=int, default=7200)
 
+    p = sub.add_parser("answer", help="answer a needs_input task and requeue it")
+    p.add_argument("task_id")
+    p.add_argument("--answers")
+    p.add_argument("--answers-file")
+    p.add_argument("--wait", action="store_true", help="follow the log until the task ends")
+    p.add_argument("--timeout", type=int, default=7200)
+
     p = sub.add_parser("show", help="print a task as JSON")
     p.add_argument("task_id")
 
@@ -200,6 +234,8 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(_seed_user(args))
     elif args.command == "submit":
         asyncio.run(_submit(args))
+    elif args.command == "answer":
+        asyncio.run(_answer(args))
     elif args.command == "show":
         asyncio.run(_show(args))
 
