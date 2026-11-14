@@ -1,0 +1,167 @@
+"""Job and per-task Secret manifests (BUILD_SPEC section 10.2). Pure functions, no API calls."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from taskpod.config import Settings
+from taskpod.db.models import Task
+
+LABEL_TASK = "taskpod/task-id"
+LABEL_USER = "taskpod/user-id"
+LABEL_ATTEMPT = "taskpod/attempt"
+ANNOTATION_GIT_TOKEN_MINTED = "taskpod/git-token-minted-at"
+
+CONTAINER = "runner"
+RUNNER_UID = 10001
+GIT_TOKEN_DIR = "/secrets/git"
+PROMPT_DIR = "/task"
+
+
+@dataclass(frozen=True)
+class Resources:
+    requests_cpu: str = "500m"
+    requests_memory: str = "1Gi"
+    limits_cpu: str = "2"
+    limits_memory: str = "4Gi"
+    limits_ephemeral: str = "10Gi"
+
+
+def job_name(task: Task) -> str:
+    return f"taskpod-task-{task.short_id}-{task.attempt}"
+
+
+def labels(task: Task) -> dict[str, str]:
+    return {
+        LABEL_TASK: str(task.id),
+        LABEL_USER: str(task.user_id),
+        LABEL_ATTEMPT: str(task.attempt),
+        "app.kubernetes.io/managed-by": "taskpod",
+    }
+
+
+def task_secret(task: Task, settings: Settings, *, claude_token: str, git_token: str,
+                prompt: str, minted_at: str) -> dict:
+    """Per-task Secret. Same name as the Job; the ownerReference is added after the Job exists."""
+    string_data = {
+        "claude-token": claude_token,
+        "git-token": git_token,
+        "prompt.md": prompt,
+    }
+    if settings.egress_proxy_url:
+        string_data["proxy-url"] = settings.egress_proxy_url
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": job_name(task),
+            "namespace": settings.sandbox_namespace,
+            "labels": labels(task),
+            "annotations": {ANNOTATION_GIT_TOKEN_MINTED: minted_at},
+        },
+        "type": "Opaque",
+        "stringData": string_data,
+    }
+
+
+def _secret_env(name: str, secret: str, key: str) -> dict:
+    return {"name": name, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
+
+
+def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
+                 resources: Resources = Resources()) -> dict:
+    name = job_name(task)
+    image = settings.runner_image_wavework if task.pipeline == "wavework" else settings.runner_image
+
+    env = [_secret_env("CLAUDE_CODE_OAUTH_TOKEN", name, "claude-token")]
+    if settings.egress_proxy_url:
+        env += [
+            _secret_env("HTTPS_PROXY", name, "proxy-url"),
+            _secret_env("HTTP_PROXY", name, "proxy-url"),
+            {"name": "NO_PROXY", "value": ""},
+        ]
+    plain = {
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "TASKPOD_TASK_ID": str(task.id),
+        "TASKPOD_PIPELINE": task.pipeline,
+        "TASKPOD_REPO": task.repo,
+        "TASKPOD_GIT_HOST": settings.git_host,
+        "TASKPOD_BASE_BRANCH": task.base_branch,
+        "TASKPOD_WORK_BRANCH": task.work_branch,
+        "TASKPOD_MAX_TURNS": str(settings.max_turns),
+        "TASKPOD_TITLE": task.title,
+        "TASKPOD_GIT_AUTHOR_NAME": settings.git_author_name,
+        "TASKPOD_GIT_AUTHOR_EMAIL": settings.git_author_email,
+    }
+    env += [{"name": k, "value": v} for k, v in plain.items()]
+
+    pod_spec: dict = {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": False,
+        "enableServiceLinks": False,
+        "securityContext": {
+            "runAsNonRoot": True,
+            "runAsUser": RUNNER_UID,
+            "runAsGroup": RUNNER_UID,
+            "fsGroup": RUNNER_UID,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+        "containers": [
+            {
+                "name": CONTAINER,
+                "image": image,
+                "imagePullPolicy": "IfNotPresent",
+                "env": env,
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "securityContext": {
+                    "allowPrivilegeEscalation": False,
+                    "capabilities": {"drop": ["ALL"]},
+                    "runAsNonRoot": True,
+                    "runAsUser": RUNNER_UID,
+                    "seccompProfile": {"type": "RuntimeDefault"},
+                },
+                "resources": {
+                    "requests": {"cpu": resources.requests_cpu, "memory": resources.requests_memory},
+                    "limits": {
+                        "cpu": resources.limits_cpu,
+                        "memory": resources.limits_memory,
+                        "ephemeral-storage": resources.limits_ephemeral,
+                    },
+                },
+                # Whole-directory Secret mounts, never subPath: the kubelet only refreshes
+                # those, and the Git token is replaced while the task runs.
+                "volumeMounts": [
+                    {"name": "work", "mountPath": "/work"},
+                    {"name": "git-token", "mountPath": GIT_TOKEN_DIR, "readOnly": True},
+                    {"name": "prompt", "mountPath": PROMPT_DIR, "readOnly": True},
+                ],
+            }
+        ],
+        "volumes": [
+            {"name": "work", "emptyDir": {}},
+            {"name": "git-token", "secret": {
+                "secretName": name, "items": [{"key": "git-token", "path": "token"}],
+                "defaultMode": 0o440,
+            }},
+            {"name": "prompt", "secret": {
+                "secretName": name, "items": [{"key": "prompt.md", "path": "prompt.md"}],
+                "defaultMode": 0o440,
+            }},
+        ],
+    }
+    if runtime_class:
+        pod_spec["runtimeClassName"] = runtime_class
+
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"name": name, "namespace": settings.sandbox_namespace, "labels": labels(task)},
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": settings.timeout_for(task.pipeline),
+            "ttlSecondsAfterFinished": 600,
+            "template": {"metadata": {"labels": labels(task)}, "spec": pod_spec},
+        },
+    }

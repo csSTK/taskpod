@@ -1,0 +1,206 @@
+"""Tests that need neither Postgres nor a cluster."""
+
+import base64
+import uuid
+
+import pytest
+
+from conftest import CLAUDE_TOKEN, MASTER_KEY, make_settings
+from taskpod import vault
+from taskpod.config import ConfigError, Settings
+from taskpod.db.models import Task
+from taskpod.db.repo import work_branch_for
+from taskpod.k8s import jobs
+from taskpod.k8s.runtime import RuntimeClassMissing, select_isolation
+from taskpod.k8s.watch import parse_log
+from taskpod.redact import Redactor, redact
+from taskpod.worker import parse_termination_message
+
+REQUIRED_ENV = {
+    "TASKPOD_DATABASE_URL": "postgresql+asyncpg://x/y",
+    "TASKPOD_MASTER_KEY": MASTER_KEY,
+    "TASKPOD_GITHUB_APP_ID": "1",
+    "TASKPOD_GITHUB_APP_PRIVATE_KEY": "pem",
+    "TASKPOD_ALLOWED_REPOS": "acme/*, other/one",
+    "TASKPOD_RUNNER_IMAGE": "runner:1",
+}
+
+
+# Config
+
+def test_config_defaults():
+    s = Settings.from_env(REQUIRED_ENV)
+    assert s.model_auth == "subscription"
+    assert s.sandbox_namespace == "taskpod-sandbox"
+    assert s.task_timeout_seconds == 3600 and s.max_turns == 80 and s.max_parallel_per_user == 2
+    assert s.repo_allowed("acme/shop") and s.repo_allowed("other/one")
+    assert not s.repo_allowed("other/two") and not s.repo_allowed("evil/acme")
+
+
+@pytest.mark.parametrize("mode", ["api_key", "bedrock", "vertex"])
+def test_other_model_auth_modes_are_accepted_but_not_implemented(mode):
+    with pytest.raises(ConfigError, match="not implemented in v1"):
+        Settings.from_env({**REQUIRED_ENV, "TASKPOD_MODEL_AUTH": mode})
+
+
+def test_unknown_model_auth_is_rejected():
+    with pytest.raises(ConfigError, match="must be one of"):
+        Settings.from_env({**REQUIRED_ENV, "TASKPOD_MODEL_AUTH": "magic"})
+
+
+def test_missing_required_setting():
+    env = dict(REQUIRED_ENV)
+    del env["TASKPOD_ALLOWED_REPOS"]
+    with pytest.raises(ConfigError, match="TASKPOD_ALLOWED_REPOS"):
+        Settings.from_env(env)
+
+
+def test_repo_pipelines():
+    s = Settings.from_env({**REQUIRED_ENV, "TASKPOD_REPO_PIPELINES": '{"acme/shop": "wavework"}'})
+    assert s.pipeline_for("acme/shop") == "wavework"
+    assert s.pipeline_for("acme/other") == "plain"
+    with pytest.raises(ConfigError):
+        Settings.from_env({**REQUIRED_ENV, "TASKPOD_REPO_PIPELINES": '{"acme/shop": "fast"}'})
+
+
+# Vault
+
+def test_vault_round_trip_and_binding_to_user():
+    key = vault.load_master_key(MASTER_KEY)
+    alice, bob = uuid.uuid4(), uuid.uuid4()
+    stored = vault.encrypt(key, alice, CLAUDE_TOKEN)
+    assert CLAUDE_TOKEN not in stored
+    assert CLAUDE_TOKEN.encode() not in base64.b64decode(stored)
+    assert vault.decrypt(key, alice, stored) == CLAUDE_TOKEN
+    with pytest.raises(vault.VaultError):
+        vault.decrypt(key, bob, stored)  # user id is associated data
+    assert vault.encrypt(key, alice, CLAUDE_TOKEN) != stored  # random nonce
+
+
+def test_vault_rejects_short_key():
+    with pytest.raises(vault.VaultError):
+        vault.load_master_key(base64.b64encode(b"short").decode())
+
+
+# Redaction
+
+def test_redaction():
+    git_token = "ghs_" + "a" * 36
+    line = f"token {CLAUDE_TOKEN} and sk-ant-api03-abc_DEF-123 and {git_token} and github_pat_{'b' * 30}"
+    out = redact(line)
+    assert "sk-ant" not in out and "ghs_" not in out and "github_pat_" not in out
+    assert Redactor(["my-secret-value"])("x my-secret-value y") == "x [REDACTED] y"
+
+
+# Branches and names
+
+def test_work_branch_names():
+    tid = uuid.UUID("12345678-0000-0000-0000-000000000000")
+    assert work_branch_for(tid, "SHOP-142") == "claude/SHOP-142-12345678"
+    assert work_branch_for(tid, None) == "claude/task-12345678"
+    assert work_branch_for(tid, "  ") == "claude/task-12345678"
+    assert work_branch_for(tid, "weird key/../x") == "claude/weird-key-..-x-12345678"
+
+
+# Job manifest
+
+def _task(**kw) -> Task:
+    base = dict(id=uuid.UUID("12345678-0000-0000-0000-000000000000"), user_id=uuid.uuid4(),
+                title="Fix it", prompt="p", repo="acme/shop", base_branch="main",
+                work_branch="claude/task-12345678", pipeline="plain", attempt=2)
+    base.update(kw)
+    return Task(**base)
+
+
+def test_job_manifest_follows_spec():
+    settings = make_settings(egress_proxy_url="http://proxy.taskpod-system:3128")
+    m = jobs.job_manifest(_task(), settings, runtime_class="gvisor")
+    assert m["metadata"]["name"] == "taskpod-task-12345678-2"
+    spec = m["spec"]
+    assert spec["backoffLimit"] == 0
+    assert spec["activeDeadlineSeconds"] == 3600
+    assert spec["ttlSecondsAfterFinished"] == 600
+    pod = spec["template"]["spec"]
+    assert pod["restartPolicy"] == "Never"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["runtimeClassName"] == "gvisor"
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    assert pod["securityContext"]["runAsUser"] == 10001
+    assert pod["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    c = pod["containers"][0]
+    assert c["securityContext"]["allowPrivilegeEscalation"] is False
+    assert c["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    assert c["resources"]["limits"]["ephemeral-storage"] == "10Gi"
+
+    env = {e["name"]: e for e in c["env"]}
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "GIT_TOKEN" not in env  # the Git token is a mounted file
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["key"] == "claude-token"
+    assert env["HTTPS_PROXY"]["valueFrom"]["secretKeyRef"]["key"] == "proxy-url"
+    assert env["NO_PROXY"]["value"] == ""
+    assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]["value"] == "1"
+    assert env["DISABLE_AUTOUPDATER"]["value"] == "1"
+    assert env["TASKPOD_WORK_BRANCH"]["value"] == "claude/task-12345678"
+    assert not any("--bare" in str(v) for v in env.values())
+
+    mounts = {v["mountPath"]: v for v in c["volumeMounts"]}
+    assert set(mounts) == {"/work", "/secrets/git", "/task"}
+    assert all("subPath" not in v for v in c["volumeMounts"])
+    labels = m["metadata"]["labels"]
+    assert labels["taskpod/task-id"] == "12345678-0000-0000-0000-000000000000"
+    assert "taskpod/user-id" in labels
+
+
+def test_job_manifest_without_proxy_or_runtime_class():
+    m = jobs.job_manifest(_task(), make_settings(), runtime_class=None)
+    pod = m["spec"]["template"]["spec"]
+    assert "runtimeClassName" not in pod
+    names = {e["name"] for e in pod["containers"][0]["env"]}
+    assert "HTTPS_PROXY" not in names
+
+
+def test_task_secret():
+    s = jobs.task_secret(_task(), make_settings(), claude_token="c", git_token="g", prompt="do it",
+                         minted_at="2026-01-01T00:00:00+00:00")
+    assert s["metadata"]["name"] == "taskpod-task-12345678-2"
+    assert s["stringData"] == {"claude-token": "c", "git-token": "g", "prompt.md": "do it"}
+    assert s["metadata"]["annotations"][jobs.ANNOTATION_GIT_TOKEN_MINTED] == "2026-01-01T00:00:00+00:00"
+
+
+# Isolation
+
+@pytest.mark.parametrize("classes,expected", [
+    ([], (None, "plain")),
+    ([("gvisor", "runsc")], ("gvisor", "gvisor")),
+    ([("gvisor", "runsc"), ("kata", "kata-qemu")], ("kata", "kata")),
+    ([("other", "crun")], (None, "plain")),
+])
+def test_isolation_auto(classes, expected):
+    iso = select_isolation("auto", classes)
+    assert (iso.runtime_class, iso.mode) == expected
+
+
+def test_isolation_named_and_none():
+    assert select_isolation("none", [("kata", "kata")]).mode == "plain"
+    assert select_isolation("sandboxed", [("sandboxed", "runsc")]).mode == "gvisor"
+    with pytest.raises(RuntimeClassMissing):
+        select_isolation("sandboxed", [])
+
+
+# Pod output
+
+def test_parse_log_keeps_order_and_text():
+    raw = ("2026-11-14T16:09:39.532123456Z [taskpod] cloning\n"
+           "2026-11-14T16:09:40Z claude: hi there\n"
+           "garbage\n")
+    lines = parse_log(raw)
+    assert [line.text for line in lines] == ["[taskpod] cloning", "claude: hi there"]
+    assert lines[0].at < lines[1].at
+    assert lines[0].at.microsecond == 532123
+
+
+def test_parse_termination_message():
+    assert parse_termination_message('{"result":"ok","commit":"a","summary":"s"}').commit == "a"
+    assert parse_termination_message("") is None
+    assert parse_termination_message("not json") is None
+    assert parse_termination_message('{"no":"result"}') is None

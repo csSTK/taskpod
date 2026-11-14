@@ -1,0 +1,348 @@
+"""Reconcile loop (BUILD_SPEC section 9).
+
+Idempotent and restart-safe: every tick re-reads Postgres and Kubernetes and moves each task
+one step forward. Nothing needed for correctness is held in memory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from taskpod import vault
+from taskpod.config import Settings
+from taskpod.db import repo
+from taskpod.db.models import FailureReason, Task, TaskStatus, User
+from taskpod.git.base import GitHost, GitHostError, PullRequestSpec
+from taskpod.k8s import jobs
+from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
+from taskpod.logs import audit
+from taskpod.redact import Redactor
+
+log = logging.getLogger("taskpod.worker")
+
+# Runner result codes that map one-to-one to a failure_reason (BUILD_SPEC 10.3).
+RESULT_FAILURES = {
+    "no_changes": FailureReason.NO_CHANGES,
+    "clone_failed": FailureReason.CLONE_FAILED,
+    "token_rejected": FailureReason.TOKEN_REJECTED,
+    "plan_limit": FailureReason.PLAN_LIMIT,
+    "max_turns": FailureReason.MAX_TURNS,
+    "push_failed": FailureReason.PUSH_FAILED,
+    "pipeline_not_installed": FailureReason.PIPELINE_NOT_INSTALLED,
+}
+IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
+QUESTIONS_MARKER = "TASKPOD_QUESTIONS "
+ISOLATION_TTL_SECONDS = 600
+
+STAGE_RUNNER = "runner"
+STAGE_ORCHESTRATOR = "orchestrator"
+
+
+@dataclass(frozen=True)
+class RunnerResult:
+    result: str
+    commit: str | None = None
+    summary: str | None = None
+
+
+def parse_termination_message(message: str | None) -> RunnerResult | None:
+    if not message:
+        return None
+    try:
+        data = json.loads(message)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("result"), str):
+        return None
+    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"))
+
+
+def pr_title(task: Task) -> str:
+    return f"{task.ticket_key}: {task.title}" if task.ticket_key else task.title
+
+
+def pr_body(task: Task, user: User) -> str:
+    who = user.display_name or user.subject
+    summary = (task.summary or "").strip() or "_No summary was returned by the session._"
+    return (
+        f"{summary}\n\n---\n\n"
+        f"Submitted by {who} · Taskpod task `{task.id}` · pipeline `{task.pipeline}`\n\n"
+        "This change was produced by an automated Claude Code session and needs human review."
+    )
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Worker:
+    def __init__(self, settings: Settings, sessions: async_sessionmaker[AsyncSession], cluster, git: GitHost):
+        self.settings = settings
+        self.sessions = sessions
+        self.cluster = cluster
+        self.git = git
+        self.master_key = vault.load_master_key(settings.master_key)
+        self._isolation_cache: tuple[float, list[tuple[str, str]]] | None = None
+
+    # Loop
+
+    async def run_forever(self) -> None:
+        log.info("reconcile loop started", extra={"interval": self.settings.reconcile_interval_seconds})
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("reconcile tick failed")
+            await asyncio.sleep(self.settings.reconcile_interval_seconds)
+
+    async def tick(self) -> None:
+        await self.promote_queued()
+        async with self.sessions() as s:
+            with_pod = await repo.tasks_in(s, TaskStatus.WITH_POD)
+            pushing = await repo.tasks_in(s, (TaskStatus.PUSHING,))
+        for task in with_pod:
+            await self._guard(task.id, self.reconcile_pod_task)
+        for task in pushing:
+            await self._guard(task.id, self.open_pull_request)
+        await self.sweep()
+
+    async def _guard(self, task_id: uuid.UUID, step) -> None:
+        """One task's error must not stop the others."""
+        try:
+            await step(task_id)
+        except Exception:
+            log.exception("reconcile step failed", extra={"task_id": str(task_id), "step": step.__name__})
+
+    # Step 1: queued -> starting
+
+    async def promote_queued(self) -> None:
+        async with self.sessions() as s:
+            user_ids = await repo.users_with_queued_tasks(s)
+        for user_id in user_ids:
+            async with self.sessions() as s, s.begin():
+                total, wavework = await repo.active_counts(s, user_id)
+                for task in await repo.lock_queued_for_user(s, user_id):
+                    if total >= self.settings.max_parallel_per_user:
+                        break
+                    if task.pipeline == "wavework" and wavework >= self.settings.wavework_max_parallel_per_user:
+                        continue
+                    task.status = TaskStatus.STARTING
+                    task.job_name = jobs.job_name(task)
+                    task.started_at = task.started_at or now()
+                    total += 1
+                    wavework += task.pipeline == "wavework"
+                    await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                         f"starting attempt {task.attempt}", Redactor())
+
+    # Steps 2-4: create the Job, follow the pod, read the result
+
+    async def reconcile_pod_task(self, task_id: uuid.UUID) -> None:
+        async with self.sessions() as s, s.begin():
+            task = await s.get(Task, task_id, with_for_update=True)
+            if task is None or task.status not in TaskStatus.WITH_POD:
+                return
+            job = await self.cluster.get_job(task.job_name)
+            if job is None:
+                if task.status == TaskStatus.STARTING:
+                    await self._create_job(s, task)
+                else:
+                    await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
+                                       "The Job disappeared while the task was running")
+                return
+
+            pod = await self.cluster.get_pod(task.job_name)
+            if pod is not None:
+                await self._stream_logs(s, task, pod.name)
+                if task.status == TaskStatus.STARTING and pod.started:
+                    task.status = TaskStatus.RUNNING
+                    await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "running", Redactor())
+
+            if job.failed_reason == "DeadlineExceeded":
+                timeout = self.settings.timeout_for(task.pipeline)
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
+                                   f"The task ran longer than {timeout} seconds")
+                return
+            if pod is not None and pod.terminated:
+                await self._handle_result(s, task, pod)
+                return
+            if job.failed_reason:
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
+                                   f"The Job failed: {job.failed_reason}")
+                return
+            if pod is not None and pod.waiting_reason in IMAGE_ERRORS:
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
+                                   f"The runner image could not be pulled: {pod.waiting_reason}")
+                return
+
+            await self._refresh_git_token(task)
+
+    async def _create_job(self, s: AsyncSession, task: Task) -> None:
+        settings = self.settings
+        if task.pipeline == "wavework" and not settings.runner_image_wavework:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
+                               "No runner image is configured for the wavework pipeline")
+            return
+        try:
+            isolation = await self._isolation()
+        except RuntimeClassMissing as exc:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
+            return
+
+        stored = await self.cluster.read_user_secret(vault.user_secret_name(task.user_id))
+        if stored is None:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.NO_TOKEN,
+                               "The submitting user has no Claude token saved")
+            return
+        try:
+            claude_token = vault.decrypt(self.master_key, task.user_id, stored)
+        except vault.VaultError as exc:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
+            return
+        try:
+            git_token = await self.git.sandbox_token(task.repo)
+        except GitHostError as exc:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
+            return
+
+        secret = jobs.task_secret(task, settings, claude_token=claude_token, git_token=git_token,
+                                  prompt=task.prompt, minted_at=now().isoformat())
+        manifest = jobs.job_manifest(task, settings, runtime_class=isolation.runtime_class)
+        del claude_token, git_token
+
+        await self.cluster.create_secret(secret)
+        await self.cluster.create_job(manifest)
+        job = await self.cluster.get_job(task.job_name)
+        if job is not None:
+            await self.cluster.set_secret_owner(task.job_name, job)
+        task.isolation = isolation.mode
+        await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                             f"job {task.job_name} created, isolation {isolation.mode}", Redactor())
+        audit(log, "job_created", task_id=str(task.id), user_id=str(task.user_id),
+              repo=task.repo, isolation=isolation.mode)
+
+    async def _isolation(self) -> Isolation:
+        cached = self._isolation_cache
+        if cached is None or time.monotonic() - cached[0] > ISOLATION_TTL_SECONDS:
+            cached = (time.monotonic(), await self.cluster.runtime_classes())
+            self._isolation_cache = cached
+        return select_isolation(self.settings.runtime_class, cached[1])
+
+    async def _stream_logs(self, s: AsyncSession, task: Task, pod_name: str) -> None:
+        last = await repo.last_event_time(s, task.id, STAGE_RUNNER)
+        redactor = Redactor()
+        for line in await self.cluster.pod_logs(pod_name):
+            if last is None or line.at > last:
+                await repo.add_event(s, task.id, STAGE_RUNNER, line.text, redactor, at=line.at)
+
+    async def _handle_result(self, s: AsyncSession, task: Task, pod) -> None:
+        result = parse_termination_message(pod.termination_message)
+        if result is None:
+            job = await self.cluster.get_job(task.job_name)
+            if job is not None and not job.failed_reason and not job.succeeded:
+                # A pod killed by the deadline can terminate before the Job is marked
+                # DeadlineExceeded. Wait for the Job condition so a timeout is reported as one.
+                return
+            reason = pod.terminated_reason or "no result"
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
+                               f"The runner ended without a result ({reason}, exit code {pod.exit_code})")
+            return
+        task.summary = result.summary
+        task.commit_sha = result.commit
+        if result.result == "ok":
+            task.status = TaskStatus.PUSHING
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"runner finished, commit {result.commit}", Redactor())
+            await self._delete_sandbox(task)
+        elif result.result == "needs_input":
+            questions = await self._read_questions(task.id, pod.name)
+            task.questions = questions
+            await repo.add_event(s, task.id, "questions", questions or "", Redactor())
+            await self._finish(s, task, TaskStatus.NEEDS_INPUT, None, None)
+        elif result.result in RESULT_FAILURES:
+            await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result], result.summary)
+        else:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
+                               result.summary or f"The runner reported {result.result!r}")
+
+    async def _read_questions(self, task_id: uuid.UUID, pod_name: str) -> str | None:
+        for line in reversed(await self.cluster.pod_logs(pod_name)):
+            if line.text.startswith(QUESTIONS_MARKER):
+                return line.text[len(QUESTIONS_MARKER):]
+        log.warning("needs_input without a questions marker", extra={"task_id": str(task_id)})
+        return None
+
+    async def _refresh_git_token(self, task: Task) -> None:
+        annotations = await self.cluster.get_secret_annotations(task.job_name)
+        if annotations is None:
+            return
+        minted = annotations.get(jobs.ANNOTATION_GIT_TOKEN_MINTED)
+        try:
+            age = (now() - datetime.fromisoformat(minted)).total_seconds() if minted else None
+        except ValueError:
+            age = None
+        if age is not None and age < self.settings.git_token_refresh_seconds:
+            return
+        token = await self.git.sandbox_token(task.repo)
+        await self.cluster.update_git_token(task.job_name, token, now().isoformat())
+        log.info("git token refreshed", extra={"task_id": str(task.id)})
+
+    # Step 5: pushing -> done
+
+    async def open_pull_request(self, task_id: uuid.UUID) -> None:
+        async with self.sessions() as s, s.begin():
+            task = await s.get(Task, task_id, with_for_update=True)
+            if task is None or task.status != TaskStatus.PUSHING:
+                return
+            user = await s.get(User, task.user_id)
+            spec = PullRequestSpec(repo=task.repo, title=pr_title(task), body=pr_body(task, user),
+                                   base=task.base_branch, head=task.work_branch)
+            try:
+                task.pr_url = await self.git.open_pull_request(spec)
+            except GitHostError as exc:
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.PR_FAILED, str(exc))
+                return
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url}", Redactor())
+            await self._finish(s, task, TaskStatus.DONE, None, None)
+
+    # Step 6: clean up
+
+    async def _finish(self, s: AsyncSession, task: Task, status: str, reason: str | None,
+                      detail: str | None) -> None:
+        task.status = status
+        task.failure_reason = reason
+        task.failure_detail = Redactor()(detail)[:4000] if detail else None
+        if status in TaskStatus.TERMINAL:
+            task.finished_at = now()
+        line = status if reason is None else f"{status}: {reason}"
+        await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, line, Redactor())
+        audit(log, "task_" + status, task_id=str(task.id), user_id=str(task.user_id), reason=reason)
+        await self._delete_sandbox(task)
+
+    async def _delete_sandbox(self, task: Task) -> None:
+        if task.job_name:
+            await self.cluster.delete_job(task.job_name)
+            await self.cluster.delete_secret(task.job_name)
+
+    async def sweep(self) -> None:
+        """Delete Jobs and Secrets that no task in `starting` or `running` owns.
+
+        Covers a crash between a status change and its cleanup, and per-task Secrets left
+        behind for any other reason. A Secret of a task that is still `starting` or
+        `running` is never deleted, whatever its age (BUILD_SPEC section 11).
+        """
+        async with self.sessions() as s:
+            live = {t.job_name for t in await repo.tasks_in(s, TaskStatus.WITH_POD)}
+        for name, _task_id in await self.cluster.list_task_jobs():
+            if name not in live:
+                await self.cluster.delete_job(name)
+        for secret in await self.cluster.list_task_secrets():
+            if secret.name not in live:
+                await self.cluster.delete_secret(secret.name)

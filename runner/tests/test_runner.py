@@ -1,0 +1,271 @@
+"""Runner tests: result mapping on real CLI captures, and the entrypoint inside the runner image.
+
+The entrypoint tests need Docker and the image built as `taskpod-runner:dev`
+(or TASKPOD_TEST_RUNNER_IMAGE). `claude` is replaced by fake-claude.sh.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).parent
+RUNNER = HERE.parent
+FIXTURES = HERE / "fixtures"
+IMAGE = os.environ.get("TASKPOD_TEST_RUNNER_IMAGE", "taskpod-runner:dev")
+
+
+def map_result(fixture: str) -> tuple[str, str]:
+    out = subprocess.run(
+        ["jq", "-nR", "-r", "-f", str(RUNNER / "result.jq")],
+        stdin=(FIXTURES / fixture).open(), capture_output=True, text=True, check=True,
+    ).stdout.rstrip("\n")
+    code, _, summary = out.partition("\t")
+    return code, summary
+
+
+# Result mapping
+
+def test_ok_capture():
+    code, summary = map_result("ok.jsonl")
+    assert code == "ok"
+    assert "b.txt" in summary
+
+
+def test_invalid_token_capture():
+    assert map_result("invalid_token.jsonl") == (
+        "token_rejected", "Failed to authenticate. API Error: 401 OAuth access token is invalid.")
+
+
+def test_max_turns_capture():
+    assert map_result("max_turns.jsonl")[0] == "max_turns"
+
+
+def test_plan_limit_synthetic():
+    assert map_result("plan_limit.synthetic.jsonl")[0] == "plan_limit"
+
+
+def test_no_result_event_is_error(tmp_path):
+    f = tmp_path / "x.jsonl"
+    f.write_text('{"type":"system","subtype":"init"}\nnot json at all\n')
+    out = subprocess.run(["jq", "-nR", "-r", "-f", str(RUNNER / "result.jq")], stdin=f.open(),
+                         capture_output=True, text=True, check=True).stdout
+    assert out.startswith("error\t")
+
+
+def test_condense_produces_readable_lines():
+    out = subprocess.run(["jq", "-R", "-r", "-f", str(RUNNER / "condense.jq")],
+                         stdin=(FIXTURES / "ok.jsonl").open(), capture_output=True, text=True, check=True).stdout
+    assert "claude: session started" in out
+    assert "tool: " in out
+    assert "claude: finished (success" in out
+
+
+# Entrypoint in the image
+
+def _docker_ok() -> bool:
+    if not shutil.which("docker"):
+        return False
+    return subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode == 0
+
+
+needs_image = pytest.mark.skipif(not _docker_ok(), reason=f"docker image {IMAGE} not available")
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def sandbox(tmp_path):
+    """A bare 'remote' repository with one commit on main, plus mount directories."""
+    remote = tmp_path / "remote" / "repo.git"
+    seed = tmp_path / "seed"
+    git("init", "-q", "--bare", "-b", "main", str(remote))
+    git("init", "-q", "-b", "main", str(seed))
+    (seed / "README.md").write_text("# Test repo\n")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=seed)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=seed)
+    git("push", "-q", str(remote), "main", cwd=seed)
+
+    for d in ("out", "task", "secrets"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "task" / "prompt.md").write_text("Add the line 'hello' to README.md\n")
+    (tmp_path / "secrets" / "token").write_text("ghs_first_token_value_0000000000000000\n")
+    for p in tmp_path.rglob("*"):
+        p.chmod(0o777 if p.is_dir() else 0o666)
+    tmp_path.chmod(0o777)
+    return tmp_path
+
+
+def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, secrets_writable=False):
+    env = {
+        "TASKPOD_TASK_ID": "11111111-2222-3333-4444-555555555555",
+        "TASKPOD_REPO": "acme/shop",
+        "TASKPOD_GIT_HOST": "github.com",
+        "TASKPOD_GIT_REMOTE_URL": "file:///remote/repo.git",
+        "TASKPOD_BASE_BRANCH": "main",
+        "TASKPOD_WORK_BRANCH": "claude/task-11111111",
+        "TASKPOD_TITLE": "Add hello to README",
+        "TASKPOD_MAX_TURNS": "7",
+        "TASKPOD_TERMINATION_LOG": "/out/termination-log",
+        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test",
+        "FAKE_CLAUDE_MODE": mode,
+        "PATH": "/fake:/usr/local/bin:/usr/bin:/bin",
+        # The bind-mounted remote belongs to the host user.
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+        **(extra_env or {}),
+    }
+    args = ["docker", "run", "--rm",
+            "-v", f"{sandbox / 'remote'}:/remote",
+            "-v", f"{sandbox / 'out'}:/out",
+            "-v", f"{sandbox / 'task'}:/task:ro",
+            "-v", f"{sandbox / 'secrets'}:/secrets/git" + ("" if secrets_writable else ":ro"),
+            "-v", f"{FIXTURES}:/fixtures:ro",
+            "-v", f"{HERE / 'fake-claude.sh'}:/fake/claude:ro"]
+    for k, v in env.items():
+        args += ["-e", f"{k}={v}"]
+    if command:
+        args += ["--entrypoint", "bash", IMAGE, "-c", command]
+    else:
+        args.append(IMAGE)
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    term = sandbox / "out" / "termination-log"
+    result = json.loads(term.read_text()) if term.exists() else None
+    return proc, result
+
+
+def remote_branches(sandbox: Path) -> list[str]:
+    out = git("--git-dir", str(sandbox / "remote" / "repo.git"), "branch", "--format=%(refname:short)")
+    return sorted(out.split())
+
+
+@needs_image
+def test_change_is_committed_and_pushed_to_work_branch_only(sandbox):
+    proc, result = run_entrypoint(sandbox, "edit")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert result["result"] == "ok"
+    assert "b.txt" in result["summary"]
+    assert remote_branches(sandbox) == ["claude/task-11111111", "main"]
+
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert git(*gd, "rev-parse", "claude/task-11111111") == result["commit"]
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "init"  # base branch untouched
+    message = git(*gd, "log", "-1", "--format=%B", "claude/task-11111111")
+    assert message.startswith("Add hello to README")
+    assert "Task: 11111111-2222-3333-4444-555555555555" in message
+    assert "hello" in git(*gd, "show", "claude/task-11111111:README.md")
+
+    # Live log lines are condensed, not raw JSON
+    assert "[taskpod] cloning acme/shop (main)" in proc.stdout
+    assert "claude: session started" in proc.stdout
+    assert '{"type"' not in proc.stdout
+
+
+@needs_image
+def test_claude_invocation(sandbox):
+    run_entrypoint(sandbox, "edit")
+    args = (sandbox / "out" / "claude-args").read_text().split("\0")[:-1]
+    assert args[0] == "-p"
+    assert "Add the line 'hello' to README.md" in args[1]
+    assert "Do not run `git push`" in args[1]
+    assert args[2:] == ["--output-format", "stream-json", "--verbose", "--max-turns", "7",
+                        "--dangerously-skip-permissions"]
+    assert "--bare" not in args
+    env = (sandbox / "out" / "claude-env").read_text()
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" in env
+    assert "DISABLE_AUTOUPDATER=1" in env
+
+
+@needs_image
+def test_agent_commit_is_kept(sandbox):
+    proc, result = run_entrypoint(sandbox, "commit")
+    assert result["result"] == "ok", proc.stdout
+    assert "claude/task-11111111" in remote_branches(sandbox)
+
+
+@needs_image
+def test_no_changes(sandbox):
+    proc, result = run_entrypoint(sandbox, "noop")
+    assert proc.returncode != 0
+    assert result["result"] == "no_changes"
+    assert remote_branches(sandbox) == ["main"]
+
+
+@needs_image
+def test_token_rejected(sandbox):
+    _, result = run_entrypoint(sandbox, "bad_token")
+    assert result["result"] == "token_rejected"
+    assert remote_branches(sandbox) == ["main"]
+
+
+@needs_image
+def test_max_turns_does_not_push(sandbox):
+    _, result = run_entrypoint(sandbox, "max_turns")
+    assert result["result"] == "max_turns"
+    assert remote_branches(sandbox) == ["main"]
+
+
+@needs_image
+def test_plan_limit(sandbox):
+    _, result = run_entrypoint(sandbox, "plan")
+    assert result["result"] == "plan_limit"
+
+
+@needs_image
+def test_crash_without_output_is_error(sandbox):
+    _, result = run_entrypoint(sandbox, "crash")
+    assert result["result"] == "error"
+
+
+@needs_image
+def test_clone_failed(sandbox):
+    _, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_BASE_BRANCH": "does-not-exist"})
+    assert result["result"] == "clone_failed"
+
+
+@needs_image
+def test_push_failed(sandbox):
+    hook = sandbox / "remote" / "repo.git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho rejected >&2\nexit 1\n")
+    hook.chmod(0o777)
+    _, result = run_entrypoint(sandbox, "edit")
+    assert result["result"] == "push_failed"
+    assert result["commit"]
+
+
+@needs_image
+def test_long_multibyte_summary_fits_termination_message(sandbox):
+    _, result = run_entrypoint(sandbox, "long")
+    raw = (sandbox / "out" / "termination-log").read_bytes()
+    assert len(raw) <= 4000
+    raw.decode("utf-8")  # still valid UTF-8 after byte truncation
+    assert result["result"] == "ok"
+    assert result["summary"].startswith('é"')
+
+
+@needs_image
+def test_refuses_to_run_as_root(sandbox):
+    proc = subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{sandbox / 'out'}:/out",
+                           "-e", "TASKPOD_TERMINATION_LOG=/out/termination-log", IMAGE],
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode != 0
+    result = json.loads((sandbox / "out" / "termination-log").read_text())
+    assert result["result"] == "error" and "root" in result["summary"]
+
+
+@needs_image
+def test_credential_helper_reads_token_file_on_every_call(sandbox):
+    query = "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill | grep password"
+    command = (f"/entrypoint.sh >/dev/null; {query}; "
+               "echo ghs_second_token_value_000000000000000 > /secrets/git/token; "
+               f"{query}; git config --global --list | grep -c ghs_ || true")
+    proc, _ = run_entrypoint(sandbox, "edit", command=command, secrets_writable=True)
+    lines = proc.stdout.split()
+    assert lines == ["password=ghs_first_token_value_0000000000000000",
+                     "password=ghs_second_token_value_000000000000000",
+                     "0"], proc.stdout + proc.stderr

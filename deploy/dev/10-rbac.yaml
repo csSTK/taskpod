@@ -1,0 +1,87 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: taskpod
+  namespace: taskpod-system
+---
+# Sandbox namespace: create and watch Jobs, their Secrets, and read Pod logs. Nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: taskpod-orchestrator
+  namespace: taskpod-sandbox
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "get", "list", "patch", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: taskpod-orchestrator
+  namespace: taskpod-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: taskpod
+    namespace: taskpod-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: taskpod-orchestrator
+---
+# System namespace: the token vault (one Secret per user).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: taskpod-vault
+  namespace: taskpod-system
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "get", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: taskpod-vault
+  namespace: taskpod-system
+subjects:
+  - kind: ServiceAccount
+    name: taskpod
+    namespace: taskpod-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: taskpod-vault
+---
+# Isolation auto-detect lists RuntimeClasses, which are cluster-scoped. Read-only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: taskpod-runtimeclass-reader
+rules:
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: taskpod-runtimeclass-reader
+subjects:
+  - kind: ServiceAccount
+    name: taskpod
+    namespace: taskpod-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: taskpod-runtimeclass-reader

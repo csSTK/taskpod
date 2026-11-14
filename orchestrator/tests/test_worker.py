@@ -1,0 +1,346 @@
+"""Reconcile loop against a real Postgres and an in-memory cluster and Git host.
+
+These cover the orchestrator side of the M1 acceptance tests. The same scenarios run end to end
+against kind in tests/e2e.
+"""
+
+import json
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select
+
+from conftest import CLAUDE_TOKEN, make_settings
+from taskpod.db import repo
+from taskpod.db.models import Task, TaskEvent
+from taskpod.git.base import PullRequestSpec
+from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED
+from taskpod.worker import Worker
+
+
+async def submit(sessions, user, *, repo_name="acme/shop", ticket_key=None, pipeline="plain") -> uuid.UUID:
+    async with sessions() as s, s.begin():
+        task = await repo.create_task(s, user=user, repo=repo_name, title="Add a line to README",
+                                      prompt="Add the line 'hello' to README.md", pipeline=pipeline,
+                                      ticket_key=ticket_key)
+        return task.id
+
+
+async def load(sessions, task_id) -> Task:
+    async with sessions() as s:
+        return await s.get(Task, task_id)
+
+
+async def events(sessions, task_id) -> list[str]:
+    async with sessions() as s:
+        rows = await s.execute(select(TaskEvent).where(TaskEvent.task_id == task_id).order_by(TaskEvent.id))
+        return [f"[{e.stage}] {e.line}" for e in rows.scalars()]
+
+
+def ok_message(commit="abc123", summary="Added hello to README."):
+    return json.dumps({"result": "ok", "commit": commit, "summary": summary})
+
+
+async def test_task_runs_to_pull_request_and_cleans_up(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user, ticket_key="SHOP-142")
+
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert task.status == "starting"
+    assert task.isolation == "plain"
+    assert task.job_name == f"taskpod-task-{task_id.hex[:8]}-1"
+    assert task.work_branch == f"claude/SHOP-142-{task_id.hex[:8]}"
+    secret = cluster.secrets[task.job_name]
+    assert secret.data["claude-token"] == CLAUDE_TOKEN
+    assert secret.data["git-token"] == git.minted[0]
+    assert secret.owner == cluster.jobs[task.job_name].state.uid
+
+    cluster.start_pod(task.job_name)
+    cluster.log(task.job_name, "[taskpod] cloning acme/shop (main)")
+    await worker.tick()
+    assert (await load(sessions, task_id)).status == "running"
+
+    cluster.log(task.job_name, "claude: done")
+    cluster.terminate(task.job_name, ok_message())
+    await worker.tick()
+    task = await load(sessions, task_id)
+    # PR opened in the same tick as pushing is reached, or the next one
+    if task.status == "pushing":
+        await worker.tick()
+        task = await load(sessions, task_id)
+    assert task.status == "done"
+    assert task.pr_url == "https://github.com/acme/shop/pull/1"
+    assert task.commit_sha == "abc123"
+
+    pr, _ = git.prs[task.work_branch]
+    assert pr.title == "SHOP-142: Add a line to README"
+    assert pr.base == "main" and pr.head == task.work_branch
+    assert "Added hello to README." in pr.body
+    assert "Alice Example" in pr.body and str(task_id) in pr.body
+    assert "needs human review" in pr.body
+
+    # M1 test 2: nothing left behind
+    assert cluster.jobs == {} and cluster.secrets == {}
+    log = await events(sessions, task_id)
+    assert "[runner] [taskpod] cloning acme/shop (main)" in log
+    assert "[runner] claude: done" in log
+
+
+async def test_no_changes(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({"result": "no_changes", "summary": "Nothing to do."}), exit_code=1)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "no_changes")
+    assert cluster.jobs == {} and cluster.secrets == {}
+    assert git.prs == {}
+
+
+async def test_timeout(sessions, user, cluster, git):
+    worker = Worker(make_settings(task_timeout_seconds=30), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    assert cluster.jobs[name].manifest["spec"]["activeDeadlineSeconds"] == 30
+    cluster.start_pod(name)
+    await worker.tick()
+    cluster.deadline(name)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "timeout")
+    assert name not in cluster.jobs
+
+
+async def test_wavework_uses_its_own_timeout(sessions, user, cluster, git):
+    worker = Worker(make_settings(task_timeout_seconds=30, wavework_timeout_seconds=7200), sessions, cluster, git)
+    task_id = await submit(sessions, user, pipeline="wavework")
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    spec = cluster.jobs[name].manifest["spec"]
+    assert spec["activeDeadlineSeconds"] == 7200
+    assert spec["template"]["spec"]["containers"][0]["image"] == "taskpod-runner-wavework:test"
+
+
+async def test_token_rejected(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({
+        "result": "token_rejected", "summary": "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+    }), exit_code=1)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "token_rejected")
+
+
+async def test_tokens_never_reach_events_or_logs(sessions, user, cluster, git, caplog):
+    caplog.set_level(logging.DEBUG)
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    git_token = cluster.secrets[name].data["git-token"]
+    cluster.start_pod(name)
+    cluster.log(name, f"leaked: CLAUDE_CODE_OAUTH_TOKEN={CLAUDE_TOKEN}")
+    cluster.log(name, f"leaked: password={git_token}")
+    cluster.terminate(name, json.dumps({"result": "error", "summary": f"oops {CLAUDE_TOKEN} {git_token}"}), 1)
+    await worker.tick()
+
+    text = "\n".join(await events(sessions, task_id))
+    task = await load(sessions, task_id)
+    for token in (CLAUDE_TOKEN, git_token):
+        assert token not in text
+        assert token not in (task.failure_detail or "")
+        assert token not in caplog.text
+    assert "[REDACTED]" in text
+
+
+async def test_restart_while_running_reaches_terminal_state(sessions, user, cluster, git):
+    first = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await first.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.log(name, "line before restart")
+    await first.tick()
+    assert (await load(sessions, task_id)).status == "running"
+
+    # The orchestrator is killed; a fresh process with no memory takes over.
+    del first
+    second = Worker(make_settings(), sessions, cluster, git)
+    cluster.log(name, "line after restart")
+    cluster.terminate(name, ok_message())
+    await second.tick()
+    await second.tick()
+    task = await load(sessions, task_id)
+    assert task.status == "done"
+    log = await events(sessions, task_id)
+    assert log.count("[runner] line before restart") == 1
+    assert log.count("[runner] line after restart") == 1
+    assert len(git.minted) == 1  # no second Job was created
+
+
+async def test_restart_between_pushing_and_pr_saved_does_not_open_a_second_pr(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, ok_message())
+    await worker.reconcile_pod_task(task_id)
+    task = await load(sessions, task_id)
+    assert task.status == "pushing"
+    # Simulate: PR created on GitHub, then crash before the URL was stored.
+    await git.open_pull_request(PullRequestSpec(
+        repo=task.repo, title="t", body="b", base=task.base_branch, head=task.work_branch))
+    await Worker(make_settings(), sessions, cluster, git).tick()
+    assert (await load(sessions, task_id)).status == "done"
+    assert len(git.prs) == 1
+
+
+async def test_git_token_is_refreshed_while_running(sessions, user, cluster, git):
+    worker = Worker(make_settings(git_token_refresh_seconds=60), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    await worker.tick()
+    assert cluster.secrets[name].data["git-token"] == git.minted[0]
+
+    old = (datetime.now(timezone.utc) - timedelta(seconds=61)).isoformat()
+    cluster.secrets[name].annotations[ANNOTATION_GIT_TOKEN_MINTED] = old
+    await worker.tick()
+    assert len(git.minted) == 2
+    assert cluster.secrets[name].data["git-token"] == git.minted[1]
+    assert cluster.secrets[name].annotations[ANNOTATION_GIT_TOKEN_MINTED] != old
+
+
+async def test_same_ticket_twice_gets_two_branches(sessions, user, cluster, git):
+    a = await load(sessions, await submit(sessions, user, ticket_key="SHOP-142"))
+    b = await load(sessions, await submit(sessions, user, ticket_key="SHOP-142"))
+    assert a.work_branch != b.work_branch
+    assert a.work_branch.startswith("claude/SHOP-142-") and b.work_branch.startswith("claude/SHOP-142-")
+
+
+async def test_parallel_limits(sessions, user, cluster, git):
+    worker = Worker(make_settings(max_parallel_per_user=2, wavework_max_parallel_per_user=1),
+                    sessions, cluster, git)
+    w1 = await submit(sessions, user, pipeline="wavework")
+    w2 = await submit(sessions, user, pipeline="wavework")
+    p1 = await submit(sessions, user)
+    p2 = await submit(sessions, user)
+    await worker.promote_queued()
+    statuses = {t: (await load(sessions, t)).status for t in (w1, w2, p1, p2)}
+    assert statuses == {w1: "starting", w2: "queued", p1: "starting", p2: "queued"}
+
+
+async def test_failed_pod_without_result_waits_for_job_condition(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, None, exit_code=137)
+    await worker.tick()
+    assert (await load(sessions, task_id)).status == "running"
+    cluster.fail_job(name, "DeadlineExceeded")
+    await worker.tick()
+    assert (await load(sessions, task_id)).failure_reason == "timeout"
+
+
+async def test_crashed_pod_is_pod_error(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, None, exit_code=137)
+    cluster.fail_job(name, "BackoffLimitExceeded")
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "pod_error")
+
+
+async def test_image_pull_error_fails_fast(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    cluster.image_error((await load(sessions, task_id)).job_name)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "pod_error")
+
+
+async def test_missing_user_token(sessions, user, cluster, git):
+    cluster.user_secrets.clear()
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "no_token")
+
+
+async def test_pr_failure(sessions, user, cluster, git):
+    git.fail_pr = True
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, ok_message())
+    await worker.tick()
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "pr_failed")
+
+
+async def test_needs_input_reads_questions_and_frees_the_slot(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user, pipeline="wavework")
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.log(name, 'TASKPOD_QUESTIONS ["Which PDF?","Which format?"]')
+    cluster.terminate(name, json.dumps({"result": "needs_input"}), exit_code=1)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert task.status == "needs_input"
+    assert json.loads(task.questions) == ["Which PDF?", "Which format?"]
+    assert cluster.jobs == {} and cluster.secrets == {}
+    async with sessions() as s:
+        assert await repo.active_counts(s, user.id) == (0, 0)
+
+
+async def test_sweep_removes_leftovers_but_never_a_live_secret(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    live = (await load(sessions, task_id)).job_name
+    cluster.secrets[live].created -= timedelta(days=2)  # older than any timeout
+
+    # A per-task Secret and Job left behind by a crashed attempt
+    await cluster.create_secret({"metadata": {"name": "taskpod-task-dead0000-1",
+                                              "labels": {"taskpod/task-id": str(uuid.uuid4())}},
+                                 "stringData": {}})
+    await cluster.create_job({"metadata": {"name": "taskpod-task-dead0000-1",
+                                           "labels": {"taskpod/task-id": str(uuid.uuid4())}}})
+    await worker.sweep()
+    assert "taskpod-task-dead0000-1" not in cluster.secrets
+    assert "taskpod-task-dead0000-1" not in cluster.jobs
+    assert live in cluster.secrets and live in cluster.jobs
+
+
+async def test_named_runtime_class_missing_fails_task(sessions, user, cluster, git):
+    worker = Worker(make_settings(runtime_class="gvisor"), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "internal")

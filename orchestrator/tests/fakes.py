@@ -1,0 +1,162 @@
+"""In-memory stand-ins for the Kubernetes cluster and the Git host."""
+
+from __future__ import annotations
+
+import itertools
+import uuid
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+
+from taskpod.git.base import PullRequestSpec
+from taskpod.k8s.cluster import SecretInfo
+from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
+from taskpod.k8s.watch import JobState, LogLine, PodState
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@dataclass
+class FakeJob:
+    manifest: dict
+    state: JobState
+    pod: PodState | None = None
+    logs: list[LogLine] = field(default_factory=list)
+
+
+@dataclass
+class FakeSecret:
+    manifest: dict
+    data: dict[str, str]
+    annotations: dict[str, str]
+    created: datetime
+    owner: str | None = None
+
+
+class FakeCluster:
+    def __init__(self, runtime_classes: list[tuple[str, str]] | None = None):
+        self.jobs: dict[str, FakeJob] = {}
+        self.secrets: dict[str, FakeSecret] = {}
+        self.user_secrets: dict[str, str] = {}
+        self._runtime_classes = runtime_classes or []
+        self.deleted_jobs: list[str] = []
+
+    # API used by the worker
+
+    async def create_secret(self, manifest: dict) -> None:
+        name = manifest["metadata"]["name"]
+        self.secrets.setdefault(name, FakeSecret(
+            manifest=manifest, data=dict(manifest["stringData"]),
+            annotations=dict(manifest["metadata"].get("annotations", {})), created=utcnow(),
+        ))
+
+    async def create_job(self, manifest: dict) -> None:
+        name = manifest["metadata"]["name"]
+        self.jobs.setdefault(name, FakeJob(manifest=manifest, state=JobState(name=name, uid=str(uuid.uuid4()))))
+
+    async def set_secret_owner(self, secret_name: str, job: JobState) -> None:
+        self.secrets[secret_name].owner = job.uid
+
+    async def update_git_token(self, secret_name: str, token: str, minted_at: str) -> None:
+        secret = self.secrets[secret_name]
+        secret.data["git-token"] = token
+        secret.annotations[ANNOTATION_GIT_TOKEN_MINTED] = minted_at
+
+    async def get_job(self, name: str) -> JobState | None:
+        job = self.jobs.get(name)
+        return job.state if job else None
+
+    async def get_pod(self, job_name: str) -> PodState | None:
+        job = self.jobs.get(job_name)
+        return job.pod if job else None
+
+    async def pod_logs(self, pod_name: str) -> list[LogLine]:
+        for job in self.jobs.values():
+            if job.pod and job.pod.name == pod_name:
+                return list(job.logs)
+        return []
+
+    async def delete_job(self, name: str) -> None:
+        if self.jobs.pop(name, None) is not None:
+            self.deleted_jobs.append(name)
+        # ownerReference: the per-task Secret goes with its Job
+        for sname, secret in list(self.secrets.items()):
+            if secret.owner and sname == name:
+                del self.secrets[sname]
+
+    async def delete_secret(self, name: str) -> None:
+        self.secrets.pop(name, None)
+
+    async def list_task_jobs(self) -> list[tuple[str, str]]:
+        return [(n, j.manifest["metadata"]["labels"][LABEL_TASK]) for n, j in self.jobs.items()]
+
+    async def list_task_secrets(self) -> list[SecretInfo]:
+        return [
+            SecretInfo(name=n, task_id=s.manifest["metadata"]["labels"].get(LABEL_TASK),
+                       created=s.created, annotations=s.annotations)
+            for n, s in self.secrets.items()
+        ]
+
+    async def get_secret_annotations(self, name: str) -> dict[str, str] | None:
+        s = self.secrets.get(name)
+        return dict(s.annotations) if s else None
+
+    async def read_user_secret(self, name: str) -> str | None:
+        return self.user_secrets.get(name)
+
+    async def write_user_secret(self, name: str, stored: str) -> None:
+        self.user_secrets[name] = stored
+
+    async def runtime_classes(self) -> list[tuple[str, str]]:
+        return list(self._runtime_classes)
+
+    # Test controls: what the kubelet and Job controller would do
+
+    def start_pod(self, job_name: str) -> None:
+        self.jobs[job_name].pod = PodState(name=f"{job_name}-pod", phase="Running", started=True)
+
+    def log(self, job_name: str, text: str) -> None:
+        job = self.jobs[job_name]
+        last = job.logs[-1].at if job.logs else utcnow()
+        job.logs.append(LogLine(at=last + timedelta(milliseconds=1), text=text))
+
+    def terminate(self, job_name: str, message: str | None, exit_code: int = 0) -> None:
+        job = self.jobs[job_name]
+        job.pod = PodState(name=f"{job_name}-pod", phase="Succeeded" if exit_code == 0 else "Failed",
+                           started=True, terminated=True, exit_code=exit_code,
+                           termination_message=message, terminated_reason="Completed" if exit_code == 0 else "Error")
+
+    def fail_job(self, job_name: str, reason: str) -> None:
+        job = self.jobs[job_name]
+        job.state = replace(job.state, failed_reason=reason)
+
+    def deadline(self, job_name: str) -> None:
+        job = self.jobs[job_name]
+        job.state = replace(job.state, failed_reason="DeadlineExceeded")
+        job.pod = None  # the Job controller deletes the running pod
+
+    def image_error(self, job_name: str) -> None:
+        self.jobs[job_name].pod = PodState(name=f"{job_name}-pod", phase="Pending", waiting_reason="ImagePullBackOff")
+
+
+class FakeGit:
+    def __init__(self):
+        self._counter = itertools.count(1)
+        self.minted: list[str] = []
+        self.prs: dict[str, tuple[PullRequestSpec, str]] = {}
+        self.fail_pr = False
+
+    async def sandbox_token(self, repo: str) -> str:
+        token = f"ghs_{next(self._counter):036d}"
+        self.minted.append(token)
+        return token
+
+    async def open_pull_request(self, pr: PullRequestSpec) -> str:
+        from taskpod.git.base import GitHostError
+
+        if self.fail_pr:
+            raise GitHostError("could not open pull request (HTTP 422)")
+        if pr.head not in self.prs:
+            self.prs[pr.head] = (pr, f"https://github.com/{pr.repo}/pull/{len(self.prs) + 1}")
+        return self.prs[pr.head][1]

@@ -1,0 +1,29 @@
+"""Git host interface. GitHub in v1; GitLab can implement the same methods later."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol
+
+
+class GitHostError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class PullRequestSpec:
+    repo: str
+    title: str
+    body: str
+    base: str
+    head: str
+
+
+class GitHost(Protocol):
+    async def sandbox_token(self, repo: str) -> str:
+        """Short-lived token for one repository that can push branches and nothing else."""
+        ...
+
+    async def open_pull_request(self, pr: PullRequestSpec) -> str:
+        """Open the PR, or return the existing one for the same head. Returns its URL."""
+        ...
