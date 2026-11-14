@@ -19,8 +19,9 @@ kind get clusters | grep -qx "$CLUSTER" || kind create cluster --name "$CLUSTER"
 kubectl config use-context "kind-$CLUSTER" >/dev/null
 
 docker build -t taskpod-runner:dev "$ROOT/runner"
+docker build -t taskpod-runner-wavework:dev -f "$ROOT/runner/Dockerfile.wavework" "$ROOT/runner"
 docker build -t taskpod-orchestrator:dev "$ROOT/orchestrator"
-kind load docker-image --name "$CLUSTER" taskpod-runner:dev taskpod-orchestrator:dev
+kind load docker-image --name "$CLUSTER" taskpod-runner:dev taskpod-runner-wavework:dev taskpod-orchestrator:dev
 
 kubectl apply -f "$ROOT/deploy/dev/00-namespaces.yaml" -f "$ROOT/deploy/dev/10-rbac.yaml"
 
@@ -40,6 +41,7 @@ kubectl -n taskpod-system create secret generic taskpod-config --dry-run=client 
   --from-file=TASKPOD_GITHUB_APP_PRIVATE_KEY="$TASKPOD_E2E_APP_KEY_FILE" \
   --from-literal=TASKPOD_ALLOWED_REPOS="$TASKPOD_E2E_REPO" \
   --from-literal=TASKPOD_RUNNER_IMAGE="taskpod-runner:dev" \
+  --from-literal=TASKPOD_RUNNER_IMAGE_WAVEWORK="taskpod-runner-wavework:dev" \
   --from-literal=TASKPOD_SUBMIT_USER="$USER_SUBJECT" \
   | kubectl apply -f -
 

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Taskpod runner entrypoint, `plain` pipeline (BUILD_SPEC 10.3).
+# Taskpod runner entrypoint (BUILD_SPEC 10.3 and 10.5).
 #
-# clone -> claude -p -> commit -> push, then a JSON result in the termination log.
-# Never pushes to the base branch, never opens a pull request.
+# Shared setup, then the pipeline from TASKPOD_PIPELINE:
+#   plain     clone -> claude -p -> commit -> push the work branch
+#   wavework  clone -> text-to-task -> next-task -> push the work branch (wavework.sh)
+# Ends with a JSON result in the termination log. Never pushes to the base branch,
+# never opens a pull request.
 set -uo pipefail
 
 WORKDIR="${TASKPOD_WORKDIR:-/work}"
@@ -12,6 +15,8 @@ GIT_TOKEN_FILE="${TASKPOD_GIT_TOKEN_FILE:-/secrets/git/token}"
 TERMINATION_LOG="${TASKPOD_TERMINATION_LOG:-/dev/termination-log}"
 LIB_DIR="${TASKPOD_LIB_DIR:-/usr/local/lib/taskpod}"
 REMOTE_URL="${TASKPOD_GIT_REMOTE_URL:-https://${TASKPOD_GIT_HOST:-}/${TASKPOD_REPO:-}.git}"
+PIPELINE="${TASKPOD_PIPELINE:-plain}"
+MAX_TURNS="${TASKPOD_MAX_TURNS:-80}"
 MAX_MESSAGE_BYTES=4000  # Kubernetes keeps at most 4096 bytes
 
 log() { echo "[taskpod] $*"; }
@@ -31,6 +36,60 @@ finish() {
   printf '%s' "$message" > "$TERMINATION_LOG"
   log "result: $result"
   [ "$result" = "ok" ] && exit 0 || exit 1
+}
+
+# retry <command...>: up to 3 attempts, 5 and 10 seconds apart. For network steps (clone, push,
+# beads sync), which can fail transiently (seen: a TLS handshake reset on push).
+retry() {
+  local attempt=1
+  until "$@"; do
+    [ "$attempt" -ge 3 ] && return 1
+    log "attempt ${attempt} failed, retrying in $((attempt * 5))s: $1 ${2:-}"
+    sleep $((attempt * 5))
+    attempt=$((attempt + 1))
+  done
+}
+
+# clone_into <dir> <git clone args...>: one clone attempt into an empty <dir>.
+clone_into() {
+  local dir="$1"
+  shift
+  rm -rf "$dir"
+  git clone --quiet "$@" "$dir" 2>&1
+}
+
+# run_claude <log file> <prompt> [extra claude flags...]
+# Runs one headless session. The full stream-json goes to the log file, readable lines to stdout.
+run_claude() {
+  local logfile="$1" prompt="$2"
+  shift 2
+  claude -p "$prompt" \
+    --output-format stream-json --verbose \
+    --max-turns "$MAX_TURNS" \
+    --dangerously-skip-permissions \
+    "$@" \
+    < /dev/null 2> "$logfile.stderr" \
+    | tee "$logfile" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" || true
+}
+
+# classify <log file>: sets CODE and SUMMARY from the session's final events (result.jq).
+# On any result other than ok, writes the final result / limit / retry events (no message
+# content) to stdout, so every failure leaves a real sample (DECISIONS.md: plan_limit).
+classify() {
+  local logfile="$1" out
+  out="$(jq -nR -r -f "$LIB_DIR/result.jq" < "$logfile" 2>/dev/null || true)"
+  CODE="$(printf '%s\n' "$out" | head -n 1)"
+  SUMMARY="$(printf '%s\n' "$out" | tail -n +2)"
+  CODE="${CODE:-error}"
+  if [ "$CODE" != "ok" ]; then
+    jq -R -c 'fromjson? | select(.type == "result" or .type == "rate_limit_event"
+               or (.type == "system" and .subtype == "api_retry"))
+              | del(.usage, .modelUsage, .model_usage_since_last_result, .subagent_stats, .permission_denials)' \
+      < "$logfile" | tail -n 5 | sed 's/^/[taskpod] claude event: /' || true
+    if [ "$CODE" = "error" ] && [ -z "$SUMMARY" ] && [ -s "$logfile.stderr" ]; then
+      SUMMARY="$(tail -c 1000 "$logfile.stderr")"
+    fi
+  fi
 }
 
 trap 'finish error "" "entrypoint failed unexpectedly at line $LINENO"' ERR
@@ -53,9 +112,21 @@ git config --global init.defaultBranch main
 git config --global credential."https://${TASKPOD_GIT_HOST}".helper \
   "!f() { test \"\$1\" = get || exit 0; echo username=x-access-token; printf 'password=%s\n' \"\$(cat '$GIT_TOKEN_FILE')\"; }; f"
 
+case "$PIPELINE" in
+  plain) ;;
+  wavework)
+    # shellcheck source=wavework.sh
+    . "$LIB_DIR/wavework.sh"
+    run_wavework
+    ;;  # run_wavework always finishes
+  *) finish error "" "Unknown pipeline: $PIPELINE" ;;
+esac
+
+# ---- plain pipeline ----
+
 # 2. Clone and create the work branch.
 log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
-if ! git clone --quiet --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL" "$REPO_DIR" 2>&1; then
+if ! retry clone_into "$REPO_DIR" --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
   finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
 fi
 cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
@@ -63,8 +134,7 @@ git checkout --quiet -b "$TASKPOD_WORK_BRANCH"
 BASE_SHA="$(git rev-parse HEAD)"
 
 # 3. Run Claude Code headless. Fixed instructions wrap the task text.
-TASK_PROMPT="$WORKDIR/prompt.md"
-{
+TASK_PROMPT="$(
   cat <<'EOF'
 You are working on a task in a cloned Git repository, in a sandbox with no human available.
 Rules:
@@ -78,31 +148,13 @@ The task:
 
 EOF
   cat "$PROMPT_FILE"
-} > "$TASK_PROMPT"
+)"
 
-log "running claude (max turns ${TASKPOD_MAX_TURNS:-80})"
+log "running claude (max turns ${MAX_TURNS})"
 CLAUDE_LOG="$WORKDIR/claude.jsonl"
-claude -p "$(cat "$TASK_PROMPT")" \
-  --output-format stream-json --verbose \
-  --max-turns "${TASKPOD_MAX_TURNS:-80}" \
-  --dangerously-skip-permissions \
-  < /dev/null 2> "$WORKDIR/claude.stderr" \
-  | tee "$CLAUDE_LOG" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" || true
-
-IFS=$'\t' read -r CODE SUMMARY < <(jq -nR -r -f "$LIB_DIR/result.jq" < "$CLAUDE_LOG") || true
-CODE="${CODE:-error}"
-if [ "$CODE" != "ok" ]; then
-  # Keep the raw final events in the task log, so every failure leaves a real sample for
-  # the result mapping (DECISIONS.md: plan_limit). Only error and limit events, no content.
-  jq -R -c 'fromjson? | select(.type == "result" or .type == "rate_limit_event"
-             or (.type == "system" and .subtype == "api_retry"))
-            | del(.usage, .modelUsage, .model_usage_since_last_result, .subagent_stats, .permission_denials)' \
-    < "$CLAUDE_LOG" | tail -n 5 | sed 's/^/[taskpod] claude event: /' || true
-  if [ "$CODE" = "error" ] && [ -s "$WORKDIR/claude.stderr" ]; then
-    SUMMARY="${SUMMARY:-$(tail -c 1000 "$WORKDIR/claude.stderr")}"
-  fi
-  finish "$CODE" "" "$SUMMARY"
-fi
+run_claude "$CLAUDE_LOG" "$TASK_PROMPT"
+classify "$CLAUDE_LOG"
+[ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
 
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.
 git add -A
@@ -116,7 +168,7 @@ if ! git diff --cached --quiet; then
 fi
 COMMIT="$(git rev-parse HEAD)"
 log "pushing ${TASKPOD_WORK_BRANCH} (${COMMIT})"
-if ! git push --quiet origin "HEAD:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+if ! retry git push --quiet origin "HEAD:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
   finish push_failed "$COMMIT" "git push of ${TASKPOD_WORK_BRANCH} failed"
 fi
 

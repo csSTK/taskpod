@@ -107,7 +107,8 @@ def test_no_changes():
 def test_timeout():
     set_env(TASKPOD_TASK_TIMEOUT_SECONDS="30")
     try:
-        task = submit("Slow task", "Run the shell command `sleep 300`, then add a line to README.md.")
+        task = submit("Slow task", "Run the shell command `sleep 90` and wait for it, then run `sleep 90` "
+                      "again and wait for it, then add a line to README.md.")
     finally:
         unset_env("TASKPOD_TASK_TIMEOUT_SECONDS")
     assert (task["status"], task["failure_reason"]) == ("failed", "timeout")
@@ -149,7 +150,9 @@ def test_git_token_refresh_and_push_after_revocation():
     set_env(TASKPOD_GIT_TOKEN_REFRESH_SECONDS="60")
     try:
         task_id = submit("Refresh test",
-                         "Run the shell command `sleep 200`. Then append the line 'refresh test' to README.md.",
+                         "Run the shell command `sleep 90` and wait for it to finish, then do the same twice "
+                         "more (three times in total, one after another). Then append the line 'refresh test' "
+                         "to README.md.",
                          wait=False)["task_id"]
         wait_for(task_id, {"running"}, timeout=300)
         pod = kubectl("-n", NS_SANDBOX, "get", "pods", "-l", f"taskpod/task-id={task_id}",

@@ -22,7 +22,7 @@ RUN curl -fsSL https://claude.ai/install.sh | bash -s "${CLAUDE_CODE_VERSION}" \
 USER root
 RUN ln -s /home/runner/.local/bin/claude /usr/local/bin/claude
 
-COPY condense.jq result.jq /usr/local/lib/taskpod/
+COPY condense.jq result.jq wavework.sh /usr/local/lib/taskpod/
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
 ENV HOME=/home/runner \

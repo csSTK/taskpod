@@ -23,7 +23,7 @@ def map_result(fixture: str) -> tuple[str, str]:
         ["jq", "-nR", "-r", "-f", str(RUNNER / "result.jq")],
         stdin=(FIXTURES / fixture).open(), capture_output=True, text=True, check=True,
     ).stdout.rstrip("\n")
-    code, _, summary = out.partition("\t")
+    code, _, summary = out.partition("\n")
     return code, summary
 
 
@@ -57,7 +57,7 @@ def test_no_result_event_is_error(tmp_path):
     f.write_text('{"type":"system","subtype":"init"}\nnot json at all\n')
     out = subprocess.run(["jq", "-nR", "-r", "-f", str(RUNNER / "result.jq")], stdin=f.open(),
                          capture_output=True, text=True, check=True).stdout
-    assert out.startswith("error\t")
+    assert out.startswith("error\n")
 
 
 def test_condense_produces_readable_lines():
@@ -83,29 +83,8 @@ def git(*args, cwd=None):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-@pytest.fixture
-def sandbox(tmp_path):
-    """A bare 'remote' repository with one commit on main, plus mount directories."""
-    remote = tmp_path / "remote" / "repo.git"
-    seed = tmp_path / "seed"
-    git("init", "-q", "--bare", "-b", "main", str(remote))
-    git("init", "-q", "-b", "main", str(seed))
-    (seed / "README.md").write_text("# Test repo\n")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=seed)
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=seed)
-    git("push", "-q", str(remote), "main", cwd=seed)
-
-    for d in ("out", "task", "secrets"):
-        (tmp_path / d).mkdir()
-    (tmp_path / "task" / "prompt.md").write_text("Add the line 'hello' to README.md\n")
-    (tmp_path / "secrets" / "token").write_text("ghs_first_token_value_0000000000000000\n")
-    for p in tmp_path.rglob("*"):
-        p.chmod(0o777 if p.is_dir() else 0o666)
-    tmp_path.chmod(0o777)
-    return tmp_path
-
-
-def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, secrets_writable=False):
+def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, secrets_writable=False,
+                   image=IMAGE, fake_claude="fake-claude.sh", fake_bd=None):
     env = {
         "TASKPOD_TASK_ID": "11111111-2222-3333-4444-555555555555",
         "TASKPOD_REPO": "acme/shop",
@@ -129,13 +108,15 @@ def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, se
             "-v", f"{sandbox / 'task'}:/task:ro",
             "-v", f"{sandbox / 'secrets'}:/secrets/git" + ("" if secrets_writable else ":ro"),
             "-v", f"{FIXTURES}:/fixtures:ro",
-            "-v", f"{HERE / 'fake-claude.sh'}:/fake/claude:ro"]
+            "-v", f"{HERE / fake_claude}:/fake/claude:ro"]
+    if fake_bd:
+        args += ["-v", f"{HERE / fake_bd}:/fake/bd:ro"]
     for k, v in env.items():
         args += ["-e", f"{k}={v}"]
     if command:
-        args += ["--entrypoint", "bash", IMAGE, "-c", command]
+        args += ["--entrypoint", "bash", image, "-c", command]
     else:
-        args.append(IMAGE)
+        args.append(image)
     proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
     term = sandbox / "out" / "termination-log"
     result = json.loads(term.read_text()) if term.exists() else None
@@ -277,3 +258,16 @@ def test_credential_helper_reads_token_file_on_every_call(sandbox):
     assert lines == ["password=ghs_first_token_value_0000000000000000",
                      "password=ghs_second_token_value_000000000000000",
                      "0"], proc.stdout + proc.stderr
+
+
+@needs_image
+def test_push_is_retried_after_a_transient_failure(sandbox):
+    hook = sandbox / "remote" / "repo.git" / "hooks" / "pre-receive"
+    # Rejects the first push only, like a dropped TLS connection would.
+    hook.write_text("#!/bin/sh\nf=\"$(dirname \"$0\")/tried\"\n[ -f \"$f\" ] && exit 0\ntouch \"$f\"\nexit 1\n")
+    hook.chmod(0o777)
+    hook.parent.chmod(0o777)
+    proc, result = run_entrypoint(sandbox, "edit")
+    assert result["result"] == "ok", proc.stdout
+    assert "attempt 1 failed, retrying" in proc.stdout
+    assert "claude/task-11111111" in remote_branches(sandbox)

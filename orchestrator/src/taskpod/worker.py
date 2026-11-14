@@ -212,8 +212,9 @@ class Worker:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
             return
 
+        prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
         secret = jobs.task_secret(task, settings, claude_token=claude_token, git_token=git_token,
-                                  prompt=task.prompt, minted_at=now().isoformat())
+                                  prompt=prompt, minted_at=now().isoformat())
         manifest = jobs.job_manifest(task, settings, runtime_class=isolation.runtime_class)
         del claude_token, git_token
 

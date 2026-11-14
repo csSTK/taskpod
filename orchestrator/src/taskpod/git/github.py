@@ -46,8 +46,11 @@ class GitHubApp:
     async def _installation_token(self, repo: str, permissions: dict[str, str]) -> str:
         app_jwt = self._app_jwt()
         resp = await self._request("GET", f"/repos/{repo}/installation", app_jwt)
+        if resp.status_code == 404:
+            raise GitHostError(f"GitHub App is not installed on {repo}")
         if resp.status_code != 200:
-            raise GitHostError(f"GitHub App is not installed on {repo} (HTTP {resp.status_code})")
+            # 401 here usually means the App JWT was rejected, e.g. a clock off by minutes.
+            raise GitHostError(f"GitHub rejected the App for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
         installation_id = resp.json()["id"]
         resp = await self._request(
             "POST",
@@ -56,7 +59,8 @@ class GitHubApp:
             json={"repositories": [repo.split("/", 1)[1]], "permissions": permissions},
         )
         if resp.status_code != 201:
-            raise GitHostError(f"could not mint installation token for {repo} (HTTP {resp.status_code})")
+            raise GitHostError(
+                f"could not mint installation token for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
         return resp.json()["token"]
 
     async def sandbox_token(self, repo: str) -> str:
@@ -80,10 +84,13 @@ class GitHubApp:
             json={"title": pr.title, "body": pr.body, "base": pr.base, "head": pr.head},
         )
         if resp.status_code != 201:
-            message = ""
-            try:
-                message = resp.json().get("message", "")
-            except ValueError:
-                pass
-            raise GitHostError(f"could not open pull request (HTTP {resp.status_code}) {message}".strip())
+            raise GitHostError(f"could not open pull request (HTTP {resp.status_code}) {_message(resp)}".strip())
         return resp.json()["html_url"]
+
+
+def _message(resp: httpx.Response) -> str:
+    """GitHub's error message, if the body has one. Never contains a token."""
+    try:
+        return str(resp.json().get("message", ""))[:300]
+    except (ValueError, AttributeError):
+        return ""

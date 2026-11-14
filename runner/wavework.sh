@@ -1,0 +1,125 @@
+# shellcheck shell=bash
+# `wavework` pipeline (BUILD_SPEC 10.5), sourced by entrypoint.sh.
+#
+# wavework's skills have `baseBranch` written into them at `wavework init` and push the
+# finished epic to `origin/<baseBranch>`. So `origin` here is a local bare copy of the
+# repository: wavework pushes there as it would on a developer's machine, and only this
+# script pushes the result to GitHub, as the Taskpod work branch. wavework has no code
+# remote on GitHub and cannot reach the real base branch (DECISIONS.md, M1b).
+#
+# Beads live in beads' own Dolt database, synced through `sync.remote` in
+# .beads/config.yaml (refs/dolt/data on GitHub), not through origin. They are bootstrapped
+# at the start and pushed only after a successful run.
+
+UNATTENDED_PROMPT="This is an unattended run: no human can answer and AskUserQuestion is not \
+available. Wherever a skill says to ask the user, take its default option (for watching CI: \
+Skip). Wherever it says to stop and report, stop and report."
+
+# bd_quiet <bd args...>: runs bd, keeps the last lines of its output (it prints progress bars).
+bd_quiet() {
+  local out status
+  out="$(bd "$@" 2>&1)"
+  status=$?
+  printf '%s\n' "$out" | tr '\r' '\n' | grep -v -E $'^\e|chunks' | tail -n 2
+  return "$status"
+}
+
+run_wavework() {
+  local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
+
+  # 1. Bare copy of the base branch as origin, and the working clone from it.
+  log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH}) for wavework"
+  if ! retry clone_into "$origin" --bare --single-branch --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
+    finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
+  fi
+  git clone --quiet --branch "$TASKPOD_BASE_BRANCH" "file://$origin" "$REPO_DIR" 2>&1 \
+    || finish clone_failed "" "local clone failed"
+  cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
+  base_sha="$(git rev-parse HEAD)"
+
+  # 2. Preconditions, before any model call. Taskpod never runs `wavework init`.
+  if [ ! -f .claude/wavework.json ] || [ ! -f .beads/config.yaml ]; then
+    finish pipeline_not_installed "" \
+      "${TASKPOD_REPO}@${TASKPOD_BASE_BRANCH} has no .claude/wavework.json or no beads setup (.beads/config.yaml)"
+  fi
+  local configured_base
+  configured_base="$(jq -r '.baseBranch // empty' .claude/wavework.json)"
+  if [ "$configured_base" != "$TASKPOD_BASE_BRANCH" ]; then
+    finish error "" "wavework's baseBranch is '${configured_base}', but the task's base branch is '${TASKPOD_BASE_BRANCH}'"
+  fi
+  models="$(jq -r '[.models.planning // "opus", .models.orchestration // "opus"] | join(" ")' .claude/wavework.json)"
+  local plan_model="${models% *}" orch_model="${models#* }"
+
+  git config beads.role maintainer
+  log "bootstrapping beads"
+  if ! retry bd_quiet bootstrap --non-interactive; then
+    finish error "" "bd bootstrap failed"
+  fi
+
+  # 3. text-to-task: epic and children, or questions.
+  local t2t_prompt
+  t2t_prompt="/text-to-task $(cat "$PROMPT_FILE")
+
+This is an unattended run: no human can answer questions and AskUserQuestion is not available.
+If the request is scoped well enough, create the beads, then end your final message with a line
+\`TASKPOD_EPIC <epic-id>\`. If it is not, create nothing and end your final message with a line
+\`TASKPOD_QUESTIONS <JSON array of question strings>\`."
+
+  log "running text-to-task (model ${plan_model})"
+  run_claude "$WORKDIR/text-to-task.jsonl" "$t2t_prompt" \
+    --model "$plan_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
+  classify "$WORKDIR/text-to-task.jsonl"
+  [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+
+  marker="$(printf '%s\n' "$SUMMARY" | grep -E '^`?TASKPOD_(EPIC|QUESTIONS) ' | tail -n 1 | tr -d '`' || true)"
+  case "$marker" in
+    "TASKPOD_QUESTIONS "*)
+      questions="$(printf '%s' "${marker#TASKPOD_QUESTIONS }" | jq -c 'if type == "array" then map(tostring) else error end' 2>/dev/null || true)"
+      [ -n "$questions" ] || finish error "" "text-to-task asked questions in an unreadable format"
+      # The orchestrator reads this line from the pod log; the termination message carries
+      # only the result code, because questions can exceed its 4096-byte limit.
+      echo "TASKPOD_QUESTIONS $questions"
+      finish needs_input "" ""
+      ;;
+    "TASKPOD_EPIC "*)
+      epic="${marker#TASKPOD_EPIC }"
+      epic="${epic%%[[:space:]]*}"
+      ;;
+    *) finish error "" "text-to-task ended without an epic or questions. ${SUMMARY}" ;;
+  esac
+  if ! [[ "$epic" =~ ^[A-Za-z0-9._-]+$ ]] || ! bd show "$epic" >/dev/null 2>&1; then
+    finish error "" "text-to-task reported an epic that does not exist: ${epic}"
+  fi
+  log "epic ${epic}"
+
+  # 4. next-task: implement the epic and push it to the local origin.
+  log "running next-task ${epic} (model ${orch_model})"
+  run_claude "$WORKDIR/next-task.jsonl" "/next-task ${epic}" \
+    --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
+  classify "$WORKDIR/next-task.jsonl"
+  [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+
+  # 5. What reached the local origin? Only commits on top of the base count.
+  new_sha="$(git -C "$origin" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"
+  if [ "$new_sha" = "$base_sha" ]; then
+    if [ "$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .status' 2>/dev/null)" = "closed" ]; then
+      finish no_changes "" "$SUMMARY"
+    fi
+    finish error "" "next-task stopped before pushing. ${SUMMARY}"
+  fi
+  if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
+    finish error "" "the base branch was rewritten during the run"
+  fi
+
+  # 6. Push the result to GitHub as the work branch, then publish the beads.
+  log "pushing ${TASKPOD_WORK_BRANCH} (${new_sha})"
+  if ! retry git -C "$origin" push --quiet "$REMOTE_URL" "${new_sha}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+    finish push_failed "$new_sha" "git push of ${TASKPOD_WORK_BRANCH} failed"
+  fi
+  log "pushing beads"
+  if ! retry bd_quiet dolt push; then
+    log "warning: bd dolt push failed; the code is pushed, the beads are not"
+  fi
+
+  finish ok "$new_sha" "$SUMMARY"
+}

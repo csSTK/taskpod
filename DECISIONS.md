@@ -3,6 +3,117 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## M1b
+
+**Acceptance: passed on 2026-11-14.** On kind (Kubernetes v1.37.0), wavework 0.3.1, beads
+1.3.4 and Claude Code 2.1.311, `tests/e2e/test_m1b.py` passed (M1b tests 1–6 and a token
+check). In the same run the M1 suite passed again (8/8). The run took 16 min.
+
+Test 7 (questions longer than 4096 bytes), test 8 (two rounds of questions) and the limit and
+timeout rules are covered in `runner/tests/test_wavework.py` and
+`orchestrator/tests/test_worker.py`, because a real model decides on its own whether to ask,
+how many questions and how long. An earlier end-to-end run was not valid: the Mac slept for
+most of it, which froze the Docker VM and caused GitHub 401s (clock) and connection errors.
+Run the suite under `caffeinate -i`.
+
+### Headless check (M1b test 1): passed
+
+On 2026-11-14, on a fresh clone of `csSTK/taskpod-e2e` with wavework 0.3.1 and beads, both
+skills ran unattended under `claude -p` (CLI 2.1.311, model sonnet). `text-to-task` took 15 s.
+`next-task` took 1 min 55 s and covered planning, an implementer sub-agent in a git worktree,
+tests, the per-child and branch reviews, closing the beads and a fast-forward push. No human
+input was needed.
+
+The invocations the runner uses (`runner/wavework.sh`):
+
+```
+claude -p "/text-to-task <prompt>\n\n<unattended instructions: end with TASKPOD_EPIC <id> or TASKPOD_QUESTIONS <json>>" \
+  --model <models.planning> --disallowedTools AskUserQuestion \
+  --append-system-prompt "<unattended run: take each skill's default option, stop and report where it says so>" \
+  --output-format stream-json --verbose --max-turns <TASKPOD_MAX_TURNS> --dangerously-skip-permissions
+claude -p "/next-task <epic>"  (same flags, --model <models.orchestration>)
+```
+
+- **`--model` is required.** Both skills stop at once unless the session runs on the model
+  that `.claude/wavework.json` names for planning or orchestration. The runner reads those
+  models from that file (wavework's default is `opus`).
+- **AskUserQuestion is disabled.** `text-to-task` asks through it when the scope is unclear,
+  and `next-task` asks about CI at the end. With the tool disabled and the unattended system
+  prompt, `text-to-task` reports a marker line instead, and `next-task` takes its default
+  ("Skip").
+
+### Push design: local bare origin instead of a baseBranch override (differs from the spec)
+
+wavework writes `baseBranch` into the skill text at `wavework init`: `main` appears literally in
+16 places across five skills. The spec's interim workaround, a local uncommitted override of
+`baseBranch`, therefore changes nothing, and the skills would still push to `main`.
+
+What the runner does instead:
+- It makes `origin` a local bare copy of the base branch (`/work/origin.git`).
+- wavework runs unchanged. It branches from `origin/<base>`, works in worktrees under `/work`,
+  and fast-forward pushes the finished epic to the local `origin`.
+- Only the runner then pushes the result to GitHub, as `refs/heads/<work branch>`.
+- wavework has no code remote on GitHub, so it cannot reach the real base branch even if a
+  skill tried.
+
+Consequences:
+- **The wavework change "push target override" is no longer needed.**
+- **The task's base branch must equal wavework's `baseBranch`.** Otherwise the run fails with
+  `error` before any model call.
+- **Nothing reaches GitHub until the very end.** A run that stops part-way, or fails with
+  `plan_limit`, leaves nothing on the work branch.
+- **"No commits" depends on the epic.** If the epic is closed, the result is `no_changes`.
+  Otherwise next-task stopped early (gate, blocked child, review), and the result is `error`
+  with next-task's own report as the detail.
+
+### Beads (differs from the spec)
+
+beads 1.3 keeps issues in an embedded Dolt database. That database is git-ignored and syncs
+through `sync.remote` (`refs/dolt/data` and a branch `__dolt_remote_info__` on the same GitHub
+repo). `.beads/issues.jsonl` is only a passive export. **Beads are therefore not part of the
+branch or the PR.**
+
+Decided with the project owner:
+- The runner runs `bd bootstrap` at the start.
+- After a successful code push, it runs `bd dolt push`, so the epic, its children and any
+  findings appear in the shared tracker.
+- wavework closes beads before the PR is reviewed. That is accepted for now.
+- On failure or `needs_input`, beads are not pushed.
+- A failed `bd dolt push` only logs a warning, because the code is already pushed.
+
+What this needs from GitHub: the App needs write access to `refs/dolt/data` and
+`__dolt_remote_info__`. The planned ruleset that limits the App to `claude/**` has to allow
+these two refs for repos on this pipeline.
+
+### Other
+
+- **No `npm ci` and no npm registry access.** wavework's skills and scripts run from the
+  committed `.claude/` files ("Each run works in a git worktree, which has no node_modules").
+  Repos whose tests need packages still need their registry on the egress allowlist (M3).
+- **Dashboard.** wavework 0.3 has `dashboard.enabled: false`, which removes the
+  `SessionStart` hook. With the dashboard enabled, the hook still runs but nothing can reach
+  it. Repos on this pipeline should set it to `false`.
+- **Runner image `taskpod-runner-wavework`** is the base runner plus Node 22.23.5 and beads
+  1.3.4, both checksum-verified. `gh` is left out.
+- **Retries.** Clone, push and the beads sync retry up to 3 times (5 s and 10 s apart), in both
+  pipelines. The first in-cluster wavework run lost its finished work to a single TLS
+  handshake failure on the final push.
+- **Answers.** `taskpod answer <task> --answers …` stands in for `POST /api/tasks/{id}/answer`
+  until M2. When a Job is created, the prompt is the task text followed by every earlier
+  round of questions and answers, taken from `task_events`.
+
+### Found in wavework (for the wavework maintainers)
+
+- **Red-green check.** `red-green-check.sh` prints `SKIP app: unsupported` for `node:test`
+  projects, so it checks nothing there. The orchestrator then judges red-before-green from the
+  diff.
+- **AI attribution trailer.** Commits carried `Co-Authored-By: Claude …` although
+  `attribution.allowAiTrailer` is `false`. The skills point to a CLAUDE.md rule, and the
+  attribution setting itself stays on.
+- **Missing non-interactive mode.** wavework has no non-interactive mode for `text-to-task`.
+  The wrapper prompt plus a disabled AskUserQuestion work, but a supported flag would be
+  sturdier.
+
 ## M1
 
 **Acceptance: all 9 M1 tests pass** (8 test functions in `tests/e2e/test_m1.py`, tests 1 and 2

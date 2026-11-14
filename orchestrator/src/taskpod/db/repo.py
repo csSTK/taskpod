@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from datetime import datetime, timezone
@@ -111,6 +112,56 @@ async def lock_queued_for_user(session: AsyncSession, user_id: uuid.UUID) -> lis
         .with_for_update(skip_locked=True)
     )
     return list(rows.scalars())
+
+
+class NotWaitingForInput(Exception):
+    pass
+
+
+async def answer_task(session: AsyncSession, task: Task, answers: str, redactor: Redactor) -> None:
+    """Store one round of answers and requeue the task as its next attempt (BUILD_SPEC 9)."""
+    if task.status != TaskStatus.NEEDS_INPUT:
+        raise NotWaitingForInput(f"task is {task.status}, not needs_input")
+    task.answers = answers
+    task.attempt += 1
+    task.status = TaskStatus.QUEUED
+    task.job_name = None
+    task.failure_reason = None
+    task.failure_detail = None
+    await add_event(session, task.id, "answers", answers, redactor)
+
+
+async def question_rounds(session: AsyncSession, task_id: uuid.UUID) -> list[tuple[str, str]]:
+    """All earlier (questions, answers) rounds of a task, oldest first."""
+    rows = await session.execute(
+        select(TaskEvent.stage, TaskEvent.line)
+        .where(TaskEvent.task_id == task_id, TaskEvent.stage.in_(("questions", "answers")))
+        .order_by(TaskEvent.id)
+    )
+    rounds, pending = [], None
+    for stage, line in rows.all():
+        if stage == "questions":
+            pending = line
+        elif pending is not None:
+            rounds.append((pending, line))
+            pending = None
+    return rounds
+
+
+def compose_prompt(prompt: str, rounds: list[tuple[str, str]]) -> str:
+    """The task prompt, followed by every earlier round of questions and answers."""
+    if not rounds:
+        return prompt
+    parts = [prompt.rstrip(), "", "## Clarifications", "",
+             "Earlier planning runs asked these questions. The submitter's answers follow each round."]
+    for number, (questions, answers) in enumerate(rounds, 1):
+        try:
+            items = json.loads(questions)
+            listed = "\n".join(f"- {q}" for q in items) if isinstance(items, list) else questions
+        except json.JSONDecodeError:
+            listed = questions
+        parts += ["", f"### Round {number}", "", "Questions:", listed, "", "Answers:", answers.strip()]
+    return "\n".join(parts) + "\n"
 
 
 async def tasks_in(session: AsyncSession, statuses: tuple[str, ...]) -> list[Task]:
