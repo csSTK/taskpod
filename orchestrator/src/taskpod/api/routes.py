@@ -1,0 +1,251 @@
+"""JSON API (BUILD_SPEC section 8). Session cookie auth; the task page uses the same service layer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+
+from taskpod import service
+from taskpod.auth import local, sessions
+from taskpod.db.models import Task, TaskEvent, TaskStatus, User
+from taskpod.service import ServiceError
+
+router = APIRouter()
+
+
+class Strict(BaseModel):
+    # Unknown fields are rejected, so e.g. a forged `user_id` can never be smuggled in.
+    model_config = ConfigDict(extra="forbid")
+
+
+class TokenBody(Strict):
+    token: str = Field(max_length=4096)
+
+
+class TaskBody(Strict):
+    repo: str = Field(max_length=200)
+    title: str = Field(max_length=300)
+    prompt: str = Field(max_length=100_000)
+    ticket_key: str | None = Field(default=None, max_length=100)
+    base_branch: str | None = Field(default=None, max_length=200)
+
+
+class AnswerBody(Strict):
+    answers: str = Field(max_length=50_000)
+
+
+class LoginBody(Strict):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=1000)
+
+
+class UserBody(Strict):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=1000)
+    display_name: str = Field(default="", max_length=200)
+    email: str = Field(default="", max_length=320)
+    is_admin: bool = False
+
+
+def error(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({"code": code, "message": message}, status_code=status)
+
+
+async def _user(request: Request, s, *, notice: bool = True, admin: bool = False) -> User:
+    uid = sessions.session_user_id(request)
+    user = await s.get(User, uid) if uid else None
+    if user is None:
+        raise ServiceError(401, "not_logged_in", "Log in first.")
+    if not await sessions.csrf_ok(request):
+        raise ServiceError(403, "csrf", "Missing or wrong CSRF token.")
+    if notice and user.accepted_notice_at is None:
+        raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
+    if admin and not user.is_admin:
+        raise ServiceError(403, "admin_only", "Only admins can do that.")
+    return user
+
+
+def _db(request: Request):
+    return request.app.state.sessions()
+
+
+# Auth
+
+@router.post("/auth/local/login")
+async def local_login(request: Request, body: LoginBody):
+    if request.app.state.settings.auth_mode != "local":
+        return error(404, "not_found", "Local login is disabled.")
+    async with _db(request) as s, s.begin():
+        user = await local.authenticate(s, body.username, body.password)
+        if user is None:
+            return error(401, "bad_credentials", "Wrong user name or password.")
+        sessions.login(request, user.id)
+        return {"user": service.me(user, request.app.state.settings), "csrf_token": sessions.csrf_token(request)}
+
+
+@router.post("/auth/logout")
+async def logout(request: Request):
+    if not await sessions.csrf_ok(request):
+        return error(403, "csrf", "Missing or wrong CSRF token.")
+    sessions.logout(request)
+    return {"ok": True}
+
+
+# Me
+
+@router.get("/api/me")
+async def get_me(request: Request):
+    async with _db(request) as s:
+        user = await _user(request, s, notice=False)
+        return {**service.me(user, request.app.state.settings), "csrf_token": sessions.csrf_token(request)}
+
+
+@router.post("/api/me/accept-notice")
+async def accept_notice(request: Request):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s, notice=False)
+        await service.accept_notice(s, user)
+        return service.me(user, request.app.state.settings)
+
+
+@router.put("/api/me/token")
+async def put_token(request: Request, body: TokenBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.save_token(s, request.app.state.cluster, request.app.state.settings, user, body.token)
+        return service.me(user, request.app.state.settings)  # never the token
+
+
+@router.delete("/api/me/token")
+async def delete_token(request: Request):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.delete_token(s, request.app.state.cluster, user)
+        return service.me(user, request.app.state.settings)
+
+
+# Tasks
+
+@router.post("/api/tasks", status_code=201)
+async def create_task(request: Request, body: TaskBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        task = await service.create_task(
+            s, request.app.state.settings, user, repo_name=body.repo, title=body.title, prompt=body.prompt,
+            ticket_key=body.ticket_key, base_branch=body.base_branch)
+        return service.task_json(task)
+
+
+@router.get("/api/tasks")
+async def list_tasks(request: Request, all: int = 0):
+    async with _db(request) as s:
+        user = await _user(request, s)
+        tasks = await service.visible_tasks(s, user, all_users=bool(all))
+        return {"tasks": [service.task_json(t, with_prompt=False) for t in tasks]}
+
+
+@router.get("/api/tasks/{task_id}")
+async def get_task(request: Request, task_id: str):
+    async with _db(request) as s:
+        user = await _user(request, s)
+        return service.task_json(await service.get_task(s, user, task_id))
+
+
+@router.post("/api/tasks/{task_id}/cancel")
+async def cancel_task(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.cancel_task(s, user, task_id))
+
+
+@router.post("/api/tasks/{task_id}/answer")
+async def answer_task(request: Request, task_id: str, body: AnswerBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.answer_task(s, user, task_id, body.answers))
+
+
+@router.get("/api/tasks/{task_id}/events")
+async def task_events(request: Request, task_id: str, after: int = 0):
+    """Server-sent events: `line` per log line, `status` on each status change, `end` when done."""
+    async with _db(request) as s:
+        user = await _user(request, s)
+        task = await service.get_task(s, user, task_id)
+    tid: uuid.UUID = task.id
+    last_id = int(request.headers.get("last-event-id") or after or 0)
+    return StreamingResponse(_event_stream(request, tid, last_id), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
+    last_status = None
+    idle = 0
+    while not await request.is_disconnected():
+        async with _db(request) as s:
+            rows = (await s.execute(
+                select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.id > last_id)
+                .order_by(TaskEvent.id).limit(500))).scalars().all()
+            task = await s.get(Task, task_id)
+        for e in rows:
+            last_id = e.id
+            data = json.dumps({"id": e.id, "at": e.at.isoformat(), "stage": e.stage, "line": e.line})
+            yield f"id: {e.id}\nevent: line\ndata: {data}\n\n"
+        if task.status != last_status:
+            last_status = task.status
+            yield f"event: status\ndata: {json.dumps(service.task_json(task, with_prompt=False))}\n\n"
+        finished = task.status in TaskStatus.TERMINAL or task.status == TaskStatus.NEEDS_INPUT
+        if finished and not rows:
+            yield "event: end\ndata: {}\n\n"
+            return
+        idle = 0 if rows else idle + 1
+        if idle and idle % 15 == 0:
+            yield ": keep-alive\n\n"
+        await asyncio.sleep(1)
+
+
+# Admin
+
+@router.get("/api/admin/users")
+async def admin_users(request: Request):
+    async with _db(request) as s:
+        await _user(request, s, admin=True)
+        settings = request.app.state.settings
+        return {"users": [service.me(u, settings) for u in await service.list_users(s)]}
+
+
+@router.post("/api/admin/users", status_code=201)
+async def admin_create_user(request: Request, body: UserBody):
+    async with _db(request) as s, s.begin():
+        await _user(request, s, admin=True)
+        if request.app.state.settings.auth_mode != "local":
+            return error(409, "oidc_mode", "With OIDC, users are created on their first login.")
+        try:
+            user = await local.create_account(s, username=body.username, password=body.password,
+                                              display_name=body.display_name, email=body.email,
+                                              is_admin=body.is_admin)
+        except local.AccountError as exc:
+            return error(422, "invalid_user", str(exc))
+        return service.me(user, request.app.state.settings)
+
+
+@router.get("/api/admin/preflight")
+async def admin_preflight(request: Request):
+    async with _db(request) as s:
+        await _user(request, s, admin=True)
+    report = await request.app.state.preflight_report()
+    if report is None:
+        return error(404, "no_report", "No preflight report yet.")
+    return report
+
+
+@router.post("/api/admin/preflight")
+async def admin_run_preflight(request: Request):
+    async with _db(request) as s:
+        await _user(request, s, admin=True)
+    return await request.app.state.run_preflight()

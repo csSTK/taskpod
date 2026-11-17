@@ -100,9 +100,15 @@ fi
 for var in TASKPOD_REPO TASKPOD_GIT_HOST TASKPOD_BASE_BRANCH TASKPOD_WORK_BRANCH TASKPOD_TITLE TASKPOD_TASK_ID; do
   [ -n "${!var:-}" ] || finish error "" "$var is not set"
 done
-if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-  finish error "" "ANTHROPIC_API_KEY must not be set in subscription mode"
-fi
+# Exactly one credential (BUILD_SPEC 10.2): with both set, Claude Code uses ANTHROPIC_API_KEY.
+case "${TASKPOD_MODEL_AUTH:-subscription}" in
+  subscription)
+    [ -z "${ANTHROPIC_API_KEY:-}" ] || finish error "" "ANTHROPIC_API_KEY must not be set in subscription mode" ;;
+  api_key)
+    [ -n "${ANTHROPIC_API_KEY:-}" ] || finish token_rejected "" "No API key was given to the runner"
+    [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || finish error "" "CLAUDE_CODE_OAUTH_TOKEN must not be set in api_key mode" ;;
+  *) finish error "" "Unknown model auth: ${TASKPOD_MODEL_AUTH}" ;;
+esac
 
 # 1. Git identity and a credential helper that reads the token file on every call, so the
 #    orchestrator's refreshed token is picked up. The token never enters a URL or git config.

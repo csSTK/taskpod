@@ -12,14 +12,15 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from taskpod import vault
+from taskpod import metrics, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import FailureReason, Task, TaskStatus, User
+from taskpod.db.models import FailureReason, Task, TaskEvent, TaskStatus, User
 from taskpod.git.base import GitHost, GitHostError, PullRequestSpec
 from taskpod.k8s import jobs
 from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
@@ -91,6 +92,7 @@ class Worker:
         self.git = git
         self.master_key = vault.load_master_key(settings.master_key)
         self._isolation_cache: tuple[float, list[tuple[str, str]]] | None = None
+        self._last_housekeeping = 0.0
 
     # Loop
 
@@ -113,6 +115,9 @@ class Worker:
         for task in pushing:
             await self._guard(task.id, self.open_pull_request)
         await self.sweep()
+        if time.monotonic() - self._last_housekeeping >= self.settings.housekeeping_interval_seconds:
+            self._last_housekeeping = time.monotonic()
+            await self.housekeeping()
 
     async def _guard(self, task_id: uuid.UUID, step) -> None:
         """One task's error must not stop the others."""
@@ -322,6 +327,7 @@ class Worker:
         task.failure_detail = Redactor()(detail)[:4000] if detail else None
         if status in TaskStatus.TERMINAL:
             task.finished_at = now()
+            metrics.observe_finished(task)
         line = status if reason is None else f"{status}: {reason}"
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, line, Redactor())
         audit(log, "task_" + status, task_id=str(task.id), user_id=str(task.user_id), reason=reason)
@@ -347,3 +353,51 @@ class Worker:
         for secret in await self.cluster.list_task_secrets():
             if secret.name not in live:
                 await self.cluster.delete_secret(secret.name)
+
+
+    # Housekeeping (BUILD_SPEC 9): expire unanswered questions, delete stale work branches.
+
+    async def housekeeping(self) -> None:
+        try:
+            await self.expire_needs_input()
+            await self.delete_stale_branches()
+        except Exception:
+            log.exception("housekeeping failed")
+
+    async def expire_needs_input(self) -> None:
+        cutoff = now() - timedelta(days=self.settings.needs_input_days)
+        async with self.sessions() as s, s.begin():
+            last_event = (select(TaskEvent.task_id, func.max(TaskEvent.at).label("at"))
+                          .group_by(TaskEvent.task_id).subquery())
+            rows = await s.execute(
+                select(Task).join(last_event, last_event.c.task_id == Task.id)
+                .where(Task.status == TaskStatus.NEEDS_INPUT, last_event.c.at < cutoff)
+                .with_for_update(of=Task, skip_locked=True))
+            for task in rows.scalars():
+                task.status = TaskStatus.CANCELLED
+                task.finished_at = now()
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                     f"cancelled: no answers within {self.settings.needs_input_days} days", Redactor())
+                audit(log, "task_cancelled", task_id=str(task.id), reason="needs_input_expired")
+
+    async def delete_stale_branches(self) -> None:
+        """Only branches recorded in `tasks`, of failed or cancelled tasks without a PR."""
+        cutoff = now() - timedelta(days=self.settings.branch_retention_days)
+        async with self.sessions() as s:
+            tasks = (await s.execute(
+                select(Task).where(Task.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)),
+                                   Task.pr_url.is_(None), Task.branch_deleted_at.is_(None),
+                                   Task.finished_at < cutoff).limit(50))).scalars().all()
+        for task in tasks:
+            try:
+                deleted = await self.git.delete_branch(task.repo, task.work_branch)
+            except GitHostError as exc:
+                log.warning("deleting a work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
+                continue
+            async with self.sessions() as s, s.begin():
+                t = await s.get(Task, task.id)
+                t.branch_deleted_at = now()
+                if deleted:
+                    await repo.add_event(s, t.id, STAGE_ORCHESTRATOR,
+                                         f"deleted work branch {t.work_branch}", Redactor())
+                    audit(log, "branch_deleted", task_id=str(t.id), branch=t.work_branch)

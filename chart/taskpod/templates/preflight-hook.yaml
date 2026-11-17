@@ -1,0 +1,91 @@
+{{- if .Values.preflight.enabled }}
+# Cluster checks before install and upgrade (BUILD_SPEC 16). A failed check fails this Job,
+# which stops `helm install` / `helm upgrade`; the Job's log names the check and the fix.
+# Hook resources live only for the hook.
+{{- $hook := dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: taskpod-preflight
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  annotations: {{- merge (dict "helm.sh/hook-weight" "-10") $hook | toYaml | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: taskpod-preflight
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  annotations: {{- merge (dict "helm.sh/hook-weight" "-10") $hook | toYaml | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: taskpod-preflight
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  annotations: {{- merge (dict "helm.sh/hook-weight" "-9") $hook | toYaml | nindent 4 }}
+subjects: [{kind: ServiceAccount, name: taskpod-preflight, namespace: {{ .Release.Namespace }}}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: taskpod-preflight}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: taskpod-{{ .Release.Namespace }}-preflight
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  annotations: {{- merge (dict "helm.sh/hook-weight" "-10") $hook | toYaml | nindent 4 }}
+rules:
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: taskpod-{{ .Release.Namespace }}-preflight
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  annotations: {{- merge (dict "helm.sh/hook-weight" "-9") $hook | toYaml | nindent 4 }}
+subjects: [{kind: ServiceAccount, name: taskpod-preflight, namespace: {{ .Release.Namespace }}}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: taskpod-{{ .Release.Namespace }}-preflight}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: taskpod-preflight
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    # Kept on failure, so `kubectl logs job/taskpod-preflight` shows which check failed.
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels: {{- include "taskpod.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: taskpod-preflight
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: preflight
+          image: {{ .Values.preflight.image | default (include "taskpod.image" (list .Values.image.orchestrator "orchestrator")) }}
+          imagePullPolicy: {{ .Values.image.orchestrator.pullPolicy }}
+          command: ["taskpod", "preflight", "--phase", "hook"]
+          terminationMessagePolicy: FallbackToLogsOnError
+          env:
+            - {name: TASKPOD_GIT_HOST, value: {{ .Values.git.host | quote }}}
+            - {name: TASKPOD_SYSTEM_NAMESPACE, value: {{ .Release.Namespace | quote }}}
+            - {name: TASKPOD_SANDBOX_NAMESPACE, value: {{ .Values.sandbox.namespace | quote }}}
+            - {name: TASKPOD_EGRESS_PROXY_URL, value: {{ include "taskpod.proxyUrl" . | quote }}}
+            - {name: TASKPOD_RUNTIME_CLASS, value: {{ .Values.sandbox.runtimeClass | quote }}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+{{- end }}

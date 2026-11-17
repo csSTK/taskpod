@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 MODEL_AUTH_VALUES = ("subscription", "api_key", "bedrock", "vertex")
+IMPLEMENTED_MODEL_AUTH = ("subscription", "api_key")
+AUTH_MODES = ("local", "oidc")
 PIPELINES = ("plain", "wavework")
 
 
@@ -26,6 +28,28 @@ def _int(env: Mapping[str, str], name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
     if value <= 0:
         raise ConfigError(f"{name} must be positive, got {value}")
+    return value
+
+
+def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = (env.get(name) or "").strip().lower()
+    if raw == "":
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} must be true or false, got {raw!r}")
+
+
+def _json_object(env: Mapping[str, str], name: str) -> dict:
+    raw = env.get(name) or "{}"
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{name} must be a JSON object") from exc
+    if not isinstance(value, dict):
+        raise ConfigError(f"{name} must be a JSON object")
     return value
 
 
@@ -63,6 +87,20 @@ class Settings:
     reconcile_interval_seconds: int = 5
     git_author_name: str = "Taskpod"
     git_author_email: str = "taskpod@users.noreply.github.com"
+    session_secret: str = ""
+    auth_mode: str = "local"
+    cookie_secure: bool = True
+    local_admin_password: str = ""
+    allowed_email_domains: tuple[str, ...] = ()
+    run_worker: bool = True
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    public_url: str = ""
+    sandbox_resources: dict = field(default_factory=dict)
+    branch_retention_days: int = 7
+    needs_input_days: int = 14
+    housekeeping_interval_seconds: int = 300
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -73,8 +111,12 @@ class Settings:
             raise ConfigError(
                 f"TASKPOD_MODEL_AUTH must be one of {', '.join(MODEL_AUTH_VALUES)}, got {model_auth!r}"
             )
-        if model_auth != "subscription":
+        if model_auth not in IMPLEMENTED_MODEL_AUTH:
             raise ConfigError(f"TASKPOD_MODEL_AUTH={model_auth} is not implemented in v1")
+
+        auth_mode = env.get("TASKPOD_AUTH_MODE", "local") or "local"
+        if auth_mode not in AUTH_MODES:
+            raise ConfigError(f"TASKPOD_AUTH_MODE must be one of {', '.join(AUTH_MODES)}, got {auth_mode!r}")
 
         git_provider = env.get("TASKPOD_GIT_PROVIDER", "github")
         if git_provider != "github":
@@ -126,6 +168,22 @@ class Settings:
             git_author_name=env.get("TASKPOD_GIT_AUTHOR_NAME", "Taskpod") or "Taskpod",
             git_author_email=env.get("TASKPOD_GIT_AUTHOR_EMAIL", "taskpod@users.noreply.github.com")
             or "taskpod@users.noreply.github.com",
+            session_secret=env.get("TASKPOD_SESSION_SECRET", ""),
+            auth_mode=auth_mode,
+            cookie_secure=_bool(env, "TASKPOD_COOKIE_SECURE", True),
+            local_admin_password=env.get("TASKPOD_LOCAL_ADMIN_PASSWORD", ""),
+            allowed_email_domains=tuple(
+                d.strip().lower() for d in env.get("TASKPOD_ALLOWED_EMAIL_DOMAINS", "").split(",") if d.strip()
+            ),
+            run_worker=_bool(env, "TASKPOD_RUN_WORKER", True),
+            oidc_issuer=env.get("TASKPOD_OIDC_ISSUER", "").rstrip("/"),
+            oidc_client_id=env.get("TASKPOD_OIDC_CLIENT_ID", ""),
+            oidc_client_secret=env.get("TASKPOD_OIDC_CLIENT_SECRET", ""),
+            public_url=env.get("TASKPOD_PUBLIC_URL", "").rstrip("/"),
+            sandbox_resources=_json_object(env, "TASKPOD_SANDBOX_RESOURCES"),
+            branch_retention_days=_int(env, "TASKPOD_BRANCH_RETENTION_DAYS", 7),
+            needs_input_days=_int(env, "TASKPOD_NEEDS_INPUT_DAYS", 14),
+            housekeeping_interval_seconds=_int(env, "TASKPOD_HOUSEKEEPING_INTERVAL_SECONDS", 300),
         )
 
     def repo_allowed(self, repo: str) -> bool:
@@ -136,6 +194,19 @@ class Settings:
 
     def timeout_for(self, pipeline: str) -> int:
         return self.wavework_timeout_seconds if pipeline == "wavework" else self.task_timeout_seconds
+
+    def require_web(self) -> None:
+        """Settings the web app needs on top of the reconcile loop."""
+        if len(self.session_secret) < 32:
+            raise ConfigError("TASKPOD_SESSION_SECRET must be at least 32 characters")
+        if self.auth_mode == "oidc" and not (self.oidc_issuer and self.oidc_client_id and self.oidc_client_secret):
+            raise ConfigError("auth mode oidc needs TASKPOD_OIDC_ISSUER, TASKPOD_OIDC_CLIENT_ID and "
+                              "TASKPOD_OIDC_CLIENT_SECRET")
+
+    @property
+    def credential_kind(self) -> str:
+        """What a user saves: a Claude subscription token or an Anthropic API key."""
+        return "api_key" if self.model_auth == "api_key" else "token"
 
     @property
     def max_timeout_seconds(self) -> int:

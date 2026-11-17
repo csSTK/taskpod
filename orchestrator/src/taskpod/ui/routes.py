@@ -1,0 +1,251 @@
+"""Task page (BUILD_SPEC section 15): server-rendered Jinja2, small HTMX and SSE touches."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from taskpod import service
+from taskpod.auth import local, sessions
+from taskpod.db.models import TaskStatus, User
+from taskpod.notice import USAGE_NOTICE
+from taskpod.service import ServiceError
+
+router = APIRouter()
+templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
+                "Install gVisor or Kata Containers for stronger isolation.")
+
+
+class Redirect(Exception):
+    def __init__(self, url: str):
+        self.url = url
+
+
+def _db(request: Request):
+    return request.app.state.sessions()
+
+
+def render(request: Request, name: str, user: User | None = None, status: int = 200, **ctx) -> HTMLResponse:
+    settings = request.app.state.settings
+    ctx.update(
+        user=user,
+        me=service.me(user, settings) if user else None,
+        csrf_token=sessions.csrf_token(request),
+        settings=settings,
+        auth_mode=settings.auth_mode,
+        credential_kind=settings.credential_kind,
+        isolation_mode=request.app.state.isolation_mode(),
+        plain_banner=PLAIN_BANNER,
+        egress_warning=request.app.state.egress_warning(),
+    )
+    return templates.TemplateResponse(request, name, ctx, status_code=status)
+
+
+async def page_user(request: Request, s, *, notice: bool = True, admin: bool = False) -> User:
+    uid = sessions.session_user_id(request)
+    user = await s.get(User, uid) if uid else None
+    if user is None:
+        raise Redirect("/login")
+    if not await sessions.csrf_ok(request):
+        raise ServiceError(403, "csrf", "Your session expired. Reload the page and try again.")
+    if notice and user.accepted_notice_at is None:
+        raise Redirect("/notice")
+    if admin and not user.is_admin:
+        raise ServiceError(403, "admin_only", "Only admins can open this page.")
+    return user
+
+
+def back(url: str) -> RedirectResponse:
+    return RedirectResponse(url, status_code=303)
+
+
+# Login and notice
+
+@router.get("/login")
+async def login_page(request: Request):
+    if request.app.state.settings.auth_mode == "oidc":
+        return render(request, "login.html", oidc=True)
+    return render(request, "login.html")
+
+
+@router.post("/login")
+async def login_submit(request: Request):
+    if request.app.state.settings.auth_mode != "local":
+        return back("/login")
+    if not await sessions.csrf_ok(request):
+        return render(request, "login.html", error="Your session expired. Try again.", status=403)
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await local.authenticate(s, str(form.get("username", "")), str(form.get("password", "")))
+        if user is None:
+            return render(request, "login.html", error="Wrong user name or password.", status=401)
+        sessions.login(request, user.id)
+    return back("/")
+
+
+@router.post("/logout")
+async def logout(request: Request):
+    if await sessions.csrf_ok(request):
+        sessions.logout(request)
+    return back("/login")
+
+
+@router.get("/notice")
+async def notice_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s, notice=False)
+        if user.accepted_notice_at is not None:
+            return back("/")
+        return render(request, "notice.html", user, notice=USAGE_NOTICE)
+
+
+@router.post("/notice")
+async def notice_accept(request: Request):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s, notice=False)
+        await service.accept_notice(s, user)
+    return back("/")
+
+
+# Tasks
+
+@router.get("/")
+async def tasks_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        tasks = await service.visible_tasks(s, user)
+        return render(request, "tasks.html", user, tasks=tasks, repos=request.app.state.settings.allowed_repos)
+
+
+@router.post("/tasks")
+async def tasks_submit(request: Request):
+    form = await request.form()
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                task = await service.create_task(
+                    s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
+                    title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
+                    ticket_key=str(form.get("ticket_key", "")), base_branch=str(form.get("base_branch", "") or "main"))
+            return back(f"/tasks/{task.id}")
+        except ServiceError as exc:
+            if exc.code in ("csrf", "notice_not_accepted"):
+                raise
+            async with _db(request) as s2:
+                user = await page_user(request, s2)
+                tasks = await service.visible_tasks(s2, user)
+                return render(request, "tasks.html", user, tasks=tasks, error=exc.message, form=dict(form),
+                              repos=request.app.state.settings.allowed_repos, status=exc.status)
+
+
+@router.get("/tasks/{task_id}")
+async def task_page(request: Request, task_id: str):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        task = await service.get_task(s, user, task_id)
+        questions = None
+        if task.status == TaskStatus.NEEDS_INPUT and task.questions:
+            try:
+                questions = json.loads(task.questions)
+            except json.JSONDecodeError:
+                questions = [task.questions]
+        return render(request, "task.html", user, task=task, questions=questions,
+                      cancellable=task.status in service.CANCELLABLE,
+                      live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def task_cancel(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.cancel_task(s, user, task_id)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/answer")
+async def task_answer(request: Request, task_id: str):
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.answer_task(s, user, task_id, str(form.get("answers", "")))
+    return back(f"/tasks/{task_id}")
+
+
+# Token
+
+@router.get("/token")
+async def token_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return render(request, "token.html", user)
+
+
+@router.post("/token")
+async def token_save(request: Request):
+    form = await request.form()
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                await service.save_token(s, request.app.state.cluster, request.app.state.settings, user,
+                                         str(form.get("token", "")))
+        except ServiceError as exc:
+            if exc.code == "csrf":
+                raise
+            async with _db(request) as s2:
+                return render(request, "token.html", await page_user(request, s2), error=exc.message,
+                              status=exc.status)
+    return back("/token?saved=1")
+
+
+@router.post("/token/delete")
+async def token_delete(request: Request):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.delete_token(s, request.app.state.cluster, user)
+    return back("/token")
+
+
+# Admin
+
+@router.get("/admin")
+async def admin_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s, admin=True)
+        return render(request, "admin.html", user, users=await service.list_users(s),
+                      tasks=await service.visible_tasks(s, user, all_users=True),
+                      preflight=await request.app.state.preflight_report())
+
+
+@router.post("/admin/users")
+async def admin_create_user(request: Request):
+    form = await request.form()
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s, admin=True)
+                await local.create_account(
+                    s, username=str(form.get("username", "")), password=str(form.get("password", "")),
+                    display_name=str(form.get("display_name", "")), email=str(form.get("email", "")),
+                    is_admin=form.get("is_admin") == "on")
+        except local.AccountError as exc:
+            async with _db(request) as s2:
+                user = await page_user(request, s2, admin=True)
+                return render(request, "admin.html", user, users=await service.list_users(s2),
+                              tasks=await service.visible_tasks(s2, user, all_users=True),
+                              preflight=await request.app.state.preflight_report(), error=str(exc), status=422)
+    return back("/admin")
+
+
+@router.post("/admin/preflight")
+async def admin_run_preflight(request: Request):
+    async with _db(request) as s:
+        await page_user(request, s, admin=True)
+    await request.app.state.run_preflight()
+    return back("/admin")

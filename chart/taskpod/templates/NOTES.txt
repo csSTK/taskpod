@@ -1,0 +1,30 @@
+Taskpod is installed in namespace {{ .Release.Namespace }}; task sandboxes run in {{ .Values.sandbox.namespace }}.
+
+Usage restrictions:
+
+> This tool is for one team or one person per installation.
+> Each user signs in with their own Claude seat and saves only their own token.
+> Sharing one token between people is not allowed.
+> Offering this tool as a hosted service to third parties is prohibited by its licence and, as we understand them, by Anthropic's terms for subscription logins.
+
+Open the task page:
+{{- if .Values.ingress.enabled }}
+  {{ if .Values.ingress.tls }}https{{ else }}http{{ end }}://{{ .Values.ingress.host }}
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/taskpod 8080:8080
+  then open http://localhost:8080
+{{- end }}
+{{- if eq .Values.auth.mode "local" }}
+
+Log in as "admin". Read the generated password with:
+  kubectl -n {{ .Release.Namespace }} get secret taskpod-generated -o jsonpath='{.data.admin-password}' | base64 -d; echo
+{{- else }}
+
+Users log in through {{ .Values.auth.oidc.issuer }}. The first user to log in becomes an admin.
+{{- end }}
+
+Cluster checks (preflight): see the Admin page, or
+  kubectl -n {{ .Release.Namespace }} get configmap taskpod-preflight -o jsonpath='{.data.report\.json}'
+
+`helm uninstall` removes everything except the Postgres volume claim. To remove it too:
+  kubectl -n {{ .Release.Namespace }} delete pvc -l app.kubernetes.io/component=postgres

@@ -1,0 +1,141 @@
+{{- $image := include "taskpod.image" (list .Values.image.orchestrator "orchestrator") }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskpod
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+spec:
+  replicas: 1  # one replica runs the reconcile loop in v1 (BUILD_SPEC 9)
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/component: orchestrator, app.kubernetes.io/instance: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels:
+        {{- include "taskpod.labels" . | nindent 8 }}
+        app.kubernetes.io/component: orchestrator
+      annotations:
+        # Restart when the configuration changes.
+        checksum/config: {{ toJson .Values | sha256sum | trunc 16 }}
+    spec:
+      serviceAccountName: taskpod
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: migrate
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.orchestrator.pullPolicy }}
+          command: ["taskpod", "migrate"]
+          env: &env
+            - name: TASKPOD_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  {{- if .Values.postgres.bundled }}
+                  {name: taskpod-generated, key: database-url}
+                  {{- else }}
+                  {name: {{ .Values.postgres.externalUrlSecretRef }}, key: url}
+                  {{- end }}
+            - name: TASKPOD_MASTER_KEY
+              valueFrom: {secretKeyRef: {name: taskpod-generated, key: master-key}}
+            - name: TASKPOD_SESSION_SECRET
+              valueFrom: {secretKeyRef: {name: taskpod-generated, key: session-secret}}
+            {{- if eq .Values.auth.mode "local" }}
+            - name: TASKPOD_LOCAL_ADMIN_PASSWORD
+              valueFrom: {secretKeyRef: {name: taskpod-generated, key: admin-password}}
+            {{- else }}
+            - {name: TASKPOD_OIDC_ISSUER, value: {{ .Values.auth.oidc.issuer | quote }}}
+            - {name: TASKPOD_OIDC_CLIENT_ID, value: {{ .Values.auth.oidc.clientId | quote }}}
+            - name: TASKPOD_OIDC_CLIENT_SECRET
+              valueFrom: {secretKeyRef: {name: {{ .Values.auth.oidc.clientSecretRef }}, key: client-secret}}
+            {{- end }}
+            - name: TASKPOD_GITHUB_APP_PRIVATE_KEY
+              valueFrom: {secretKeyRef: {name: {{ .Values.git.githubApp.privateKeySecretRef }}, key: private-key}}
+            - {name: TASKPOD_GITHUB_APP_ID, value: {{ .Values.git.githubApp.appId | quote }}}
+            - {name: TASKPOD_AUTH_MODE, value: {{ .Values.auth.mode | quote }}}
+            - {name: TASKPOD_ALLOWED_EMAIL_DOMAINS, value: {{ join "," .Values.auth.allowedEmailDomains | quote }}}
+            - {name: TASKPOD_COOKIE_SECURE, value: {{ .Values.auth.cookieSecure | quote }}}
+            - {name: TASKPOD_MODEL_AUTH, value: {{ .Values.modelAuth | quote }}}
+            - {name: TASKPOD_PIPELINE_DEFAULT, value: {{ .Values.pipelineDefault | quote }}}
+            - {name: TASKPOD_REPO_PIPELINES, value: {{ toJson .Values.git.repoPipelines | quote }}}
+            - {name: TASKPOD_GIT_PROVIDER, value: {{ .Values.git.provider | quote }}}
+            - {name: TASKPOD_GIT_HOST, value: {{ .Values.git.host | quote }}}
+            - {name: TASKPOD_GIT_AUTHOR_NAME, value: {{ .Values.git.authorName | quote }}}
+            - {name: TASKPOD_GIT_AUTHOR_EMAIL, value: {{ .Values.git.authorEmail | quote }}}
+            - {name: TASKPOD_ALLOWED_REPOS, value: {{ join "," .Values.git.allowedRepos | quote }}}
+            - {name: TASKPOD_SYSTEM_NAMESPACE, value: {{ .Release.Namespace | quote }}}
+            - {name: TASKPOD_SANDBOX_NAMESPACE, value: {{ .Values.sandbox.namespace | quote }}}
+            - {name: TASKPOD_RUNNER_IMAGE, value: {{ include "taskpod.image" (list .Values.image.runner "runner") | quote }}}
+            {{- if .Values.image.runnerWavework.repository }}
+            - {name: TASKPOD_RUNNER_IMAGE_WAVEWORK, value: {{ include "taskpod.image" (list .Values.image.runnerWavework "runnerWavework") | quote }}}
+            {{- end }}
+            - {name: TASKPOD_RUNTIME_CLASS, value: {{ .Values.sandbox.runtimeClass | quote }}}
+            - {name: TASKPOD_TASK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.timeoutSeconds | quote }}}
+            - {name: TASKPOD_WAVEWORK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.waveworkTimeoutSeconds | quote }}}
+            - {name: TASKPOD_MAX_TURNS, value: {{ .Values.sandbox.maxTurns | quote }}}
+            - {name: TASKPOD_MAX_PARALLEL_PER_USER, value: {{ .Values.sandbox.maxParallelPerUser | quote }}}
+            - {name: TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER, value: {{ .Values.sandbox.waveworkMaxParallelPerUser | quote }}}
+            - {name: TASKPOD_BRANCH_RETENTION_DAYS, value: {{ .Values.sandbox.branchRetentionDays | quote }}}
+            - {name: TASKPOD_NEEDS_INPUT_DAYS, value: {{ .Values.sandbox.needsInputDays | quote }}}
+            {{- with .Values.sandbox.resources }}
+            - {name: TASKPOD_SANDBOX_RESOURCES, value: {{ toJson . | quote }}}
+            {{- end }}
+            - {name: TASKPOD_EGRESS_PROXY_URL, value: {{ include "taskpod.proxyUrl" . | quote }}}
+            - {name: TASKPOD_EGRESS_PROXY_HOSTS, value: {{ include "taskpod.allowedHosts" . | replace "\n" "," | quote }}}
+            - {name: TASKPOD_PUBLIC_URL, value: {{ if .Values.ingress.host }}{{ printf "%s://%s" (ternary "https" "http" (not (empty .Values.ingress.tls))) .Values.ingress.host | quote }}{{ else }}""{{ end }}}
+          securityContext: &sc
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+      containers:
+        - name: orchestrator
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.orchestrator.pullPolicy }}
+          command: ["taskpod", "serve"]
+          env: *env
+          securityContext: *sc
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+          resources: {{- toYaml .Values.orchestrator.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskpod
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+spec:
+  selector: {app.kubernetes.io/component: orchestrator, app.kubernetes.io/instance: {{ .Release.Name }}}
+  ports: [{name: http, port: 8080, targetPort: http}]
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskpod
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls: [{hosts: [{{ $.Values.ingress.host | quote }}], secretName: {{ .secretName }}}]
+  {{- end }}
+  rules:
+    - host: {{ required "ingress.host is required when ingress.enabled" .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: taskpod, port: {name: http}}}
+{{- end }}

@@ -27,3 +27,7 @@ class GitHost(Protocol):
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         """Open the PR, or return the existing one for the same head. Returns its URL."""
         ...
+
+    async def delete_branch(self, repo: str, branch: str) -> bool:
+        """Delete a remote branch. False when it was already gone."""
+        ...

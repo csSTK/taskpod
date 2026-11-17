@@ -108,6 +108,12 @@ class FakeCluster:
     async def write_user_secret(self, name: str, stored: str) -> None:
         self.user_secrets[name] = stored
 
+    async def user_secret_names(self) -> set[str]:
+        return set(self.user_secrets)
+
+    async def delete_user_secret(self, name: str) -> None:
+        self.user_secrets.pop(name, None)
+
     async def runtime_classes(self) -> list[tuple[str, str]]:
         return list(self._runtime_classes)
 
@@ -146,6 +152,8 @@ class FakeGit:
         self.minted: list[str] = []
         self.prs: dict[str, tuple[PullRequestSpec, str]] = {}
         self.fail_pr = False
+        self.deleted_branches: list[str] = []
+        self.existing_branches: set[str] | None = None  # None: every branch exists
 
     async def sandbox_token(self, repo: str) -> str:
         token = f"ghs_{next(self._counter):036d}"
@@ -160,3 +168,9 @@ class FakeGit:
         if pr.head not in self.prs:
             self.prs[pr.head] = (pr, f"https://github.com/{pr.repo}/pull/{len(self.prs) + 1}")
         return self.prs[pr.head][1]
+
+    async def delete_branch(self, repo: str, branch: str) -> bool:
+        if self.existing_branches is not None and branch not in self.existing_branches:
+            return False
+        self.deleted_branches.append(branch)
+        return True

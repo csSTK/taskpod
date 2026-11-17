@@ -3,6 +3,141 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## M5
+
+Results per cluster: [docs/install-matrix.md](docs/install-matrix.md). Decided with the project
+owner: M5 ran on kind only, with two network plugins (kindnet and Calico). The managed cloud and
+on-prem runs are a ready-to-run checklist in that file and stay open until such clusters are
+available.
+
+## M4
+
+- **Cleanup lives in the reconcile loop, not a CronJob.** Every tick removes Jobs and per-task
+  Secrets that no `starting`/`running` task owns. That covers M4 test 2, a Secret left behind
+  by a crash. Every 5 minutes the loop also cancels `needs_input` tasks with no answer after
+  `needsInputDays`, and deletes the remote work branches of failed or cancelled tasks without a
+  PR after `branchRetentionDays`. It only deletes branches recorded in `tasks`, only ones that
+  start with `claude/`, and each one only once (`tasks.branch_deleted_at`, migration 0002). The
+  loop already holds the database and GitHub App credentials, so a CronJob would only have been
+  a second component holding the same secrets.
+- **Metrics.** `/metrics` (Prometheus) needs no login, like most exporters. It shows counts only:
+  no task text and no user names. Counts by status, queue length and failures by reason are read
+  from Postgres at scrape time. The duration histogram is recorded in the process that finishes
+  the task.
+- **Audit lines** are JSON log lines with `"audit": true` and an `action`: `task_submitted`,
+  `job_created`, `task_<status>`, `task_cancelled`, `task_answered`, `token_saved`,
+  `token_deleted`, `notice_accepted`, `user_created`, `login_rejected`, `branch_deleted`.
+- **Licence:** Elastic License 2.0, the official text taken unchanged from Elastic's repository.
+  Its limitation "You may not provide the software to third parties as a hosted or managed
+  service" is the one §2 asks for. The project owner should still add the licensor's name
+  wherever they publish it.
+- **Usage notice:** `taskpod/notice.py` is the source. A test checks that the README,
+  `NOTES.txt` and the spec carry the same four lines.
+
+## M3
+
+- **Install-time checks are in the chart templates, not the hook Job.** Helm only reports a
+  failed hook as "job failed: BackoffLimitExceeded". A template `fail` shows our own message,
+  which names the check and the fix. This covers required values, the GitHub App Secret, the
+  OIDC Secret, the default StorageClass and the IngressClass; Chart.yaml `kubeVersion` covers the
+  version. These checks use `lookup`, so they only run against a live cluster, not under
+  `helm template`.
+- **Checks that need pods run in two phases.** The pre-install/pre-upgrade hook checks the
+  version, RuntimeClass, DNS for the Git host and `api.anthropic.com`. On first install the
+  proxy doesn't exist yet, so it checks directly; on upgrade it goes through the proxy. The
+  orchestrator runs the full set at startup and from the admin page. It checks sandbox access
+  with a SelfSubjectAccessReview, and starts a probe Job in the sandbox namespace, under the
+  real NetworkPolicies, to show that direct connections are blocked and that the proxy allows
+  `api.anthropic.com` but denies other hosts. The sandbox namespace and its policies only exist
+  after install, so the hook could not run that probe.
+- **Where preflight lives.** The code is `orchestrator/src/taskpod/preflight.py`, not
+  `preflight/preflight.py` as in the spec layout. The hook Job runs the orchestrator image
+  (`taskpod preflight --phase hook`), and the orchestrator imports the same module for the full
+  run, so one copy serves both.
+- **kindnet does not enforce NetworkPolicy egress.** On kind's default CNI the sandbox's
+  default-deny policy is created but has no effect: a sandbox pod reached github.com directly.
+  Preflight detects this (`networkpolicy_enforced: warn`) and the task page shows a warning, as
+  §13 requires. The enforcing branch of M3 test 4 runs on kind with Calico v3.31.2
+  (`TASKPOD_E2E_CNI=calico` in `kind-up.sh`).
+- **Squid in a container.** `max_filedescriptors 4096` is set because Squid sizes its descriptor
+  table from the container's huge open-files limit and was OOM-killed at 256 Mi. The pod
+  template's checksum covers the whole proxy config, so config changes roll the proxy.
+- **The pre-upgrade hook does not fail on a broken proxy.** If the existing proxy can't reach
+  `api.anthropic.com` but the cluster can, the hook warns instead of failing. Otherwise an
+  upgrade that fixes the proxy would be blocked by the broken proxy. The full preflight after
+  the rollout fails on a broken proxy.
+- **Egress hosts (verified against code.claude.com/docs/en/network-config, 2026-11-17).** With
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1`, the CLI needs
+  `api.anthropic.com`, plus `platform.claude.com` for OAuth token handling on subscription
+  accounts. Pods also get `ENABLE_CLAUDEAI_MCP_SERVERS=false` (otherwise claude.ai connectors
+  route through `mcp-proxy.anthropic.com`) and `CLAUDE_CODE_DISABLE_ARTIFACT=1` (otherwise
+  `*.frame.claudeusercontent.com`). The default allowlist is `api.anthropic.com`,
+  `platform.claude.com`, the Git host and its API host. The proxy is Squid; it allows `CONNECT`
+  to those hosts on port 443 only, with no plain HTTP and no caching.
+- **Namespaces.** The release namespace is the system namespace (`helm install -n
+  taskpod-system --create-namespace`). The chart creates the sandbox namespace and labels it
+  `pod-security.kubernetes.io/enforce: restricted`.
+- **Uninstall.** Helm removes everything it created except the Postgres volume claim. A
+  pre-delete hook also removes what the orchestrator created at runtime, which Helm does not
+  track: users' token Secrets, the preflight ConfigMap and leftover task Jobs. Two things make
+  a reinstall on the kept volume work:
+  - Postgres sets the role password to the newly generated one at startup (postStart, local
+    socket).
+  - The orchestrator clears `has_token` for users whose token Secret is gone. The tokens cannot
+    be recovered anyway, because the master key was deleted.
+- **The `admin` password always follows the generated Secret.** v1 has no page to change
+  passwords, so `taskpod-generated` is the only source of the admin password. At startup the
+  orchestrator resets `admin` to it whenever the stored hash no longer matches, e.g. after
+  uninstall and a reinstall on the kept volume. That case was found by hand: the first M5
+  Calico run had left the account with an old password nobody had any more.
+- **The uninstall cleanup hook is best-effort.** It tries every deletion, prints errors and
+  always succeeds, so it can never block `helm uninstall`. The first Calico run had a missing
+  `delete` right on the preflight ConfigMap, which blocked the uninstall.
+- **OIDC.** Authorization code flow with PKCE (Authlib). Users are created on first login from
+  `sub`, `email` and `name`; the first user becomes an admin if there is no admin yet. With
+  `auth.allowedEmailDomains`, `email_verified: false` is rejected. The redirect URI is
+  `<TASKPOD_PUBLIC_URL>/auth/callback`. The chart sets that URL from `ingress.host`; without one,
+  the request's own URL is used.
+- **gVisor on kind** (M3 test 3): `tests/e2e/kind-gvisor.sh` installs runsc release 20251110.0
+  (sha512-checked) into the kind node's containerd and creates RuntimeClass `gvisor`.
+- **The kind setup is now the chart.** `tests/e2e/kind-up.sh` installs the Helm chart, and the
+  M1 plain manifests (`deploy/dev`) are gone. `auth.cookieSecure: false` is set only there,
+  because the tests reach the page over plain HTTP through a port-forward.
+- **Not built:** a cleanup CronJob (see M4), and leader election. The orchestrator runs one
+  replica, as §9 allows.
+
+## M2
+
+- **One process.** `taskpod serve` runs the FastAPI app (API and pages) and the reconcile loop
+  together; §9 allows one replica in v1. `taskpod worker` still runs only the loop.
+- **Model auth: subscription and `api_key`** (decided with the project owner). In `api_key`
+  mode, users save an Anthropic API key (`sk-ant-api…`) instead of a setup token
+  (`sk-ant-oat…`), and the pod gets `ANTHROPIC_API_KEY` instead of `CLAUDE_CODE_OAUTH_TOKEN`.
+  The entrypoint refuses to run with both set or with the wrong one. API keys have no
+  `token_expires_at`; setup tokens get 365 days. An invalid key ends in `token_rejected`, which
+  the e2e test checks with the real CLI. `bedrock` and `vertex` still fail at startup with "not
+  implemented in v1".
+- **Sessions.** Signed cookie (Starlette SessionMiddleware): HttpOnly, SameSite=Lax, Secure,
+  12 hours. The login time is also checked on the server. Every login gets a new session and a
+  new CSRF token.
+- **CSRF.** Every state-changing request needs the session's token: the `X-CSRF-Token` header
+  (API, HTMX) or a `csrf_token` form field (forms). `GET /api/me` and the login response return
+  the token for API clients.
+- **No acting for others.** Request bodies reject unknown fields with 422, so a forged `user_id`
+  is refused, not silently ignored. Only the submitter can answer a task's questions. The
+  submitter or an admin can cancel it. Other users get 404, not 403, so task ids don't leak.
+- **Local admin.** The chart generates an `admin` password, and the app creates the `admin`
+  account on startup if it does not exist. Admins create further accounts under Admin. There is
+  no UI to change passwords yet.
+- **Cancel within 30 s.** Pods get `terminationGracePeriodSeconds: 5`. Bash as PID 1 ignores
+  SIGTERM, so the grace period is what limits how long a cancelled pod lingers.
+- **Live log.** Server-sent events on `/api/tasks/{id}/events`, polling Postgres once a second,
+  with `Last-Event-ID` support. The page uses a small script (`static/app.js`), and HTMX
+  refreshes the task table. htmx is served from the app itself, and the Content-Security-Policy
+  allows only `'self'`.
+- **Extra endpoints beyond §8:** `GET/POST /api/admin/users` (create accounts) and
+  `POST /api/admin/preflight` (run preflight now).
+
 ## M1b
 
 **Acceptance: passed on 2026-11-14.** On kind (Kubernetes v1.37.0), wavework 0.3.1, beads

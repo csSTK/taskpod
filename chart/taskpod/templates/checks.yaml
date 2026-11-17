@@ -1,0 +1,44 @@
+{{- /*
+Install-time checks (BUILD_SPEC 16, preflight). Each one fails `helm install/upgrade` with a
+message naming the check and the fix. Cluster checks only run against a live cluster.
+*/ -}}
+{{- $_ := required "git.githubApp.appId is required: the ID of your GitHub App" .Values.git.githubApp.appId -}}
+{{- $_ := required "git.githubApp.privateKeySecretRef is required: an existing Secret with key \"private-key\"" .Values.git.githubApp.privateKeySecretRef -}}
+{{- if not .Values.git.allowedRepos }}{{ fail "git.allowedRepos is required: at least one owner/name pattern" }}{{ end -}}
+{{- if not (has .Values.auth.mode (list "local" "oidc")) }}{{ fail "auth.mode must be local or oidc" }}{{ end -}}
+{{- if not (has .Values.modelAuth (list "subscription" "api_key")) }}{{ fail (printf "modelAuth=%s is not implemented in v1: use subscription or api_key" .Values.modelAuth) }}{{ end -}}
+{{- if eq .Values.auth.mode "oidc" -}}
+{{- $_ := required "auth.oidc.issuer is required with auth.mode=oidc" .Values.auth.oidc.issuer -}}
+{{- $_ := required "auth.oidc.clientId is required with auth.mode=oidc" .Values.auth.oidc.clientId -}}
+{{- $_ := required "auth.oidc.clientSecretRef is required with auth.mode=oidc" .Values.auth.oidc.clientSecretRef -}}
+{{- end -}}
+{{- if and (not .Values.postgres.bundled) (not .Values.postgres.externalUrlSecretRef) }}{{ fail "postgres.externalUrlSecretRef is required when postgres.bundled=false" }}{{ end -}}
+
+{{- if include "taskpod.live" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $app := lookup "v1" "Secret" $ns .Values.git.githubApp.privateKeySecretRef -}}
+{{- if not $app -}}
+{{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q does not exist in namespace %q.\n  Fix: kubectl -n %s create secret generic %s --from-file=private-key=<app>.pem\n" .Values.git.githubApp.privateKeySecretRef $ns $ns .Values.git.githubApp.privateKeySecretRef) -}}
+{{- else if not (hasKey $app.data "private-key") -}}
+{{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q has no key \"private-key\".\n" .Values.git.githubApp.privateKeySecretRef) -}}
+{{- end -}}
+{{- if eq .Values.auth.mode "oidc" -}}
+{{- if not (lookup "v1" "Secret" $ns .Values.auth.oidc.clientSecretRef) -}}
+{{- fail (printf "\n\nPreflight check failed: OIDC client secret\n  The Secret %q does not exist in namespace %q (key \"client-secret\").\n" .Values.auth.oidc.clientSecretRef $ns) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.postgres.bundled (not .Values.postgres.storageClassName) -}}
+{{- $default := false -}}
+{{- range (lookup "storage.k8s.io/v1" "StorageClass" "" "").items -}}
+{{- if eq (index (default dict .metadata.annotations) "storageclass.kubernetes.io/is-default-class") "true" }}{{ $default = true }}{{ end -}}
+{{- end -}}
+{{- if not $default -}}
+{{- fail "\n\nPreflight check failed: default StorageClass\n  postgres.bundled=true needs a default StorageClass, and this cluster has none.\n  Fix: set postgres.storageClassName, mark a StorageClass as default, or use an external database (postgres.bundled=false).\n" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.ingress.enabled .Values.ingress.className -}}
+{{- if not (lookup "networking.k8s.io/v1" "IngressClass" "" .Values.ingress.className) -}}
+{{- fail (printf "\n\nPreflight check failed: ingress class\n  IngressClass %q does not exist.\n  Fix: install an ingress controller or set ingress.className to an existing class.\n" .Values.ingress.className) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

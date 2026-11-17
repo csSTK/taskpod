@@ -1,28 +1,164 @@
 # Taskpod
 
-Taskpod runs a Claude Code task (usually a Jira ticket) in a sandbox pod on Kubernetes, against
-a Git repository, and opens a pull request with the result. Each task runs with the Claude
-credentials of the user who submitted it.
+Taskpod runs a Claude Code task (usually the text of a Jira ticket) against a Git repository in an
+isolated sandbox pod on Kubernetes, pushes the result as a branch and opens a pull request. Each task
+runs with the Claude credentials of the person who submitted it. One install serves one team.
 
 > This tool is for one team or one person per installation.
 > Each user signs in with their own Claude seat and saves only their own token.
 > Sharing one token between people is not allowed.
 > Offering this tool as a hosted service to third parties is prohibited by its licence and, as we understand them, by Anthropic's terms for subscription logins.
 
-**Status: milestone M1** (one task in a pod, driven from the command line). The web UI, the
-Helm chart and hardening follow in M2–M4. See [BUILD_SPEC.md](BUILD_SPEC.md) for the spec and
-[DECISIONS.md](DECISIONS.md) for choices made during the build.
+## How it works
 
-## Layout
+```
+ Task page / API ──> Orchestrator (FastAPI + reconcile loop, namespace taskpod-system)
+                        │  creates one Job per task
+                        v
+                     Sandbox pod (namespace taskpod-sandbox)
+                        clone ─> claude -p ─> commit ─> push work branch
+                        │  HTTPS only through the egress proxy (host allowlist)
+                        v
+                     Orchestrator opens the pull request with its GitHub App
+```
 
-| Path | What it is |
-| --- | --- |
-| `orchestrator/` | Python service: reconcile loop, token vault, GitHub App client, CLI |
-| `runner/` | Sandbox image: `entrypoint.sh` clones, runs `claude -p`, commits, pushes |
-| `deploy/dev/` | Plain manifests for a kind dev install (until the Helm chart in M3) |
-| `tests/e2e/` | M1 acceptance tests against kind |
+- Every task gets its own pod. The pod is deleted when the task ends.
+- The output is always a pull request from a `claude/…` branch. Taskpod never pushes to the base
+  branch.
+- Two pipelines are available. `plain` runs a single `claude -p` session. `wavework` runs a repo's
+  own [wavework](https://github.com/csSTK/wavework) pipeline: planning, implementer sub-agents,
+  reviews.
+- When a wavework task's request is unclear, the task stops with questions. The submitter answers
+  them on the task page and the task runs again.
 
-## Tests
+## Install
+
+You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a GitHub App.
+
+1. **Create a GitHub App.**
+   - Repository permissions: *Contents: read and write* and *Pull requests: read and write*.
+   - Turn off the webhook.
+   - Install the App only on the repositories Taskpod may work on.
+   - Protect your base branches, and add a ruleset so the App can only create and update
+     `claude/**` branches.
+   - For the `wavework` pipeline, also allow `refs/dolt/data` and the `__dolt_remote_info__`
+     branch (beads sync).
+2. **Store the App's private key:**
+   ```bash
+   kubectl create namespace taskpod-system
+   kubectl -n taskpod-system create secret generic taskpod-github-app --from-file=private-key=app.pem
+   ```
+3. **Install the chart:**
+   ```yaml
+   # my-values.yaml
+   image:
+     orchestrator: {repository: ghcr.io/your-org/taskpod-orchestrator, tag: "0.1.0"}
+     runner:       {repository: ghcr.io/your-org/taskpod-runner, tag: "0.1.0"}
+   git:
+     githubApp: {appId: "123456", privateKeySecretRef: taskpod-github-app}
+     allowedRepos: ["your-org/*"]
+   ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
+   ```
+   ```bash
+   helm install taskpod ./chart/taskpod -n taskpod-system -f my-values.yaml
+   ```
+   Helm prints how to open the task page and how to read the generated `admin` password.
+
+Install-time checks stop the install with a message that names the check and the fix. They cover
+missing values, a missing GitHub App Secret, a missing default StorageClass and an unknown ingress
+class. A pre-install hook also checks the Kubernetes version, DNS for the Git host, and outbound
+HTTPS to `api.anthropic.com`. The orchestrator then runs the full preflight, which adds sandbox
+permissions, NetworkPolicy enforcement and the egress proxy. The results appear on the Admin page.
+
+### Images
+
+Build the three images and push them to your registry:
+
+```bash
+docker build -t <registry>/taskpod-orchestrator:0.1.0 orchestrator
+docker build -t <registry>/taskpod-runner:0.1.0 runner
+docker build -t <registry>/taskpod-runner-wavework:0.1.0 -f runner/Dockerfile.wavework \
+  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.0 runner   # only for the wavework pipeline
+```
+
+The runner image is the sandbox. Teams can extend it with their language toolchains. The contract
+is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
+[`runner/entrypoint.sh`](runner/entrypoint.sh).
+
+### Important values
+
+| Value | Default | Meaning |
+| --- | --- | --- |
+| `auth.mode` | `local` | `local`: accounts created by an admin. `oidc`: your identity provider (`auth.oidc.*`) |
+| `auth.allowedEmailDomains` | `[]` | With OIDC, only these email domains may log in |
+| `modelAuth` | `subscription` | `subscription`: users save a `claude setup-token` token. `api_key`: users save an Anthropic API key |
+| `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for |
+| `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework` |
+| `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
+| `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
+| `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
+| `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries |
+| `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
+
+See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
+
+## Using it
+
+1. Log in. On first login, confirm the usage notice.
+2. Under **My token**, paste a token you created on your own machine with `claude setup-token`. In
+   `api_key` mode, paste an Anthropic API key instead. The token is encrypted (AES-256-GCM) before
+   it is stored, and no page or API returns it.
+3. Submit a task: pick a repository, give a title and optionally a ticket key, and paste the ticket
+   text.
+4. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
+   was produced by an automated Claude Code session and needs human review.
+
+The same functions are available as a JSON API (`/api/...`, session cookie plus `X-CSRF-Token`
+header). See [BUILD_SPEC.md](BUILD_SPEC.md) §8.
+
+## Security
+
+- **One pod per task.** Each pod runs as a non-root user with all capabilities dropped. The sandbox
+  namespace enforces the `restricted` Pod Security Standard.
+- **Isolation.** Taskpod uses Kata Containers or gVisor when a RuntimeClass for them exists. Without
+  one, sandboxes share the node kernel, and the task page says so.
+- **Network.** Sandboxes can reach only DNS and the egress proxy. The proxy allows HTTPS `CONNECT` to
+  `api.anthropic.com`, `platform.claude.com`, the Git host and its API host, plus
+  `egress.extraHosts`, and nothing else. This needs a network plugin that enforces NetworkPolicy;
+  preflight checks it.
+- **Git access.** Every task gets a GitHub App installation token that is limited to its one
+  repository and to `contents: write`. It is refreshed while the task runs. Only the orchestrator
+  holds the right to open pull requests.
+
+### Known limitation
+
+The agent inside the sandbox can read its own environment and mounted secrets. That means it can see
+the submitting user's Claude token and the Git token while the task runs. The exposure is bounded by:
+
+- the egress allowlist;
+- the Git token's limits: one repository, `contents: write` only, refreshed only while the task
+  runs, and the `claude/**` ruleset;
+- the pod's lifetime.
+
+The `wavework` pipeline pushes from inside the agent container, so the Git token is always present
+there.
+
+## Operations
+
+- **Metrics:** `/metrics` (Prometheus) serves tasks by status, queue length, failures by reason, and
+  task duration.
+- **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
+  submissions, tokens saved or deleted, cancels and user creation.
+- **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
+  cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
+  branches of failed or cancelled tasks without a PR after `sandbox.branchRetentionDays`.
+- **Upgrades:** `helm upgrade` keeps the generated master key, session secret and passwords, so saved
+  tokens and sessions keep working.
+- **Uninstall:** `helm uninstall taskpod -n taskpod-system` removes everything, including users'
+  token Secrets, except the Postgres volume claim. To delete the data too, run
+  `kubectl -n taskpod-system delete pvc -l app.kubernetes.io/component=postgres`.
+
+## Development
 
 ```bash
 uv venv -p 3.12 .venv && uv pip install --python .venv -e "orchestrator[dev]"
@@ -30,43 +166,34 @@ uv venv -p 3.12 .venv && uv pip install --python .venv -e "orchestrator[dev]"
 # Orchestrator: needs a throwaway Postgres
 docker run -d --rm --name taskpod-test-pg -e POSTGRES_USER=taskpod -e POSTGRES_PASSWORD=taskpod \
   -e POSTGRES_DB=taskpod -p 55432:5432 postgres:16
-cd orchestrator && TASKPOD_TEST_DATABASE_URL=postgresql+asyncpg://taskpod:taskpod@localhost:55432/taskpod \
-  ../.venv/bin/pytest
+(cd orchestrator && TASKPOD_TEST_DATABASE_URL=postgresql+asyncpg://taskpod:taskpod@localhost:55432/taskpod \
+  ../.venv/bin/pytest)
 
 # Runner: needs Docker
 docker build -t taskpod-runner:dev runner
-cd runner && ../.venv/bin/pytest
+docker build -t taskpod-runner-wavework:dev -f runner/Dockerfile.wavework runner
+(cd runner && ../.venv/bin/pytest)
 ```
 
-### End to end on kind
+### End-to-end on kind
 
-You need `kind`, `kubectl`, a test repository, a GitHub App installed on it, and a Claude token
-from `claude setup-token`.
-
-The App needs `contents: write` and `pull_requests: write`.
+You need `kind`, `kubectl`, `helm`, a test repository with the GitHub App installed, and a Claude
+token. These tests run real Claude sessions on that token's plan. Keep the machine awake for the
+whole run, for example with `caffeinate -i` on macOS: a sleeping laptop freezes the cluster.
 
 ```bash
 export TASKPOD_E2E_REPO=owner/name TASKPOD_E2E_APP_ID=123456 \
   TASKPOD_E2E_APP_KEY_FILE=app.pem TASKPOD_E2E_CLAUDE_TOKEN_FILE=claude-token.txt \
-  TASKPOD_E2E_GITHUB_TOKEN=<read access to the test repo>
-tests/e2e/kind-up.sh
-TASKPOD_E2E=1 .venv/bin/pytest tests/e2e -v
+  TASKPOD_E2E_GITHUB_TOKEN=$(gh auth token)
+tests/e2e/kind-up.sh            # kind cluster plus Helm install
+TASKPOD_E2E=1 caffeinate -i .venv/bin/pytest tests/e2e -v
 ```
 
-Submit a task by hand:
+[DECISIONS.md](DECISIONS.md) records the choices made where the spec was silent, and the results of
+everything the spec asked to verify. [docs/install-matrix.md](docs/install-matrix.md) has the
+results per cluster.
 
-```bash
-kubectl -n taskpod-system exec deploy/taskpod -- taskpod submit \
-  --repo owner/name --title "Add a line to README" --prompt "Append 'hello' to README.md" --wait
-```
+## Licence
 
-## Known limitation
-
-The agent inside the sandbox can read its own environment and mounted secrets. That means it
-can see the submitting user's Claude token and the Git token while the task runs. The exposure
-is bounded by:
-
-- the Git token's limits: one repository, `contents: write` only, refreshed only while the task
-  runs, and a ruleset that lets the App write only to `claude/**` branches;
-- the pod's lifetime;
-- from M3, an egress allowlist.
+[Elastic License 2.0](LICENSE). You may use, copy, modify and distribute Taskpod, but you may not
+provide it to third parties as a hosted or managed service.

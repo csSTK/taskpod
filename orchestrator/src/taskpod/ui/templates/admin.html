@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Admin · Taskpod{% endblock %}
+{% block main %}
+<section class="card">
+  <h1>Users</h1>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <table>
+    <thead><tr><th>User</th><th>Email</th><th>Admin</th><th>Token</th><th>Notice</th></tr></thead>
+    <tbody>
+    {% for u in users %}
+    <tr><td>{{ u.display_name }} <small>{{ u.subject }}</small></td><td>{{ u.email }}</td><td>{{ "yes" if u.is_admin }}</td>
+      <td>{{ "saved" if u.has_token else "none" }}</td><td>{{ "accepted" if u.accepted_notice_at else "pending" }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if auth_mode == "local" %}
+  <h2>New user</h2>
+  <form method="post" action="/admin/users" class="grid">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>User name <input name="username" required></label>
+    <label>Display name <input name="display_name"></label>
+    <label>Email <input name="email" type="email"></label>
+    <label>Initial password <input name="password" type="password" minlength="12" required></label>
+    <label class="check"><input type="checkbox" name="is_admin"> Admin</label>
+    <div class="wide"><button type="submit">Create user</button></div>
+  </form>
+  {% endif %}
+</section>
+<section class="card">
+  <h2>All tasks</h2>
+  {% include "_task_table.html" %}
+</section>
+<section class="card">
+  <h2>Preflight</h2>
+  {% if preflight %}
+  <p>Last run {{ preflight.ran_at }} ({{ preflight.phase }}): <span class="status s-{{ 'pass' if preflight.ok else 'fail' }}">{{ "OK" if preflight.ok else "failed" }}</span></p>
+  <table>
+    <thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>
+    <tbody>{% for c in preflight.checks %}<tr><td>{{ c.name }}</td><td><span class="status s-{{ c.status }}">{{ c.status }}</span></td><td>{{ c.detail }}{% if c.fix and c.status != "pass" %}<br><small>Fix: {{ c.fix }}</small>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% else %}<p class="muted">No preflight report yet.</p>{% endif %}
+  <form method="post" action="/admin/preflight">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Run preflight now</button>
+  </form>
+</section>
+{% endblock %}

@@ -68,12 +68,24 @@ def _secret_env(name: str, secret: str, key: str) -> dict:
     return {"name": name, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
 
 
-def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
-                 resources: Resources = Resources()) -> dict:
+def resources_from(settings: Settings) -> dict:
+    """Task pod resources: chart value sandbox.resources, else the spec defaults (10.2)."""
+    if settings.sandbox_resources:
+        return settings.sandbox_resources
+    r = Resources()
+    return {
+        "requests": {"cpu": r.requests_cpu, "memory": r.requests_memory},
+        "limits": {"cpu": r.limits_cpu, "memory": r.limits_memory, "ephemeral-storage": r.limits_ephemeral},
+    }
+
+
+def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -> dict:
     name = job_name(task)
     image = settings.runner_image_wavework if task.pipeline == "wavework" else settings.runner_image
 
-    env = [_secret_env("CLAUDE_CODE_OAUTH_TOKEN", name, "claude-token")]
+    # Exactly one credential: with both set, Claude Code prefers ANTHROPIC_API_KEY.
+    credential_var = "ANTHROPIC_API_KEY" if settings.model_auth == "api_key" else "CLAUDE_CODE_OAUTH_TOKEN"
+    env = [_secret_env(credential_var, name, "claude-token")]
     if settings.egress_proxy_url:
         env += [
             _secret_env("HTTPS_PROXY", name, "proxy-url"),
@@ -83,7 +95,12 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
     plain = {
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "DISABLE_AUTOUPDATER": "1",
+        # Keep the sandbox's egress to the Anthropic API: no claude.ai connectors
+        # (mcp-proxy.anthropic.com) and no Artifact tool (*.frame.claudeusercontent.com).
+        "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+        "CLAUDE_CODE_DISABLE_ARTIFACT": "1",
         "TASKPOD_TASK_ID": str(task.id),
+        "TASKPOD_MODEL_AUTH": settings.model_auth,
         "TASKPOD_PIPELINE": task.pipeline,
         "TASKPOD_REPO": task.repo,
         "TASKPOD_GIT_HOST": settings.git_host,
@@ -98,6 +115,9 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
 
     pod_spec: dict = {
         "restartPolicy": "Never",
+        # A cancelled task's pod must be gone within 30 s (M2 test 6); bash as PID 1 ignores
+        # SIGTERM, so the grace period is what bounds it.
+        "terminationGracePeriodSeconds": 5,
         "automountServiceAccountToken": False,
         "enableServiceLinks": False,
         "securityContext": {
@@ -122,14 +142,7 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
                     "runAsUser": RUNNER_UID,
                     "seccompProfile": {"type": "RuntimeDefault"},
                 },
-                "resources": {
-                    "requests": {"cpu": resources.requests_cpu, "memory": resources.requests_memory},
-                    "limits": {
-                        "cpu": resources.limits_cpu,
-                        "memory": resources.limits_memory,
-                        "ephemeral-storage": resources.limits_ephemeral,
-                    },
-                },
+                "resources": resources_from(settings),
                 # Whole-directory Secret mounts, never subPath: the kubelet only refreshes
                 # those, and the Git token is replaced while the task runs.
                 "volumeMounts": [

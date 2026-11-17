@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block main %}
+<section class="card">
+  <h1>New task</h1>
+  {% if not me.has_token %}
+  <p class="error" id="no-token">You have no {{ "API key" if credential_kind == "api_key" else "Claude token" }} saved yet. <a href="/token">Save it</a> before you submit a task.</p>
+  {% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="post" action="/tasks" class="grid">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Repository
+      <select name="repo" required>
+        {% for r in repos %}<option {% if form and form.repo == r %}selected{% endif %}>{{ r }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Base branch <input name="base_branch" value="{{ form.base_branch if form else 'main' }}" required></label>
+    <label>Title <input name="title" value="{{ form.title if form else '' }}" maxlength="300" required></label>
+    <label>Ticket key <input name="ticket_key" value="{{ form.ticket_key if form else '' }}" placeholder="SHOP-142" maxlength="100"></label>
+    <label class="wide">Task <textarea name="prompt" rows="8" required placeholder="Paste the ticket text or describe the change">{{ form.prompt if form else '' }}</textarea></label>
+    <div class="wide"><button type="submit" {% if not me.has_token %}disabled{% endif %}>Submit task</button></div>
+  </form>
+</section>
+<section class="card" id="task-list" hx-get="/" hx-select="#task-list" hx-target="this" hx-swap="outerHTML" hx-trigger="every 5s">
+  <h2>My tasks</h2>
+  {% include "_task_table.html" %}
+</section>
+{% endblock %}

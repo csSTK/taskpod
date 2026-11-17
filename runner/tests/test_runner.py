@@ -271,3 +271,21 @@ def test_push_is_retried_after_a_transient_failure(sandbox):
     assert result["result"] == "ok", proc.stdout
     assert "attempt 1 failed, retrying" in proc.stdout
     assert "claude/task-11111111" in remote_branches(sandbox)
+
+
+@needs_image
+def test_api_key_mode_runs_with_only_the_api_key(sandbox):
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={
+        "TASKPOD_MODEL_AUTH": "api_key", "ANTHROPIC_API_KEY": "sk-ant-api03-test", "CLAUDE_CODE_OAUTH_TOKEN": ""})
+    assert result["result"] == "ok", proc.stdout
+    env = (sandbox / "out" / "claude-env").read_text()
+    assert "ANTHROPIC_API_KEY=sk-ant-api03-test" in env
+
+
+@needs_image
+def test_only_one_credential_may_be_set(sandbox):
+    _, result = run_entrypoint(sandbox, "edit", extra_env={"ANTHROPIC_API_KEY": "sk-ant-api03-test"})
+    assert result["result"] == "error" and "subscription mode" in result["summary"]
+    _, result = run_entrypoint(sandbox, "edit", extra_env={
+        "TASKPOD_MODEL_AUTH": "api_key", "ANTHROPIC_API_KEY": "sk-ant-api03-test"})
+    assert result["result"] == "error" and "CLAUDE_CODE_OAUTH_TOKEN" in result["summary"]

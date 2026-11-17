@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}{{ task.title }} · Taskpod{% endblock %}
+{% block main %}
+<section class="card">
+  <h1>{% if task.ticket_key %}{{ task.ticket_key }}: {% endif %}{{ task.title }}</h1>
+  <dl class="facts">
+    <dt>Status</dt><dd><span class="status s-{{ task.status }}" id="task-status">{{ task.status }}</span>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %}</dd>
+    <dt>Repository</dt><dd>{{ task.repo }} · {{ task.base_branch }} → <code>{{ task.work_branch }}</code></dd>
+    <dt>Pipeline</dt><dd>{{ task.pipeline }}{% if task.attempt > 1 %} · attempt {{ task.attempt }}{% endif %}</dd>
+    <dt>Isolation</dt><dd>{{ task.isolation or "not started" }}</dd>
+    {% if task.pr_url %}<dt>Pull request</dt><dd><a href="{{ task.pr_url }}" id="pr-link">{{ task.pr_url }}</a></dd>{% endif %}
+  </dl>
+  {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
+  {% if task.failure_detail %}<p class="error">{{ task.failure_detail }}</p>{% endif %}
+  {% if task.summary %}<h2>Summary</h2><div class="summary">{{ task.summary }}</div>{% endif %}
+  {% if cancellable %}
+  <form method="post" action="/tasks/{{ task.id }}/cancel">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="danger" id="cancel">Cancel task</button>
+  </form>
+  {% endif %}
+</section>
+{% if questions is not none %}
+<section class="card">
+  <h2>Questions</h2>
+  <ol>{% for q in questions %}<li>{{ q }}</li>{% endfor %}</ol>
+  {% if task.user_id == user.id %}
+  <form method="post" action="/tasks/{{ task.id }}/answer">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Your answers <textarea name="answers" rows="6" required></textarea></label>
+    <button type="submit">Answer and run again</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+<section class="card">
+  <h2>Log</h2>
+  <pre class="log" id="log" data-task="{{ task.id }}" data-live="{{ 'yes' if live else 'no' }}"></pre>
+</section>
+{% endblock %}

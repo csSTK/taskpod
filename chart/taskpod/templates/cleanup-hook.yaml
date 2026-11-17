@@ -1,0 +1,33 @@
+# `helm uninstall`: remove what the orchestrator created at runtime and Helm does not track
+# (users' token Secrets, the preflight report, leftover task Jobs). Runs before Helm deletes
+# the release resources, with the orchestrator's own service account.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: taskpod-uninstall-cleanup
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 120
+  template:
+    spec:
+      serviceAccountName: taskpod
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: cleanup
+          image: {{ include "taskpod.image" (list .Values.image.orchestrator "orchestrator") }}
+          imagePullPolicy: {{ .Values.image.orchestrator.pullPolicy }}
+          command: ["taskpod", "uninstall-cleanup"]
+          env:
+            - {name: TASKPOD_SYSTEM_NAMESPACE, value: {{ .Release.Namespace | quote }}}
+            - {name: TASKPOD_SANDBOX_NAMESPACE, value: {{ .Values.sandbox.namespace | quote }}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
