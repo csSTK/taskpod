@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
+  <title>{% block title %}Taskpod{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
+  <header class="top">
+    <a class="brand" href="/">Taskpod</a>
+    {% if user %}
+    <nav>
+      <a href="/">Tasks</a>
+      <a href="/token">{{ "My API key" if credential_kind == "api_key" else "My token" }}</a>
+      {% if user.is_admin %}<a href="/admin">Admin</a>{% endif %}
+      <form method="post" action="/logout" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="link" type="submit">Log out {{ user.display_name or user.subject }}</button>
+      </form>
+    </nav>
+    {% endif %}
+  </header>
+  {% if user and isolation_mode == "plain" %}<div class="banner warn" id="isolation-banner">{{ plain_banner }}</div>{% endif %}
+  {% if user and egress_warning %}<div class="banner warn">{{ egress_warning }}</div>{% endif %}
+  {% if me and me.token_expiring %}
+  <div class="banner warn" id="expiry-banner">Your saved token expires on {{ me.token_expires_at[:10] }}. Run <code>claude setup-token</code> and <a href="/token">save the new one</a>.</div>
+  {% endif %}
+  <main>{% block main %}{% endblock %}</main>
+</body>
+</html>

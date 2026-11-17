@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Log in · Taskpod{% endblock %}
+{% block main %}
+<section class="card narrow">
+  <h1>Log in</h1>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  {% if oidc %}
+    <a class="button" href="/auth/login">Log in with your company account</a>
+  {% else %}
+  <form method="post" action="/login">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>User name <input name="username" autocomplete="username" required autofocus></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Log in</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

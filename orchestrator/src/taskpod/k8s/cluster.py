@@ -177,6 +177,30 @@ class Cluster:
                 raise
             await self._call(self._core.replace_namespaced_secret, name, self.system_ns, body)
 
+    async def user_secret_names(self) -> set[str]:
+        secrets = await self._call(self._core.list_namespaced_secret, self.system_ns,
+                                   label_selector="app.kubernetes.io/managed-by=taskpod")
+        return {s.metadata.name for s in secrets.items if s.metadata.name.startswith("taskpod-user-")}
+
+    async def delete_user_secret(self, name: str) -> None:
+        try:
+            await self._call(self._core.delete_namespaced_secret, name, self.system_ns)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+
+    # Preflight report and uninstall cleanup
+
+    async def read_preflight_report(self) -> dict | None:
+        from taskpod import preflight
+        return await asyncio.to_thread(preflight.read_report, self.system_ns)
+
+    async def run_preflight(self) -> dict:
+        from taskpod import preflight
+        report = await preflight.run_async("full")
+        await asyncio.to_thread(preflight.write_report, report, self.system_ns)
+        return report
+
     # Isolation
 
     async def runtime_classes(self) -> list[tuple[str, str]]:

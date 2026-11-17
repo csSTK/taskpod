@@ -88,6 +88,18 @@ class GitHubApp:
         return resp.json()["html_url"]
 
 
+    async def delete_branch(self, repo: str, branch: str) -> bool:
+        if not branch.startswith("claude/"):
+            raise GitHostError(f"refusing to delete {branch}: not a Taskpod work branch")
+        token = await self._installation_token(repo, {"contents": "write"})
+        resp = await self._request("DELETE", f"/repos/{repo}/git/refs/heads/{branch}", token)
+        if resp.status_code == 204:
+            return True
+        if resp.status_code in (404, 422):  # already gone
+            return False
+        raise GitHostError(f"could not delete {branch} (HTTP {resp.status_code}) {_message(resp)}".strip())
+
+
 def _message(resp: httpx.Response) -> str:
     """GitHub's error message, if the body has one. Never contains a token."""
     try:

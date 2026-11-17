@@ -31,7 +31,12 @@ def taskpod(*args) -> str:
     return kubectl("-n", NS_SYSTEM, "exec", "deploy/taskpod", "--", "taskpod", *args)
 
 
+E2E_USER = os.environ.get("TASKPOD_E2E_USER", "e2e")
+
+
 def submit(title: str, prompt: str, *extra, wait=True) -> dict:
+    if "--user" not in extra:
+        extra = (*extra, "--user", E2E_USER)
     args = ["submit", "--repo", REPO, "--title", title, "--prompt", prompt, *extra]
     if wait:
         args += ["--wait", "--timeout", "1800"]
@@ -39,7 +44,15 @@ def submit(title: str, prompt: str, *extra, wait=True) -> dict:
 
 
 def show(task_id: str) -> dict:
-    return json.loads(taskpod("show", task_id))
+    # Retries: right after a pod restart, `kubectl exec deploy/taskpod` can land on the old,
+    # terminating pod and be killed (exit 137).
+    for attempt in range(10):
+        try:
+            return json.loads(taskpod("show", task_id))
+        except subprocess.CalledProcessError:
+            if attempt == 9:
+                raise
+            time.sleep(3)
 
 
 def wait_for(task_id: str, statuses: set[str], timeout=1800) -> dict:

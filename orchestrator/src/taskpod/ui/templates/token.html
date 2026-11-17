@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% set what = "API key" if credential_kind == "api_key" else "Claude token" %}
+{% block title %}My {{ what }} · Taskpod{% endblock %}
+{% block main %}
+<section class="card narrow">
+  <h1>My {{ what }}</h1>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  {% if me.has_token %}
+    <p id="token-state">Saved on {{ me.token_saved_at[:10] }}{% if me.token_expires_at %}, expires on {{ me.token_expires_at[:10] }}{% endif %}. It cannot be shown again.</p>
+  {% else %}
+    <p id="token-state">No {{ what }} saved.</p>
+  {% endif %}
+  {% if credential_kind == "api_key" %}
+  <p>Create an API key in the Anthropic Console and paste it here. Tasks you submit run with this key.</p>
+  {% else %}
+  <p>On your own machine, run <code>claude setup-token</code>, sign in with your own Claude account, and paste the token it prints. Tasks you submit run with this token. Never paste someone else's token.</p>
+  {% endif %}
+  <form method="post" action="/token">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>{{ "Replace" if me.has_token else "Save" }} {{ what }} <input name="token" type="password" autocomplete="off" required></label>
+    <button type="submit">Save</button>
+  </form>
+  {% if me.has_token %}
+  <form method="post" action="/token/delete">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="danger">Delete {{ what }}</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

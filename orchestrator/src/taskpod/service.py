@@ -1,0 +1,195 @@
+"""What users can do, shared by the JSON API and the task page (BUILD_SPEC sections 8 and 15).
+
+Every operation takes the acting user from the session. There is no parameter to act for
+someone else.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from taskpod import vault
+from taskpod.config import Settings
+from taskpod.db import repo
+from taskpod.db.models import Task, TaskStatus, User
+from taskpod.logs import audit
+from taskpod.redact import Redactor
+
+log = logging.getLogger("taskpod.service")
+
+TOKEN_LIFETIME = timedelta(days=365)
+EXPIRY_WARNING = timedelta(days=30)
+CANCELLABLE = (TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.NEEDS_INPUT)
+
+_TOKEN_SHAPES = {
+    # `claude setup-token` output, and Anthropic API keys
+    "token": re.compile(r"^sk-ant-oat\d\d-[A-Za-z0-9_-]{20,}$"),
+    "api_key": re.compile(r"^sk-ant-api\d\d-[A-Za-z0-9_-]{20,}$"),
+}
+_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_BRANCH = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+
+
+class ServiceError(Exception):
+    """A rejected request. `code` is machine-readable, `status` the HTTP status."""
+
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def me(user: User, settings: Settings) -> dict:
+    expiring = bool(user.token_expires_at and user.token_expires_at - repo.now() < EXPIRY_WARNING)
+    return {
+        "id": str(user.id),
+        "subject": user.subject,
+        "email": user.email,
+        "display_name": user.display_name,
+        "is_admin": user.is_admin,
+        "has_token": user.has_token,
+        "credential_kind": settings.credential_kind,
+        "token_saved_at": user.token_saved_at.isoformat() if user.token_saved_at else None,
+        "token_expires_at": user.token_expires_at.isoformat() if user.token_expires_at else None,
+        "token_expiring": expiring,
+        "accepted_notice": user.accepted_notice_at is not None,
+    }
+
+
+def task_json(task: Task, *, with_prompt: bool = True) -> dict:
+    data = {
+        "id": str(task.id),
+        "user_id": str(task.user_id),
+        "ticket_key": task.ticket_key,
+        "title": task.title,
+        "repo": task.repo,
+        "base_branch": task.base_branch,
+        "work_branch": task.work_branch,
+        "pipeline": task.pipeline,
+        "status": task.status,
+        "failure_reason": task.failure_reason,
+        "failure_detail": task.failure_detail,
+        "isolation": task.isolation,
+        "attempt": task.attempt,
+        "questions": task.questions,
+        "summary": task.summary,
+        "pr_url": task.pr_url,
+        "commit_sha": task.commit_sha,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "started_at": task.started_at.isoformat() if task.started_at else None,
+        "finished_at": task.finished_at.isoformat() if task.finished_at else None,
+    }
+    if with_prompt:
+        data["prompt"] = task.prompt
+    return data
+
+
+async def accept_notice(s: AsyncSession, user: User) -> None:
+    if user.accepted_notice_at is None:
+        user.accepted_notice_at = repo.now()
+        audit(log, "notice_accepted", user_id=str(user.id))
+
+
+async def save_token(s: AsyncSession, cluster, settings: Settings, user: User, token: str) -> None:
+    token = (token or "").strip()
+    kind = settings.credential_kind
+    if not _TOKEN_SHAPES[kind].match(token):
+        expected = "an Anthropic API key (sk-ant-api…)" if kind == "api_key" else \
+            "a token from `claude setup-token` (sk-ant-oat…)"
+        raise ServiceError(422, "invalid_token", f"That doesn't look like {expected}.")
+    stored = vault.encrypt(vault.load_master_key(settings.master_key), user.id, token)
+    await cluster.write_user_secret(vault.user_secret_name(user.id), stored)
+    saved = repo.now()
+    user.has_token = True
+    user.token_saved_at = saved
+    # Setup tokens are valid for a year; API keys have no fixed expiry.
+    user.token_expires_at = saved + TOKEN_LIFETIME if kind == "token" else None
+    audit(log, "token_saved", user_id=str(user.id), kind=kind)
+
+
+async def delete_token(s: AsyncSession, cluster, user: User) -> None:
+    await cluster.delete_user_secret(vault.user_secret_name(user.id))
+    user.has_token = False
+    user.token_saved_at = None
+    user.token_expires_at = None
+    audit(log, "token_deleted", user_id=str(user.id))
+
+
+async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, title: str,
+                      prompt: str, ticket_key: str | None = None, base_branch: str | None = None) -> Task:
+    if user.accepted_notice_at is None:
+        raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
+    if not user.has_token:
+        raise ServiceError(409, "no_token", "Save your Claude token before you submit a task.")
+    repo_name = (repo_name or "").strip()
+    if not _REPO.match(repo_name) or not settings.repo_allowed(repo_name):
+        raise ServiceError(403, "repo_not_allowed", f"{repo_name or 'This repository'} is not an allowed repository.")
+    title, prompt = (title or "").strip(), (prompt or "").strip()
+    if not title or not prompt:
+        raise ServiceError(422, "invalid_task", "Title and prompt are required.")
+    base_branch = (base_branch or "main").strip()
+    if not _BRANCH.match(base_branch) or ".." in base_branch:
+        raise ServiceError(422, "invalid_task", "That is not a valid branch name.")
+    task = await repo.create_task(
+        s, user=user, repo=repo_name, title=title[:300], prompt=prompt, pipeline=settings.pipeline_for(repo_name),
+        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch,
+    )
+    audit(log, "task_submitted", user_id=str(user.id), task_id=str(task.id), repo=repo_name, pipeline=task.pipeline)
+    return task
+
+
+async def visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, limit: int = 200) -> list[Task]:
+    query = select(Task).order_by(Task.created_at.desc()).limit(limit)
+    if not (all_users and user.is_admin):
+        query = query.where(Task.user_id == user.id)
+    return list((await s.execute(query)).scalars())
+
+
+async def get_task(s: AsyncSession, user: User, task_id: str, *, lock: bool = False) -> Task:
+    """The task, if this user may see it (its submitter, or an admin). 404 otherwise."""
+    try:
+        tid = uuid.UUID(str(task_id))
+    except ValueError:
+        raise ServiceError(404, "not_found", "No such task.") from None
+    task = await s.get(Task, tid, with_for_update=lock)
+    if task is None or (task.user_id != user.id and not user.is_admin):
+        raise ServiceError(404, "not_found", "No such task.")
+    return task
+
+
+async def cancel_task(s: AsyncSession, user: User, task_id: str) -> Task:
+    task = await get_task(s, user, task_id, lock=True)
+    if task.status not in CANCELLABLE:
+        raise ServiceError(409, "not_cancellable", f"A task that is {task.status} cannot be cancelled.")
+    task.status = TaskStatus.CANCELLED
+    task.finished_at = repo.now()
+    who = "its submitter" if task.user_id == user.id else f"admin {user.subject}"
+    await repo.add_event(s, task.id, "orchestrator", f"cancelled by {who}", Redactor())
+    audit(log, "task_cancelled", user_id=str(user.id), task_id=str(task.id))
+    # The reconcile loop deletes the Job and Secret on its next tick (sweep).
+    return task
+
+
+async def answer_task(s: AsyncSession, user: User, task_id: str, answers: str) -> Task:
+    task = await get_task(s, user, task_id, lock=True)
+    if task.user_id != user.id:
+        raise ServiceError(403, "not_submitter", "Only the submitter can answer a task's questions.")
+    if not (answers or "").strip():
+        raise ServiceError(422, "invalid_answers", "Answers are required.")
+    try:
+        await repo.answer_task(s, task, answers.strip(), Redactor())
+    except repo.NotWaitingForInput as exc:
+        raise ServiceError(409, "not_needs_input", str(exc)) from None
+    audit(log, "task_answered", user_id=str(user.id), task_id=str(task.id))
+    return task
+
+
+async def list_users(s: AsyncSession) -> list[User]:
+    return list((await s.execute(select(User).order_by(User.created_at))).scalars())

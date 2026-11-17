@@ -1,0 +1,90 @@
+# Forward proxy with a host allowlist: the only way out of the sandbox (BUILD_SPEC 13).
+{{- define "taskpod.squidConf" }}
+http_port {{ .Values.egress.proxy.port }}
+pid_filename none
+# Squid sizes its descriptor table from the open-files limit, which is huge in containers.
+max_filedescriptors 4096
+cache deny all
+cache_mem 8 MB
+access_log stdio:/dev/stdout
+cache_log stdio:/dev/stderr
+cache_store_log none
+logfile_rotate 0
+via off
+forwarded_for delete
+acl allowed_hosts dstdomain "/etc/squid/taskpod/allowed-hosts"
+acl tls_port port 443
+acl CONNECT method CONNECT
+# HTTPS only: CONNECT to an allowed host on 443. Nothing else, no plain HTTP.
+http_access deny !tls_port
+http_access allow CONNECT allowed_hosts
+http_access deny all
+shutdown_lifetime 1 seconds
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: taskpod-egress-proxy
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+data:
+  allowed-hosts: |
+    {{- include "taskpod.allowedHosts" . | nindent 4 }}
+  squid.conf: |
+    {{- include "taskpod.squidConf" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskpod-egress-proxy
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/component: egress-proxy, app.kubernetes.io/instance: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels:
+        {{- include "taskpod.labels" . | nindent 8 }}
+        app.kubernetes.io/component: egress-proxy
+      annotations:
+        checksum/config: {{ print (include "taskpod.allowedHosts" .) (include "taskpod.squidConf" .) | sha256sum | trunc 16 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 13
+        runAsGroup: 13
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: squid
+          image: {{ printf "%s:%s" .Values.egress.proxy.image.repository .Values.egress.proxy.image.tag }}
+          command: ["squid", "-N", "-f", "/etc/squid/taskpod/squid.conf"]
+          ports: [{name: proxy, containerPort: {{ .Values.egress.proxy.port }}}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          readinessProbe:
+            tcpSocket: {port: proxy}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/squid/taskpod}
+            - {name: tmp, mountPath: /tmp}
+            - {name: spool, mountPath: /var/spool/squid}
+            - {name: run, mountPath: /run}
+      volumes:
+        - {name: config, configMap: {name: taskpod-egress-proxy}}
+        - {name: tmp, emptyDir: {}}
+        - {name: spool, emptyDir: {}}
+        - {name: run, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskpod-egress-proxy
+  labels: {{- include "taskpod.labels" . | nindent 4 }}
+spec:
+  selector: {app.kubernetes.io/component: egress-proxy, app.kubernetes.io/instance: {{ .Release.Name }}}
+  ports: [{name: proxy, port: {{ .Values.egress.proxy.port }}, targetPort: proxy}]

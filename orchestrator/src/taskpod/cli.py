@@ -61,6 +61,95 @@ async def _worker(_args) -> None:
     await worker.run_forever()
 
 
+def cmd_serve(args) -> None:
+    """Web app and API, with the reconcile loop in the same process (one replica in v1)."""
+    import uvicorn
+
+    from taskpod.git.github import GitHubApp
+    from taskpod.k8s.cluster import Cluster, load_config
+    from taskpod.main import create_app
+
+    settings = _settings()
+    try:
+        settings.require_web()
+    except ConfigError as exc:
+        sys.exit(f"configuration error: {exc}")
+    logs.setup()
+    load_config()
+    app = create_app(
+        settings,
+        repo.make_sessionmaker(repo.make_engine(settings.database_url)),
+        Cluster(settings.sandbox_namespace, settings.system_namespace),
+        GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host),
+    )
+    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*",
+                log_config=None, access_log=False)
+
+
+def cmd_preflight(args) -> None:
+    """Cluster checks; exits 1 when a check fails (a failing Helm hook stops the install)."""
+    from taskpod import preflight
+    from taskpod.k8s.cluster import load_config
+
+    load_config()
+    report = preflight.run(args.phase)
+    print(preflight.format_report(report), flush=True)
+    try:
+        preflight.write_report(report, preflight.Env.from_environ().system_ns)
+    except Exception as exc:
+        print(f"could not write the report ConfigMap: {type(exc).__name__}", file=sys.stderr)
+    if not report["ok"]:
+        sys.exit(1)
+
+
+def cmd_uninstall_cleanup(_args) -> None:
+    """Helm pre-delete hook: remove what the orchestrator created at runtime, which Helm does not
+    track: users' token Secrets, the preflight report, and leftover task Jobs and Secrets.
+
+    Best effort: every step is tried and errors are printed, but the hook always succeeds, so a
+    missing permission or object can never block `helm uninstall`.
+    """
+    from kubernetes import client
+
+    from taskpod import preflight
+    from taskpod.k8s.cluster import load_config
+
+    load_config()
+    env = preflight.Env.from_environ()
+    core, batch = client.CoreV1Api(), client.BatchV1Api()
+    managed = "app.kubernetes.io/managed-by=taskpod"
+    removed, errors = 0, 0
+
+    def attempt(what: str, fn, *args, **kwargs) -> None:
+        nonlocal removed, errors
+        try:
+            fn(*args, **kwargs)
+            removed += 1
+        except client.exceptions.ApiException as exc:
+            if exc.status != 404:
+                errors += 1
+                print(f"could not delete {what}: HTTP {exc.status} {exc.reason}", file=sys.stderr)
+
+    def listed(what: str, fn, *args, **kwargs) -> list:
+        nonlocal errors
+        try:
+            return fn(*args, **kwargs).items
+        except client.exceptions.ApiException as exc:
+            errors += 1
+            print(f"could not list {what}: HTTP {exc.status} {exc.reason}", file=sys.stderr)
+            return []
+
+    for s in listed("token Secrets", core.list_namespaced_secret, env.system_ns, label_selector=managed):
+        attempt(f"Secret {s.metadata.name}", core.delete_namespaced_secret, s.metadata.name, env.system_ns)
+    for j in listed("task Jobs", batch.list_namespaced_job, env.sandbox_ns, label_selector=managed):
+        attempt(f"Job {j.metadata.name}", batch.delete_namespaced_job, j.metadata.name, env.sandbox_ns,
+                propagation_policy="Background")
+    for s in listed("task Secrets", core.list_namespaced_secret, env.sandbox_ns, label_selector=managed):
+        attempt(f"Secret {s.metadata.name}", core.delete_namespaced_secret, s.metadata.name, env.sandbox_ns)
+    attempt(f"ConfigMap {preflight.CONFIGMAP}", core.delete_namespaced_config_map, preflight.CONFIGMAP, env.system_ns)
+    print(f"removed {removed} runtime objects, {errors} errors")
+
+
 async def _seed_user(args) -> None:
     """Create or update a user and store their Claude token in the vault (M1 stand-in for the UI)."""
     from taskpod.k8s.cluster import Cluster, load_config
@@ -196,7 +285,14 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("migrate", help="apply database migrations")
-    sub.add_parser("worker", help="run the reconcile loop")
+    sub.add_parser("worker", help="run the reconcile loop only")
+    p = sub.add_parser("serve", help="run the web app, API and reconcile loop")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8080)
+
+    p = sub.add_parser("preflight", help="run the cluster checks and write the report ConfigMap")
+    p.add_argument("--phase", choices=("hook", "full"), default="full")
+    sub.add_parser("uninstall-cleanup", help="Helm pre-delete hook: remove runtime-created objects")
 
     p = sub.add_parser("seed-user", help="create a user and save their Claude token (M1)")
     p.add_argument("--subject", required=True)
@@ -228,6 +324,12 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command == "migrate":
         cmd_migrate(args)
+    elif args.command == "serve":
+        cmd_serve(args)
+    elif args.command == "preflight":
+        cmd_preflight(args)
+    elif args.command == "uninstall-cleanup":
+        cmd_uninstall_cleanup(args)
     elif args.command == "worker":
         asyncio.run(_worker(args))
     elif args.command == "seed-user":

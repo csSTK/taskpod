@@ -1,0 +1,76 @@
+# Taskpod chart values (BUILD_SPEC section 16). Install into the namespace that becomes the
+# system namespace, e.g.:  helm install taskpod ./chart/taskpod -n taskpod-system --create-namespace -f my-values.yaml
+# Required: git.githubApp.appId, git.githubApp.privateKeySecretRef, git.allowedRepos, image.*.
+
+image:
+  orchestrator: { repository: "", tag: "", pullPolicy: IfNotPresent }
+  runner:       { repository: "", tag: "" }
+  runnerWavework: { repository: "", tag: "" }
+  pullSecrets: []
+
+auth:
+  mode: local            # local | oidc
+  oidc:
+    issuer: ""
+    clientId: ""
+    clientSecretRef: ""  # existing Secret in the release namespace with key "client-secret"
+  allowedEmailDomains: []
+  cookieSecure: true     # set false only for plain-HTTP test setups (port-forward)
+
+modelAuth: subscription  # subscription | api_key (bedrock | vertex: not in v1)
+pipelineDefault: plain   # plain | wavework
+
+git:
+  provider: github
+  host: github.com
+  apiHost: ""            # default: api.github.com for github.com, otherwise the Git host
+  githubApp:
+    appId: ""
+    privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
+  repoPipelines: {}      # "owner/name": wavework
+  allowedRepos: []
+  authorName: Taskpod
+  authorEmail: taskpod@users.noreply.github.com
+
+sandbox:
+  namespace: taskpod-sandbox
+  runtimeClass: auto     # auto | <RuntimeClass name> | none
+  timeoutSeconds: 3600
+  maxTurns: 80
+  maxParallelPerUser: 2
+  waveworkTimeoutSeconds: 3600
+  waveworkMaxParallelPerUser: 1
+  branchRetentionDays: 7
+  needsInputDays: 14
+  resources: {}          # requests/limits for task pods; defaults: 500m/1Gi requests, 2/4Gi/10Gi limits
+
+egress:
+  allowedHosts: [api.anthropic.com, platform.claude.com]  # plus the Git host and its API host
+  extraHosts: []         # e.g. registry.npmjs.org, pypi.org
+  proxy:
+    image: { repository: ubuntu/squid, tag: "6.13-25.04_beta" }
+    port: 3128
+  networkPolicies: true
+
+postgres:
+  bundled: true
+  image: { repository: postgres, tag: "16" }
+  externalUrlSecretRef: ""   # existing Secret with key "url" (postgresql+asyncpg://...) when bundled=false
+  storage: 5Gi
+  storageClassName: ""
+
+orchestrator:
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+
+ingress:
+  enabled: false
+  host: ""
+  className: ""
+  tls: {}                # e.g. { secretName: taskpod-tls }
+  annotations: {}
+
+preflight:
+  enabled: true
+  image: ""              # default: the orchestrator image

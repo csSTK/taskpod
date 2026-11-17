@@ -1,0 +1,17 @@
+{% if tasks %}
+<table>
+  <thead><tr><th>Task</th><th>Repository</th><th>Pipeline</th><th>Status</th><th>Pull request</th><th>Created</th></tr></thead>
+  <tbody>
+  {% for t in tasks %}
+  <tr>
+    <td><a href="/tasks/{{ t.id }}">{% if t.ticket_key %}{{ t.ticket_key }}: {% endif %}{{ t.title }}</a></td>
+    <td>{{ t.repo }}</td>
+    <td>{{ t.pipeline }}</td>
+    <td><span class="status s-{{ t.status }}">{{ t.status }}</span>{% if t.failure_reason %} <small>{{ t.failure_reason }}</small>{% endif %}</td>
+    <td>{% if t.pr_url %}<a href="{{ t.pr_url }}">{{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}</td>
+    <td><time>{{ t.created_at.strftime('%Y-%m-%d %H:%M') }}</time></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted">No tasks yet.</p>{% endif %}

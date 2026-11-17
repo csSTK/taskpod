@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "taskpod.labels" . | nindent 4 }}
+    taskpod/role: sandbox
+    # Task pods must meet the restricted Pod Security Standard (BUILD_SPEC 18, M4 test 6).
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

@@ -37,10 +37,14 @@ def test_config_defaults():
     assert not s.repo_allowed("other/two") and not s.repo_allowed("evil/acme")
 
 
-@pytest.mark.parametrize("mode", ["api_key", "bedrock", "vertex"])
+@pytest.mark.parametrize("mode", ["bedrock", "vertex"])
 def test_other_model_auth_modes_are_accepted_but_not_implemented(mode):
     with pytest.raises(ConfigError, match="not implemented in v1"):
         Settings.from_env({**REQUIRED_ENV, "TASKPOD_MODEL_AUTH": mode})
+
+
+def test_api_key_mode_is_implemented():
+    assert Settings.from_env({**REQUIRED_ENV, "TASKPOD_MODEL_AUTH": "api_key"}).credential_kind == "api_key"
 
 
 def test_unknown_model_auth_is_rejected():
@@ -122,6 +126,7 @@ def test_job_manifest_follows_spec():
     assert spec["ttlSecondsAfterFinished"] == 600
     pod = spec["template"]["spec"]
     assert pod["restartPolicy"] == "Never"
+    assert pod["terminationGracePeriodSeconds"] == 5
     assert pod["automountServiceAccountToken"] is False
     assert pod["runtimeClassName"] == "gvisor"
     assert pod["securityContext"]["runAsNonRoot"] is True
@@ -149,6 +154,14 @@ def test_job_manifest_follows_spec():
     labels = m["metadata"]["labels"]
     assert labels["taskpod/task-id"] == "12345678-0000-0000-0000-000000000000"
     assert "taskpod/user-id" in labels
+
+
+def test_job_manifest_api_key_mode_sets_only_the_api_key():
+    m = jobs.job_manifest(_task(), make_settings(model_auth="api_key"), runtime_class=None)
+    env = {e["name"]: e for e in m["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"]["key"] == "claude-token"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert env["TASKPOD_MODEL_AUTH"]["value"] == "api_key"
 
 
 def test_job_manifest_without_proxy_or_runtime_class():

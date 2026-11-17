@@ -1,0 +1,52 @@
+# Minimal Dex OIDC provider for M3 test 6. Static user alice@example.com / password.
+# Not for production: in-memory storage, plain HTTP inside the cluster.
+apiVersion: v1
+kind: Namespace
+metadata: {name: dex}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: dex, namespace: dex}
+data:
+  config.yaml: |
+    issuer: http://dex.dex.svc.cluster.local:5556/dex
+    storage: {type: memory}
+    web: {http: 0.0.0.0:5556}
+    oauth2: {skipApprovalScreen: true}
+    enablePasswordDB: true
+    staticPasswords:
+      - email: alice@example.com
+        # bcrypt of "password" (Dex's example user)
+        hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+        username: alice
+        userID: 08a8684b-db88-4b73-90a9-3cd1661f5466
+    staticClients:
+      - id: taskpod
+        name: Taskpod
+        secret: taskpod-e2e-client-secret
+        redirectURIs: ["http://127.0.0.1:18765/auth/callback"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dex, namespace: dex}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: dex}}
+  template:
+    metadata: {labels: {app: dex}}
+    spec:
+      containers:
+        - name: dex
+          image: ghcr.io/dexidp/dex:v2.44.0
+          args: ["dex", "serve", "/etc/dex/config.yaml"]
+          ports: [{containerPort: 5556}]
+          readinessProbe: {httpGet: {path: /dex/healthz, port: 5556}, periodSeconds: 3}
+          volumeMounts: [{name: config, mountPath: /etc/dex}]
+      volumes: [{name: config, configMap: {name: dex}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dex, namespace: dex}
+spec:
+  selector: {app: dex}
+  ports: [{port: 5556, targetPort: 5556}]
