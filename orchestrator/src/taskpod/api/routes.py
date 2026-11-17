@@ -178,7 +178,8 @@ async def task_events(request: Request, task_id: str, after: int = 0):
         user = await _user(request, s)
         task = await service.get_task(s, user, task_id)
     tid: uuid.UUID = task.id
-    last_id = int(request.headers.get("last-event-id") or after or 0)
+    header = request.headers.get("last-event-id", "")
+    last_id = int(header) if header.isdigit() else max(after, 0)
     return StreamingResponse(_event_stream(request, tid, last_id), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 

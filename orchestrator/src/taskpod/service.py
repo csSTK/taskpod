@@ -33,7 +33,7 @@ _TOKEN_SHAPES = {
     "api_key": re.compile(r"^sk-ant-api\d\d-[A-Za-z0-9_-]{20,}$"),
 }
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_BRANCH = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+_BRANCH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")  # no leading '-', '.' or '/'
 
 
 class ServiceError(Exception):

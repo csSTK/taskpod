@@ -417,3 +417,71 @@ async def test_admin_password_follows_the_generated_secret(sessions, cluster, gi
             r = await c.post("/auth/local/login", json={"username": "admin", "password": "first-generated-pass"})
             assert r.status_code == 401
             await login(c, "admin", "second-generated-pass")
+
+
+async def test_bad_branch_names_are_rejected(web):
+    client, *_ = web
+    c = await client("ann", token=True)
+    for branch in ("--upload-pack=x", "../main", ".hidden", "a b"):
+        r = await c.post("/api/tasks", json={**TASK, "base_branch": branch}, headers=csrf(c))
+        assert r.status_code == 422, branch
+
+
+async def test_garbage_last_event_id_is_ignored(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    async with app.state.sessions() as s, s.begin():
+        t = await s.get(Task, uuid.UUID(task["id"]))
+        t.status = "failed"
+    async with c.stream("GET", f"/api/tasks/{task['id']}/events", headers={"Last-Event-ID": "x"}) as r:
+        assert r.status_code == 200
+
+
+class StubIdP:
+    """Stands in for Authlib's client: returns fixed claims from the 'token exchange'."""
+
+    def __init__(self, claims):
+        self.claims = claims
+
+    async def authorize_access_token(self, request):
+        return {"userinfo": self.claims}
+
+
+async def oidc_app(sessions, cluster, git, claims, **overrides):
+    app, _ = app_for(sessions, cluster, git, auth_mode="oidc", oidc_issuer="https://idp.example.com",
+                     oidc_client_id="taskpod", oidc_client_secret="secret", **overrides)
+    app.state.oauth = StubIdP(claims)
+    return app
+
+
+async def test_oidc_first_user_becomes_admin_and_is_created_once(sessions, cluster, git):
+    app = await oidc_app(sessions, cluster, git, {"sub": "abc123", "email": "Ann@Example.com", "name": "Ann"})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
+        for _ in range(2):
+            r = await c.get("/auth/callback")
+            assert r.status_code == 303
+        me = (await c.get("/api/me")).json()
+    assert me["subject"] == "abc123" and me["email"] == "ann@example.com" and me["is_admin"] is True
+    async with sessions() as s:
+        assert len((await s.execute(select(User))).scalars().all()) == 1
+
+
+async def test_oidc_cannot_take_over_a_local_account(sessions, cluster, git):
+    await make_user(sessions, "admin", admin=True)
+    app = await oidc_app(sessions, cluster, git, {"sub": "admin", "email": "x@example.com"})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
+        r = await c.get("/auth/callback")
+        assert r.status_code == 403
+        assert (await c.get("/api/me")).status_code == 401
+
+
+async def test_oidc_email_domain_restriction(sessions, cluster, git):
+    app = await oidc_app(sessions, cluster, git, {"sub": "u1", "email": "eve@evil.com"},
+                         allowed_email_domains=("example.com",))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
+        assert (await c.get("/auth/callback")).status_code == 403
+    app = await oidc_app(sessions, cluster, git, {"sub": "u2", "email": "bob@example.com", "email_verified": False},
+                         allowed_email_domains=("example.com",))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
+        assert (await c.get("/auth/callback")).status_code == 403
