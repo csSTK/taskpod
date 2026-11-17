@@ -98,10 +98,16 @@ def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, se
         "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test",
         "FAKE_CLAUDE_MODE": mode,
         "PATH": "/fake:/usr/local/bin:/usr/bin:/bin",
-        # The bind-mounted remote belongs to the host user.
-        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+        # The bind-mounted remote belongs to the host user. git only honours safe.directory from
+        # protected config, and strips GIT_CONFIG_COUNT for the local clone's upload-pack, so it
+        # goes into a real global config file.
+        "GIT_CONFIG_GLOBAL": "/out/gitconfig",
         **(extra_env or {}),
     }
+    gitconfig = sandbox / "out" / "gitconfig"
+    if not gitconfig.exists():
+        gitconfig.write_text("[safe]\n\tdirectory = *\n")
+        gitconfig.chmod(0o666)
     args = ["docker", "run", "--rm",
             "-v", f"{sandbox / 'remote'}:/remote",
             "-v", f"{sandbox / 'out'}:/out",

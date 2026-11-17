@@ -77,6 +77,11 @@ async def oidc_callback(request: Request):
             s.add(user)
             await s.flush()
             audit(log, "user_created", user_id=str(user.id), subject=subject, is_admin=first_admin, via="oidc")
+        elif user.password_hash:
+            # A local account with the same subject (e.g. `admin` from local mode). An identity
+            # provider must never be able to take it over.
+            audit(log, "login_rejected", subject=subject, reason="local_account")
+            raise ServiceError(403, "local_account", "This account can only log in with a password.")
         else:
             user.email = email or user.email
             user.display_name = str(claims.get("name") or user.display_name)
