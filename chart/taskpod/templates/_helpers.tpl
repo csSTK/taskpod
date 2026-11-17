@@ -8,9 +8,9 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end }}
 
 {{- define "taskpod.image" -}}
-{{- $img := index . 0 -}}{{- $what := index . 1 -}}
+{{- $img := index . 0 -}}{{- $what := index . 1 -}}{{- $root := index . 2 -}}
 {{- if not $img.repository }}{{ fail (printf "image.%s.repository is required" $what) }}{{ end -}}
-{{- printf "%s:%s" $img.repository (default "latest" $img.tag) -}}
+{{- printf "%s:%s" $img.repository (default $root.Chart.AppVersion $img.tag) -}}
 {{- end }}
 
 {{- define "taskpod.gitApiHost" -}}

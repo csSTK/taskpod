@@ -1,4 +1,4 @@
-{{- $image := include "taskpod.image" (list .Values.image.orchestrator "orchestrator") }}
+{{- $image := include "taskpod.image" (list .Values.image.orchestrator "orchestrator" $) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -69,9 +69,9 @@ spec:
             - {name: TASKPOD_ALLOWED_REPOS, value: {{ join "," .Values.git.allowedRepos | quote }}}
             - {name: TASKPOD_SYSTEM_NAMESPACE, value: {{ .Release.Namespace | quote }}}
             - {name: TASKPOD_SANDBOX_NAMESPACE, value: {{ .Values.sandbox.namespace | quote }}}
-            - {name: TASKPOD_RUNNER_IMAGE, value: {{ include "taskpod.image" (list .Values.image.runner "runner") | quote }}}
+            - {name: TASKPOD_RUNNER_IMAGE, value: {{ include "taskpod.image" (list .Values.image.runner "runner" $) | quote }}}
             {{- if .Values.image.runnerWavework.repository }}
-            - {name: TASKPOD_RUNNER_IMAGE_WAVEWORK, value: {{ include "taskpod.image" (list .Values.image.runnerWavework "runnerWavework") | quote }}}
+            - {name: TASKPOD_RUNNER_IMAGE_WAVEWORK, value: {{ include "taskpod.image" (list .Values.image.runnerWavework "runnerWavework" $) | quote }}}
             {{- end }}
             - {name: TASKPOD_RUNTIME_CLASS, value: {{ .Values.sandbox.runtimeClass | quote }}}
             - {name: TASKPOD_TASK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.timeoutSeconds | quote }}}

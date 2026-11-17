@@ -1,0 +1,65 @@
+# Publishes the images and the chart to GHCR when a version tag is pushed (BUILD_SPEC 20,
+# item 6). The tag must match the chart's appVersion: v0.1.0 for appVersion "0.1.0".
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io/csstk
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          app_version="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' chart/taskpod/Chart.yaml)"
+          if [ "$version" != "$app_version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match chart appVersion $app_version" >&2; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Orchestrator image
+        uses: docker/build-push-action@v7
+        with:
+          context: orchestrator
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.REGISTRY }}/taskpod-orchestrator:${{ steps.version.outputs.version }}
+      - name: Runner image
+        uses: docker/build-push-action@v7
+        with:
+          context: runner
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.REGISTRY }}/taskpod-runner:${{ steps.version.outputs.version }}
+      - name: Runner image (wavework)
+        uses: docker/build-push-action@v7
+        with:
+          context: runner
+          file: runner/Dockerfile.wavework
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: BASE_IMAGE=${{ env.REGISTRY }}/taskpod-runner:${{ steps.version.outputs.version }}
+          tags: ${{ env.REGISTRY }}/taskpod-runner-wavework:${{ steps.version.outputs.version }}
+      - uses: azure/setup-helm@v5
+      - name: Chart
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm package chart/taskpod -d /tmp/chart
+          helm push /tmp/chart/taskpod-*.tgz "oci://${{ env.REGISTRY }}/charts"

@@ -51,16 +51,14 @@ You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a G
 3. **Install the chart:**
    ```yaml
    # my-values.yaml
-   image:
-     orchestrator: {repository: ghcr.io/your-org/taskpod-orchestrator, tag: "0.1.0"}
-     runner:       {repository: ghcr.io/your-org/taskpod-runner, tag: "0.1.0"}
    git:
      githubApp: {appId: "123456", privateKeySecretRef: taskpod-github-app}
      allowedRepos: ["your-org/*"]
    ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
    ```
    ```bash
-   helm install taskpod ./chart/taskpod -n taskpod-system -f my-values.yaml
+   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.0 \
+     -n taskpod-system -f my-values.yaml
    ```
    Helm prints how to open the task page and how to read the generated `admin` password.
 
@@ -72,7 +70,10 @@ permissions, NetworkPolicy enforcement and the egress proxy. The results appear 
 
 ### Images
 
-Build the three images and push them to your registry:
+The chart pulls the published images from `ghcr.io/csstk` at the chart's `appVersion`:
+`taskpod-orchestrator`, `taskpod-runner` and `taskpod-runner-wavework` (amd64 and arm64). They are
+public, so no pull secret is needed. To use your own build, set `image.<name>.repository` and
+`tag`:
 
 ```bash
 docker build -t <registry>/taskpod-orchestrator:0.1.0 orchestrator
@@ -195,5 +196,5 @@ results per cluster.
 
 ## Licence
 
-[Elastic License 2.0](LICENSE). You may use, copy, modify and distribute Taskpod, but you may not
+Copyright 2026 Paul Bethge. Licensed under the [Elastic License 2.0](LICENSE). You may use, copy, modify and distribute Taskpod, but you may not
 provide it to third parties as a hosted or managed service.

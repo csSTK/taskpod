@@ -4,7 +4,7 @@ BUILD_SPEC §18, M5: run the end-to-end suite on kind, on one managed cloud clus
 on-prem or self-managed cluster, and record the results for each.
 
 So far, only kind has been run, with two network plugins: kindnet (the default) and Calico. The
-managed cloud and on-prem runs are still open. The checklist below says how to do them.
+managed cloud and on-prem runs are deferred past v1 (decided with the project owner). The checklist below says how to do them.
 
 ## Results
 
@@ -92,8 +92,8 @@ The rerun of M3 test 7, M1b and M1 passed 14/14.
    - **AKS:** Azure CNI with Azure or Cilium network policy.
 2. **Isolation.** Optional. GKE Sandbox gives a gVisor RuntimeClass `gvisor`. On AKS, pod
    sandboxing gives Kata (`kata-mshv-vm-isolation`). EKS has no built-in RuntimeClass.
-3. **Images.** Push the three images to a registry the cluster can pull from. If it is private,
-   set `image.pullSecrets`.
+3. **Images.** The chart pulls the public images from `ghcr.io/csstk` by default. For your own
+   builds in a private registry, set `image.*` and `image.pullSecrets`.
 4. **Install.** Create the App Secret, then
    `helm install taskpod ./chart/taskpod -n taskpod-system --create-namespace -f values.yaml`.
    Use an Ingress with TLS, or run the tests through a port-forward with
