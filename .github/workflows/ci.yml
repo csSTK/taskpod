@@ -55,7 +55,7 @@ jobs:
         working-directory: runner
         run: python -m pytest -q -p no:asyncio
       - name: shellcheck
-        run: shellcheck -x runner/entrypoint.sh runner/wavework.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh
+        run: shellcheck -x -P SCRIPTDIR runner/entrypoint.sh runner/wavework.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh
 
   chart:
     runs-on: ubuntu-latest
