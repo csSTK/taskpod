@@ -1,11 +1,11 @@
 # Taskpod chart values (BUILD_SPEC section 16). Install into the namespace that becomes the
 # system namespace, e.g.:  helm install taskpod ./chart/taskpod -n taskpod-system --create-namespace -f my-values.yaml
-# Required: git.githubApp.appId, git.githubApp.privateKeySecretRef, git.allowedRepos, image.*.
+# Required: git.githubApp.appId, git.githubApp.privateKeySecretRef, git.allowedRepos. Images default to ghcr.io/csstk at the chart appVersion.
 
 image:
-  orchestrator: { repository: "", tag: "", pullPolicy: IfNotPresent }
-  runner:       { repository: "", tag: "" }
-  runnerWavework: { repository: "", tag: "" }
+  orchestrator: { repository: ghcr.io/csstk/taskpod-orchestrator, tag: "", pullPolicy: IfNotPresent }
+  runner:       { repository: ghcr.io/csstk/taskpod-runner, tag: "" }
+  runnerWavework: { repository: ghcr.io/csstk/taskpod-runner-wavework, tag: "" }
   pullSecrets: []
 
 auth:

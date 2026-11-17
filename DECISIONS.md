@@ -3,6 +3,23 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Release
+
+- **Images and chart on GHCR** (decided with the project owner, §20 item 6). Pushing a tag
+  `v<appVersion>` runs `.github/workflows/release.yml`. It builds the three images for amd64
+  and arm64 and pushes them to `ghcr.io/csstk/taskpod-{orchestrator,runner,runner-wavework}`.
+  It also pushes the chart to `oci://ghcr.io/csstk/charts/taskpod`. The workflow fails if the
+  tag does not match the chart's `appVersion`. The images are public. GHCR creates new
+  packages as private, so after the first release each package is switched to public once in
+  its settings.
+- **Chart image defaults.** `image.*.repository` now defaults to these GHCR images, and an empty
+  `tag` means the chart's `appVersion` (previously `latest`). A plain install therefore needs
+  only the git values.
+- **Licensor:** Paul Bethge. The README carries the copyright line. `LICENSE` stays the
+  unchanged Elastic text.
+- **M5 managed cloud and on-prem runs:** deferred for v1 by the project owner. v1 ships with the
+  kind results; the checklists in `docs/install-matrix.md` stay open.
+
 ## After M5: CI and security review
 
 - **CI** (`.github/workflows/ci.yml`) runs on every push and pull request:

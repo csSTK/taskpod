@@ -75,7 +75,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: preflight
-          image: {{ .Values.preflight.image | default (include "taskpod.image" (list .Values.image.orchestrator "orchestrator")) }}
+          image: {{ .Values.preflight.image | default (include "taskpod.image" (list .Values.image.orchestrator "orchestrator" $)) }}
           imagePullPolicy: {{ .Values.image.orchestrator.pullPolicy }}
           command: ["taskpod", "preflight", "--phase", "hook"]
           terminationMessagePolicy: FallbackToLogsOnError

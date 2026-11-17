@@ -1,6 +1,6 @@
 # Unit tests, runner image tests and chart checks on every push and pull request.
 # The end-to-end suites need a cluster, a GitHub App and a Claude token; they run on kind
-# (tests/e2e, see README). Images are built here but not pushed (BUILD_SPEC 20, item 6).
+# (tests/e2e, see README). Images are built here but not pushed; release.yml publishes them.
 name: ci
 
 on:

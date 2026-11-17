@@ -22,7 +22,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: cleanup
-          image: {{ include "taskpod.image" (list .Values.image.orchestrator "orchestrator") }}
+          image: {{ include "taskpod.image" (list .Values.image.orchestrator "orchestrator" $) }}
           imagePullPolicy: {{ .Values.image.orchestrator.pullPolicy }}
           command: ["taskpod", "uninstall-cleanup"]
           env:
