@@ -54,7 +54,7 @@ egress:
 
 postgres:
   bundled: true
-  image: { repository: postgres, tag: "16" }
+  image: { repository: postgres, tag: "18" }
   externalUrlSecretRef: ""   # existing Secret with key "url" (postgresql+asyncpg://...) when bundled=false
   storage: 5Gi
   storageClassName: ""
