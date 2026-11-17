@@ -1,12 +1,18 @@
-# Unit tests, runner image tests and chart checks on every push and pull request.
+# Unit tests, runner image tests and chart checks on every pull request to main (plus manual runs).
+# No separate run on the push to main: a PR run already tests the merge result, so the push run was a duplicate.
 # The end-to-end suites need a cluster, a GitHub App and a Claude token; they run on kind
 # (tests/e2e, see README). Images are built here but not pushed (BUILD_SPEC 20, item 6).
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push to a PR cancels the still-running run of the previous push; manual runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,6 +20,7 @@ permissions:
 jobs:
   orchestrator:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16
@@ -36,33 +43,49 @@ jobs:
         env:
           TASKPOD_TEST_DATABASE_URL: postgresql+asyncpg://taskpod:taskpod@localhost:5432/taskpod
         run: python -m pytest -q
+      - uses: docker/setup-buildx-action@v4
+      # Layer cache in the Actions cache (one scope per image, so the images do not evict each other's layers).
       - name: Orchestrator image
-        run: docker build -t taskpod-orchestrator:ci orchestrator
+        uses: docker/build-push-action@v7
+        with:
+          context: orchestrator
+          push: false
+          tags: taskpod-orchestrator:ci
+          cache-from: type=gha,scope=orchestrator
+          cache-to: type=gha,mode=max,scope=orchestrator
 
+  # Runner image tests, shellcheck and the chart checks share one job: helm lint takes seconds, and every
+  # job is billed as at least one full minute.
   runner:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install pytest
-      - name: Runner images
-        run: |
-          docker build -t taskpod-runner:dev runner
-          docker build -t taskpod-runner-wavework:dev -f runner/Dockerfile.wavework runner
+      - uses: docker/setup-buildx-action@v4
+      # `load: true` puts the images into the runner's Docker daemon for the entrypoint tests below.
+      - name: Runner image
+        uses: docker/build-push-action@v7
+        with:
+          context: runner
+          load: true
+          tags: taskpod-runner:dev
+          cache-from: type=gha,scope=runner
+          cache-to: type=gha,mode=max,scope=runner
+      # Dockerfile.wavework builds FROM the local taskpod-runner:dev, which the buildx container builder cannot
+      # see, so it uses the plain daemon build; it only adds a thin layer on top of the cached base image.
+      - name: Runner image (wavework)
+        run: docker build -t taskpod-runner-wavework:dev -f runner/Dockerfile.wavework runner
       - name: Tests (entrypoint inside the images, fake claude and bd)
         working-directory: runner
         run: python -m pytest -q -p no:asyncio
       - name: shellcheck
         run: shellcheck -x -P SCRIPTDIR runner/entrypoint.sh runner/wavework.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh
-
-  chart:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
-      - name: Lint and render
+      - name: Chart lint and render
         run: |
           cat > /tmp/values.yaml <<'VALUES'
           image:
