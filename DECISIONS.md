@@ -3,6 +3,41 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## After M5: CI and security review
+
+- **CI** (`.github/workflows/ci.yml`) runs on every push and pull request:
+  - the orchestrator unit tests against a Postgres service;
+  - both runner images, built and tested with the fake `claude` and `bd`;
+  - `helm lint` and template renders (local, OIDC with ingress, and a rejected `bedrock`);
+  - shellcheck and pyflakes.
+
+  Images are built but not pushed; where to publish them is the owner's decision (§20 item
+  6). The end-to-end suites need a cluster, a GitHub App and a Claude token, so they stay
+  manual (`tests/e2e`).
+- **CI found a test bug that macOS hid.** The runner tests bind-mount a repository owned by the
+  host user. On Linux, git calls that "dubious ownership" and only accepts `safe.directory`
+  from a real global config file. It strips `GIT_CONFIG_COUNT` for a local clone's
+  upload-pack. Docker Desktop on macOS hides file ownership, so this never showed locally.
+- **Security review of M2–M4.** Fixed, with tests:
+  - an OIDC login whose `sub` matches a local password account (e.g. `admin`) is refused;
+  - base branch names may not start with `-`, `.` or `/`;
+  - a malformed `Last-Event-ID` header no longer causes a 500;
+  - the proxy's NetworkPolicy also admits the release namespace, so the pre-upgrade hook can
+    check through the proxy on enforcing clusters (verified on Calico).
+
+  Checked and found fine:
+  - template autoescaping and `textContent` in the live log;
+  - CSRF on every write;
+  - login CSRF (JSON-only body);
+  - equal login timing for unknown users;
+  - a new session on login;
+  - the security headers and CSP;
+  - RBAC scope.
+
+  Accepted for v1:
+  - no rate limit on login (generated admin password, 12-character minimum);
+  - `/metrics` without login (counts only).
+
 ## M5
 
 Results per cluster: [docs/install-matrix.md](docs/install-matrix.md). Decided with the project
