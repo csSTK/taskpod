@@ -1,0 +1,84 @@
+# Unit tests, runner image tests and chart checks on every push and pull request.
+# The end-to-end suites need a cluster, a GitHub App and a Claude token; they run on kind
+# (tests/e2e, see README). Images are built here but not pushed (BUILD_SPEC 20, item 6).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  orchestrator:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: taskpod
+          POSTGRES_PASSWORD: taskpod
+          POSTGRES_DB: taskpod
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U taskpod" --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e "orchestrator[dev]" pyflakes
+      - run: python -m pyflakes orchestrator runner/tests tests
+      - name: Tests
+        working-directory: orchestrator
+        env:
+          TASKPOD_TEST_DATABASE_URL: postgresql+asyncpg://taskpod:taskpod@localhost:5432/taskpod
+        run: python -m pytest -q
+      - name: Orchestrator image
+        run: docker build -t taskpod-orchestrator:ci orchestrator
+
+  runner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - name: Runner images
+        run: |
+          docker build -t taskpod-runner:dev runner
+          docker build -t taskpod-runner-wavework:dev -f runner/Dockerfile.wavework runner
+      - name: Tests (entrypoint inside the images, fake claude and bd)
+        working-directory: runner
+        run: python -m pytest -q -p no:asyncio
+      - name: shellcheck
+        run: shellcheck -x runner/entrypoint.sh runner/wavework.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh
+
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - name: Lint and render
+        run: |
+          cat > /tmp/values.yaml <<'VALUES'
+          image:
+            orchestrator: {repository: taskpod-orchestrator, tag: ci}
+            runner: {repository: taskpod-runner, tag: ci}
+          git:
+            githubApp: {appId: "1", privateKeySecretRef: taskpod-github-app}
+            allowedRepos: [owner/repo]
+          VALUES
+          helm lint chart/taskpod -f /tmp/values.yaml
+          helm template taskpod chart/taskpod -n taskpod-system -f /tmp/values.yaml > /tmp/rendered.yaml
+          helm template taskpod chart/taskpod -n taskpod-system -f /tmp/values.yaml \
+            --set auth.mode=oidc --set auth.oidc.issuer=https://idp.example.com \
+            --set auth.oidc.clientId=taskpod --set auth.oidc.clientSecretRef=taskpod-oidc \
+            --set ingress.enabled=true --set ingress.host=taskpod.example.com > /dev/null
+          if helm template taskpod chart/taskpod -f /tmp/values.yaml --set modelAuth=bedrock 2>/tmp/err; then
+            echo "modelAuth=bedrock must be rejected"; exit 1
+          fi
+          grep -q "not implemented in v1" /tmp/err
