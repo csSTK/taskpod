@@ -158,6 +158,10 @@ there.
 - **Uninstall:** `helm uninstall taskpod -n taskpod-system` removes everything, including users'
   token Secrets, except the Postgres volume claim. To delete the data too, run
   `kubectl -n taskpod-system delete pvc -l app.kubernetes.io/component=postgres`.
+  If the install itself failed in its pre-install check (status `failed`), nothing ran yet and the
+  cleanup hook has no service account to run with: remove the release with
+  `helm uninstall taskpod -n taskpod-system --no-hooks`, then delete the leftover Jobs
+  `taskpod-preflight` and `taskpod-uninstall-cleanup`.
 
 ## Development
 
