@@ -57,7 +57,7 @@ You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a G
    ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
    ```
    ```bash
-   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.0 \
+   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.1 \
      -n taskpod-system -f my-values.yaml
    ```
    Helm prints how to open the task page and how to read the generated `admin` password.
@@ -76,10 +76,10 @@ public, so no pull secret is needed. To use your own build, set `image.<name>.re
 `tag`:
 
 ```bash
-docker build -t <registry>/taskpod-orchestrator:0.1.0 orchestrator
-docker build -t <registry>/taskpod-runner:0.1.0 runner
-docker build -t <registry>/taskpod-runner-wavework:0.1.0 -f runner/Dockerfile.wavework \
-  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.0 runner   # only for the wavework pipeline
+docker build -t <registry>/taskpod-orchestrator:0.1.1 orchestrator
+docker build -t <registry>/taskpod-runner:0.1.1 runner
+docker build -t <registry>/taskpod-runner-wavework:0.1.1 -f runner/Dockerfile.wavework \
+  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.1 runner   # only for the wavework pipeline
 ```
 
 The runner image is the sandbox. Teams can extend it with their language toolchains. The contract
@@ -158,6 +158,10 @@ there.
 - **Uninstall:** `helm uninstall taskpod -n taskpod-system` removes everything, including users'
   token Secrets, except the Postgres volume claim. To delete the data too, run
   `kubectl -n taskpod-system delete pvc -l app.kubernetes.io/component=postgres`.
+  If the install itself failed in its pre-install check (status `failed`), nothing ran yet and the
+  cleanup hook has no service account to run with: remove the release with
+  `helm uninstall taskpod -n taskpod-system --no-hooks`, then delete the leftover Jobs
+  `taskpod-preflight` and `taskpod-uninstall-cleanup`.
 
 ## Development
 

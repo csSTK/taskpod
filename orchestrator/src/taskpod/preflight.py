@@ -167,8 +167,14 @@ def check_sandbox_access(authz_api, ns: str) -> Check:
     return Check("sandbox_access", PASS, f"can create Jobs and Secrets in {ns}")
 
 
+# Some policy engines (kube-router in k3s) apply NetworkPolicy to a new pod only after it has
+# started: for its first moments egress is open and the proxy, which admits only known sandbox
+# pods, refuses it. Wait until the proxy accepts the pod (up to 20 s) so the checks see the
+# steady state a task runs in, not that window.
 PROBE_SCRIPT = r"""
 p() { echo "TASKPOD_PROBE $1 $2"; }
+for i in $(seq 1 20); do curl -s -o /dev/null -m 2 -x "$PROXY" https://api.anthropic.com/ && break; sleep 1; done
+sleep 2
 if curl -s -o /dev/null -m 5 --noproxy '*' "http://taskpod.$SYSTEM_NS.svc.cluster.local:8080/healthz"; then p direct open; else p direct blocked; fi
 if curl -s -o /dev/null -m 10 -x "$PROXY" https://api.anthropic.com/; then p anthropic ok; else p anthropic fail; fi
 if curl -s -o /dev/null -m 10 -x "$PROXY" https://example.com/; then p other open; else p other denied; fi
