@@ -14,7 +14,7 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskpod import vault
+from taskpod import questions, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskStatus, User
@@ -79,6 +79,13 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
         "isolation": task.isolation,
         "attempt": task.attempt,
         "questions": task.questions,
+        # The same questions, normalized: what POST .../answer expects one answer for each.
+        "question_items": [
+            {"id": q.id, "question": q.question, "context": q.context,
+             "options": [{"label": o.label, "detail": o.detail, "recommended": o.recommended}
+                         for o in q.options]}
+            for q in questions.parse_questions(task.questions)
+        ],
         "summary": task.summary,
         "pr_url": task.pr_url,
         "commit_sha": task.commit_sha,
@@ -177,14 +184,24 @@ async def cancel_task(s: AsyncSession, user: User, task_id: str) -> Task:
     return task
 
 
-async def answer_task(s: AsyncSession, user: User, task_id: str, answers: str) -> Task:
+async def answer_task(s: AsyncSession, user: User, task_id: str, answers: str | list[dict]) -> Task:
+    """Answers a `needs_input` task: plain text, or one `{id, choice, note}` per question."""
     task = await get_task(s, user, task_id, lock=True)
     if task.user_id != user.id:
         raise ServiceError(403, "not_submitter", "Only the submitter can answer a task's questions.")
-    if not (answers or "").strip():
-        raise ServiceError(422, "invalid_answers", "Answers are required.")
+    if task.status != TaskStatus.NEEDS_INPUT:
+        raise ServiceError(409, "not_needs_input", f"task is {task.status}, not needs_input")
+    if isinstance(answers, list):
+        try:
+            text = questions.encode_answers(questions.parse_questions(task.questions), answers)
+        except questions.InvalidAnswers as exc:
+            raise ServiceError(422, "invalid_answers", str(exc)) from None
+    else:
+        text = (answers or "").strip()
+        if not text:
+            raise ServiceError(422, "invalid_answers", "Answers are required.")
     try:
-        await repo.answer_task(s, task, answers.strip(), Redactor())
+        await repo.answer_task(s, task, text, Redactor())
     except repo.NotWaitingForInput as exc:
         raise ServiceError(409, "not_needs_input", str(exc)) from None
     audit(log, "task_answered", user_id=str(user.id), task_id=str(task.id))

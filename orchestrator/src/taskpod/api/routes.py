@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -36,8 +37,15 @@ class TaskBody(Strict):
     base_branch: str | None = Field(default=None, max_length=200)
 
 
+class AnswerItem(Strict):
+    id: str = Field(max_length=40)
+    choice: str | None = Field(default=None, max_length=300)
+    note: str = Field(default="", max_length=5000)
+
+
 class AnswerBody(Strict):
-    answers: str = Field(max_length=50_000)
+    # Plain text, or one item per question of `question_items` (BUILD_SPEC 10.5).
+    answers: Annotated[str, Field(max_length=50_000)] | Annotated[list[AnswerItem], Field(max_length=20)]
 
 
 class LoginBody(Strict):
@@ -168,7 +176,8 @@ async def cancel_task(request: Request, task_id: str):
 async def answer_task(request: Request, task_id: str, body: AnswerBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        return service.task_json(await service.answer_task(s, user, task_id, body.answers))
+        answers = body.answers if isinstance(body.answers, str) else [a.model_dump() for a in body.answers]
+        return service.task_json(await service.answer_task(s, user, task_id, answers))
 
 
 @router.get("/api/tasks/{task_id}/events")

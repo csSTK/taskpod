@@ -43,3 +43,36 @@ th { color: var(--muted); font-weight: 500; font-size: 13px; }
 .summary { white-space: pre-wrap; padding: 12px; background: var(--bg); border-radius: 6px; }
 .log { max-height: 60vh; overflow: auto; margin: 0; padding: 12px; background: #0d1117; color: #d1d7e0; border-radius: 6px; white-space: pre-wrap; word-break: break-word; }
 .log .stage { color: #7d8590; } .log .orchestrator { color: #79c0ff; }
+/* Planning questions (BUILD_SPEC 10.5): option cards, one question at a time with JS. */
+button.secondary { background: var(--card); color: var(--text); border: 1px solid var(--line); }
+.questions .question { border: 0; margin: 0 0 24px; padding: 0; min-width: 0; }
+.questions legend { font-weight: 700; font-size: 17px; margin-bottom: 6px; padding: 0; }
+.questions .q-num { color: var(--muted); }
+.questions .q-context { margin: 0 0 12px; }
+.option { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; margin: 0 0 8px; border: 1px solid var(--line); border-radius: 10px; font-weight: 400; cursor: pointer; }
+.option:hover { border-color: var(--muted); }
+.option:has(input:checked) { border: 2px solid var(--accent); padding: 11px 13px; background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
+.option input { display: inline; width: 18px; height: 18px; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
+.option-body { display: flex; flex-direction: column; gap: 2px; }
+.option-label { font-weight: 600; }
+.option-detail { color: var(--muted); font-size: 14px; }
+.option.other { border-style: dashed; }
+.rec { display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 10px; font-size: 12px; font-weight: 600; color: var(--ok); border: 1px solid var(--ok); }
+.questions .note { margin-top: 10px; }
+.questions .note textarea { font-family: inherit; font-size: 15px; }
+.q-progress { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 18px; }
+.q-progress[hidden], .questions [hidden] { display: none; }
+.q-step-label { font-weight: 600; color: var(--muted); font-size: 14px; }
+.q-dots { display: flex; gap: 6px; flex: 1; min-width: 120px; }
+.q-dots span { flex: 1; height: 6px; border-radius: 3px; background: var(--line); }
+.q-dots span.on { background: var(--accent); }
+.q-nav { display: flex; gap: 12px; align-items: center; padding-top: 12px; border-top: 1px solid var(--line); }
+.q-nav .spacer { flex: 1; }
+.q-nav button, .q-progress button { min-height: 44px; }
+.q-summary { padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 10px; }
+.q-summary li { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.q-summary li:last-child { border-bottom: 0; }
+.q-summary .what { flex: 1; display: flex; flex-direction: column; }
+.q-summary .what span:first-child { color: var(--muted); font-size: 14px; }
+.q-summary .missing { color: var(--error); }
+.wizard .question:not(.current) { display: none; }
