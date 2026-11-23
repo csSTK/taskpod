@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Scope · Taskpod{% endblock %}
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>Scope a task</h1>
+    <p class="muted">Talk the next task through with an agent that reads the repository. It drafts the task text as you go, so the task doesn't stop with questions later.</p>
+  </div>
+</div>
+
+<section class="card" aria-labelledby="new-scope">
+  <h2 id="new-scope">New scoping chat</h2>
+  {% if not me.has_token %}
+  <p class="error" id="no-token">You have no {{ "API key" if credential_kind == "api_key" else "Claude token" }} saved yet. <a href="/token">Save it</a> first: the agent runs on your Claude seat.</p>
+  {% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="post" action="/scope" class="grid">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Repository
+      <select name="repo" required>
+        {% for r in repos %}<option {% if form and form.repo == r %}selected{% endif %}>{{ r }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Base branch <input name="base_branch" value="{{ form.base_branch if form else 'main' }}" required></label>
+    <label class="wide">What do you want to do next?
+      <textarea name="message" rows="4" required maxlength="10000" class="prose" placeholder="Next I want the on-demand transit plans from rumbo-772. Help me scope it.">{{ form.message if form else '' }}</textarea></label>
+    <p class="wide muted small">The agent runs in a short-lived sandbox on your Claude seat. It can read the repository but not push to it.</p>
+    <div class="wide"><button type="submit" {% if not me.has_token %}disabled{% endif %}>Start chat</button></div>
+  </form>
+</section>
+
+{% if scopes %}
+<h2>Your chats</h2>
+<ul class="task-list">
+  {% for sc in scopes %}
+  {% set d = sc.draft|draft %}
+  <li class="task-row scope-row">
+    <span class="task-main">
+      <a class="task-title" href="/scope/{{ sc.id }}">{{ d.title or "Untitled draft" }}</a>
+      <span class="task-meta">{{ sc.repo }} · {{ sc.base_branch }} · {{ sc.turn }} agent turn{{ "s" if sc.turn != 1 }}
+        · {% if sc.task_id %}<a href="/tasks/{{ sc.task_id }}">task created</a>{% elif sc.status == "closed" %}closed{% elif sc.status in ("queued", "running") %}agent is answering{% else %}waiting for you{% endif %}</span>
+    </span>
+    <time class="muted" datetime="{{ sc.updated_at.isoformat() }}">{{ sc.updated_at.strftime('%Y-%m-%d %H:%M') }}</time>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

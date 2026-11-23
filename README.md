@@ -30,6 +30,8 @@ runs with the Claude credentials of the person who submitted it. One install ser
   reviews.
 - When a wavework task's request is unclear, the task stops with questions. The submitter answers
   them on the task page and the task runs again.
+- Before submitting, you can scope the next task in a chat with an agent that reads the
+  repository (page **Scope**). It keeps a task draft up to date, and **Create task** submits it.
 
 ## Install
 

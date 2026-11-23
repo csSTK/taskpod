@@ -155,6 +155,11 @@ class FakeGit:
         self.deleted_branches: list[str] = []
         self.existing_branches: set[str] | None = None  # None: every branch exists
 
+    async def read_token(self, repo: str) -> str:
+        token = f"ghs_read{next(self._counter):032d}"
+        self.minted.append(token)
+        return token
+
     async def sandbox_token(self, repo: str) -> str:
         token = f"ghs_{next(self._counter):036d}"
         self.minted.append(token)

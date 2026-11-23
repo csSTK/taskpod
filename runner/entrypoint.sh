@@ -121,6 +121,28 @@ git config --global init.defaultBranch main
 git config --global credential."https://${TASKPOD_GIT_HOST}".helper \
   "!f() { test \"\$1\" = get || exit 0; echo username=x-access-token; printf 'password=%s\n' \"\$(cat '$GIT_TOKEN_FILE')\"; }; f"
 
+# ---- scope pipeline: one agent turn of a scoping chat (BUILD_SPEC 15.1) ----
+# Read-only: the Git token can only read, the edit tools are disabled and nothing is pushed.
+# The prompt file holds the whole conversation; the agent ends with a TASKPOD_SCOPE line,
+# which the orchestrator reads from the pod log.
+run_scope() {
+  local marker
+  step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
+  log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH}) to scope a task"
+  if ! retry clone_into "$REPO_DIR" --depth 50 --single-branch --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
+    finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
+  fi
+  cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
+  step answer "Answer"
+  run_claude "$WORKDIR/scope.jsonl" "$(cat "$PROMPT_FILE")" \
+    --disallowedTools "Edit,Write,NotebookEdit,AskUserQuestion"
+  classify "$WORKDIR/scope.jsonl"
+  [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+  marker="$(printf '%s\n' "$SUMMARY" | grep -E '^`?TASKPOD_SCOPE ' | tail -n 1 | sed -e 's/^`//' -e 's/`[[:space:]]*$//' || true)"
+  [ -z "$marker" ] || echo "$marker"
+  finish ok "" "$SUMMARY"
+}
+
 case "$PIPELINE" in
   plain) ;;
   wavework)
@@ -128,6 +150,7 @@ case "$PIPELINE" in
     . "$LIB_DIR/wavework.sh"
     run_wavework
     ;;  # run_wavework always finishes
+  scope) run_scope ;;  # run_scope always finishes
   *) finish error "" "Unknown pipeline: $PIPELINE" ;;
 esac
 

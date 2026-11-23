@@ -24,6 +24,10 @@ class GitHost(Protocol):
         """Short-lived token for one repository that can push branches and nothing else."""
         ...
 
+    async def read_token(self, repo: str) -> str:
+        """Short-lived token for one repository that can only read it (scoping chats)."""
+        ...
+
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         """Open the PR, or return the existing one for the same head. Returns its URL."""
         ...

@@ -195,3 +195,48 @@ button.step-head:not(:disabled) .chevron::before { content: ""; display: block; 
 .q-summary .what span:first-child { color: var(--muted); font-size: 14px; }
 .q-summary .missing { color: var(--error); }
 .wizard .question:not(.current) { display: none; }
+
+/* Scoping chat (BUILD_SPEC 15.1) */
+.small { font-size: 13px; }
+textarea.prose { font-family: inherit; font-size: 15px; }
+.button.secondary-link { background: var(--bg-card); color: var(--text); border: 1px solid var(--line-strong); }
+.button.secondary-link:hover { background: var(--bg-soft); color: var(--text); }
+.scope-row { grid-template-columns: minmax(0, 1fr) 130px; }
+.scope { display: flex; gap: 20px; flex-wrap: wrap; align-items: flex-start; margin-top: 8px; }
+.chat { flex: 999 1 560px; min-width: 0; background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius); display: flex; flex-direction: column; }
+.chat-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+.chat-head h1 { font-size: 18px; margin: 0; flex: 1; min-width: 200px; }
+.messages { list-style: none; margin: 0; padding: 20px; display: flex; flex-direction: column; gap: 16px; min-height: 320px; }
+.msg { line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.user { align-self: flex-end; max-width: 78%; padding: 10px 14px; border-radius: 14px 14px 4px 14px; background: var(--text); color: var(--bg-card); }
+.msg.agent { max-width: 90%; display: flex; flex-direction: column; gap: 10px; }
+.msg.error-msg { padding: 10px 14px; border-radius: 10px; background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--text); }
+.tools { font-size: 13px; color: var(--muted); white-space: normal; }
+.tools summary { cursor: pointer; }
+.tools ul { margin: 6px 0 0; padding-left: 18px; } .tools code { font-size: 12px; overflow-wrap: anywhere; }
+.choices { display: flex; flex-wrap: wrap; gap: 8px; white-space: normal; }
+button.choice { min-height: 40px; border-radius: 999px; background: var(--bg-card); color: var(--text); border: 1px solid var(--line-strong); font-weight: 500; }
+button.choice:hover:not(:disabled) { background: var(--accent-soft); color: var(--text); border-color: var(--accent); }
+button.choice.rec-choice { border: 2px solid var(--accent); }
+.thinking { flex-direction: row !important; align-items: center; color: var(--muted); white-space: normal; }
+.dots { display: inline-flex; gap: 4px; } .dots span { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
+.dots span:nth-child(2) { animation-delay: .2s; } .dots span:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .dots span { animation: none; } }
+.composer { display: flex; gap: 10px; align-items: flex-end; padding: 14px 20px 6px; border-top: 1px solid var(--line); }
+.composer textarea { margin: 0; flex: 1; resize: vertical; }
+.composer button { min-height: 44px; }
+.composer-note { margin: 0; padding: 0 20px 14px; font-size: 12px; }
+.draft { flex: 1 1 340px; background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius); }
+.draft-head { display: flex; align-items: baseline; gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+.draft-head h2 { margin: 0; flex: 1; }
+.draft-body { padding: 16px 20px; margin: 0; }
+.draft-title { font-weight: 700; font-size: 16px; margin: 0 0 6px; }
+.draft h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 6px; }
+.draft ul { margin: 0; padding-left: 18px; }
+.draft ul.open li { color: var(--warn); }
+.draft-foot { padding: 14px 20px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.readiness { width: 100%; margin: 0; font-size: 13px; font-weight: 600; }
+.readiness.ready { color: var(--ok); } .readiness.not-ready { color: var(--warn); }
+.edit-draft { width: 100%; } .edit-draft summary { cursor: pointer; color: var(--accent); }
+.edit-draft form { margin-top: 10px; }

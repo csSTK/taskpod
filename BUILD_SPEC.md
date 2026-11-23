@@ -539,6 +539,18 @@ Server-rendered. Pages:
 
 There is no control to choose another user for a task.
 
+### 15.1 Scoping chats
+
+A user can talk the next task through with an agent before the task exists (page **Scope**). The agent reads the repository and keeps a task draft up to date: title, scope, out of scope, decisions, open questions and the full task text. **Create task** turns the draft (optionally edited) into a normal task and closes the chat. The aim is a task text complete enough that the run does not stop with questions.
+
+- **One Job per agent turn.** Sending a message queues a turn. The worker runs it like a task with pipeline `scope`: Job `taskpod-scope-<id>-<turn>`, the submitter's Claude token, the plain runner image, the same isolation, egress proxy and Pod Security settings, `activeDeadlineSeconds` = `TASKPOD_SCOPE_TIMEOUT_SECONDS` (900) and `--max-turns` = `TASKPOD_SCOPE_MAX_TURNS` (40). The Job and its Secret are deleted when the turn ends.
+- **Read-only.** The Git token is an installation token with `contents: read` only. The runner clones the base branch, disables the edit tools (`Edit`, `Write`, `NotebookEdit`, `AskUserQuestion`) and never pushes.
+- **Stateless sandbox.** Each turn's prompt holds the instructions, the whole conversation and the current draft. The agent ends its final message with one line `TASKPOD_SCOPE {"reply", "options", "draft"}`, which the runner prints and the worker reads from the pod log. Without a readable marker, the final message becomes the reply and the draft stays as it was.
+- **Limits.** One running turn per user (`scope_max_parallel_per_user`, 1); further turns wait as `queued`. A failed turn (timeout, rejected token, plan limit, clone failure) becomes an error message in the chat; the user can send again.
+- **Privacy.** A chat is visible only to its user, admins included.
+- **Data.** Tables `scope_sessions` (repo, base branch, status `queued|running|idle|closed`, turn, job name, draft JSON, created task) and `scope_messages` (role `user|agent|error`, text, options JSON, the agent's tool lines JSON).
+- **API.** `GET/POST /api/scopes`, `GET /api/scopes/{id}`, `POST /api/scopes/{id}/messages` (`{"message"}`), `POST /api/scopes/{id}/task` (optional `{"title", "prompt"}`).
+
 ---
 
 ## 16. Helm chart

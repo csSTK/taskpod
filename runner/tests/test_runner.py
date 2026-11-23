@@ -160,6 +160,21 @@ def test_change_is_committed_and_pushed_to_work_branch_only(sandbox):
 
 
 @needs_image
+def test_scope_turn_reads_and_answers_but_never_pushes(sandbox):
+    proc, result = run_entrypoint(sandbox, "scope", extra_env={"TASKPOD_PIPELINE": "scope"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert result["result"] == "ok" and "commit" not in result
+    line = [x for x in proc.stdout.splitlines() if x.startswith("TASKPOD_SCOPE ")][-1]
+    assert json.loads(line.removeprefix("TASKPOD_SCOPE "))["reply"] == "Which `README` section?"
+    assert remote_branches(sandbox) == ["main"]  # the stray edit went nowhere
+    args = (sandbox / "out" / "claude-args").read_text().split("\0")
+    assert args[args.index("--disallowedTools") + 1] == "Edit,Write,NotebookEdit,AskUserQuestion"
+    assert args[args.index("-p") + 1] == "Add the line 'hello' to README.md"  # the prompt as is, no task wrapper
+    steps = [x.split()[1] for x in proc.stdout.splitlines() if x.startswith("TASKPOD_STEP ")]
+    assert steps == ["clone", "answer"]
+
+
+@needs_image
 def test_claude_invocation(sandbox):
     run_entrypoint(sandbox, "edit")
     args = (sandbox / "out" / "claude-args").read_text().split("\0")[:-1]
