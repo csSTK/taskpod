@@ -28,6 +28,7 @@ run_wavework() {
   local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
 
   # 1. Bare copy of the base branch as origin, and the working clone from it.
+  step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
   log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH}) for wavework"
   if ! retry clone_into "$origin" --bare --single-branch --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
     finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
@@ -50,6 +51,7 @@ run_wavework() {
   models="$(jq -r '[.models.planning // "opus", .models.orchestration // "opus"] | join(" ")' .claude/wavework.json)"
   local plan_model="${models% *}" orch_model="${models#* }"
 
+  step beads "Bootstrap beads"
   git config beads.role maintainer
   log "bootstrapping beads"
   if ! retry bd_quiet bootstrap --non-interactive; then
@@ -62,19 +64,29 @@ run_wavework() {
 
 This is an unattended run: no human can answer questions and AskUserQuestion is not available.
 If the request is scoped well enough, create the beads, then end your final message with a line
-\`TASKPOD_EPIC <epic-id>\`. If it is not, create nothing and end your final message with a line
-\`TASKPOD_QUESTIONS <JSON array of question strings>\`."
+\`TASKPOD_EPIC <epic-id>\`. If it is not, create nothing and end your final message with one line
+\`TASKPOD_QUESTIONS <JSON array>\`, the JSON on that same line. The submitter answers on a web
+page by picking options, so each array element is one decision, as an object:
+{\"id\": \"short-slug\", \"question\": \"the question\", \"context\": \"why it matters (optional)\",
+\"options\": [{\"label\": \"short answer\", \"detail\": \"what it implies (optional)\", \"recommended\": true}]}
+Give 2 to 4 options, mark at most one as recommended, and keep the options out of the question
+text. Ask each decision separately instead of combining several in one question. Use an empty
+options list only when the answer has to be free text. The submitter can always write their own
+answer instead of an option."
 
+  step plan "Plan with text-to-task (${plan_model})"
   log "running text-to-task (model ${plan_model})"
   run_claude "$WORKDIR/text-to-task.jsonl" "$t2t_prompt" \
     --model "$plan_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
   classify "$WORKDIR/text-to-task.jsonl"
   [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
 
-  marker="$(printf '%s\n' "$SUMMARY" | grep -E '^`?TASKPOD_(EPIC|QUESTIONS) ' | tail -n 1 | tr -d '`' || true)"
+  marker="$(printf '%s\n' "$SUMMARY" | grep -E '^`?TASKPOD_(EPIC|QUESTIONS) ' | tail -n 1 | sed -e 's/^`//' -e 's/`[[:space:]]*$//' || true)"
   case "$marker" in
     "TASKPOD_QUESTIONS "*)
-      questions="$(printf '%s' "${marker#TASKPOD_QUESTIONS }" | jq -c 'if type == "array" then map(tostring) else error end' 2>/dev/null || true)"
+      # Question objects (BUILD_SPEC 10.5) or plain strings; the orchestrator normalizes both.
+      questions="$(printf '%s' "${marker#TASKPOD_QUESTIONS }" | jq -c 'if type == "array" and length > 0
+        then map(if type == "object" or type == "string" then . else tostring end) else error end' 2>/dev/null || true)"
       [ -n "$questions" ] || finish error "" "text-to-task asked questions in an unreadable format"
       # The orchestrator reads this line from the pod log; the termination message carries
       # only the result code, because questions can exceed its 4096-byte limit.
@@ -93,6 +105,7 @@ If the request is scoped well enough, create the beads, then end your final mess
   log "epic ${epic}"
 
   # 4. next-task: implement the epic and push it to the local origin.
+  step implement "Implement ${epic} with next-task (${orch_model})"
   log "running next-task ${epic} (model ${orch_model})"
   run_claude "$WORKDIR/next-task.jsonl" "/next-task ${epic}" \
     --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
@@ -112,6 +125,7 @@ If the request is scoped well enough, create the beads, then end your final mess
   fi
 
   # 6. Push the result to GitHub as the work branch, then publish the beads.
+  step push "Push ${TASKPOD_WORK_BRANCH}"
   log "pushing ${TASKPOD_WORK_BRANCH} (${new_sha})"
   if ! retry git -C "$origin" push --quiet "$REMOTE_URL" "${new_sha}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
     finish push_failed "$new_sha" "git push of ${TASKPOD_WORK_BRANCH} failed"

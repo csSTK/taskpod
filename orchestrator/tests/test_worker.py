@@ -17,6 +17,7 @@ from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent
 from taskpod.git.base import PullRequestSpec
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED
+from taskpod.questions import encode_answers, parse_questions
 from taskpod.redact import Redactor
 from taskpod.worker import Worker
 
@@ -88,6 +89,10 @@ async def test_task_runs_to_pull_request_and_cleans_up(sessions, user, cluster, 
     log = await events(sessions, task_id)
     assert "[runner] [taskpod] cloning acme/shop (main)" in log
     assert "[runner] claude: done" in log
+    # The worker opens the task page's last step itself (BUILD_SPEC 10.6)
+    text = "\n".join(log)
+    assert text.index("runner finished") < text.index("[orchestrator] TASKPOD_STEP pr Open pull request") \
+        < text.index("pull request https://")
 
 
 async def test_no_changes(sessions, user, cluster, git):
@@ -348,7 +353,7 @@ async def test_named_runtime_class_missing_fails_task(sessions, user, cluster, g
     assert (task.status, task.failure_reason) == ("failed", "internal")
 
 
-async def _ask(worker, cluster, sessions, task_id, questions: list[str]) -> str:
+async def _ask(worker, cluster, sessions, task_id, questions: list) -> str:
     """Run the current attempt until it ends in needs_input with these questions."""
     await worker.tick()
     name = (await load(sessions, task_id)).job_name
@@ -390,6 +395,22 @@ async def test_answers_requeue_as_next_attempt_and_reach_the_prompt(sessions, us
     assert prompt.index("The invoice PDF.") < prompt.index("### Round 2")
     log = await events(sessions, task_id)
     assert log.count("[answers] The invoice PDF.") == 1 and log.count("[answers] ISO 8601.") == 1
+
+
+async def test_structured_answers_reach_the_prompt(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user, pipeline="wavework")
+    question = {"id": "fmt", "question": "Which date format?",
+                "options": [{"label": "ISO 8601", "recommended": True}, {"label": "German"}]}
+    await _ask(worker, cluster, sessions, task_id, [question])
+    async with sessions() as s, s.begin():
+        task = await s.get(Task, task_id, with_for_update=True)
+        stored = encode_answers(parse_questions(task.questions), [{"id": "fmt", "choice": "German", "note": ""}])
+        await repo.answer_task(s, task, stored, Redactor())
+    await worker.tick()
+    task = await load(sessions, task_id)
+    prompt = cluster.secrets[task.job_name].data["prompt.md"]
+    assert "1. Which date format?\n   Answer: German" in prompt
 
 
 async def test_answer_only_for_needs_input(sessions, user, cluster, git):
