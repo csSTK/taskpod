@@ -266,6 +266,9 @@ class Worker:
             task.status = TaskStatus.PUSHING
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
+            # The task page shows the rest as its own step (BUILD_SPEC 10.6).
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "TASKPOD_STEP pr Open pull request",
+                                 Redactor())
             await self._delete_sandbox(task)
         elif result.result == "needs_input":
             questions = await self._read_questions(task.id, pod.name)

@@ -20,6 +20,9 @@ MAX_TURNS="${TASKPOD_MAX_TURNS:-80}"
 MAX_MESSAGE_BYTES=4000  # Kubernetes keeps at most 4096 bytes
 
 log() { echo "[taskpod] $*"; }
+# step <id> <title>: starts a step on the task page (BUILD_SPEC 10.6). The orchestrator stores the
+# line like any other; the page groups the log lines after it under this step.
+step() { echo "TASKPOD_STEP $1 $2"; }
 
 # Writes the termination message and exits. Truncates the summary by bytes until it fits.
 finish() {
@@ -131,6 +134,7 @@ esac
 # ---- plain pipeline ----
 
 # 2. Clone and create the work branch.
+step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
 log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
 if ! retry clone_into "$REPO_DIR" --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
   finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
@@ -156,12 +160,14 @@ EOF
   cat "$PROMPT_FILE"
 )"
 
+step claude "Run Claude Code"
 log "running claude (max turns ${MAX_TURNS})"
 CLAUDE_LOG="$WORKDIR/claude.jsonl"
 run_claude "$CLAUDE_LOG" "$TASK_PROMPT"
 classify "$CLAUDE_LOG"
 [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
 
+step push "Commit and push ${TASKPOD_WORK_BRANCH}"
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.
 git add -A
 if git diff --cached --quiet && [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then

@@ -3,6 +3,19 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## After release: CI-style task page
+
+- **Steps are log lines, not a column.** Runner and worker print `TASKPOD_STEP <id> <title>`
+  markers (BUILD_SPEC 10.6) and the page groups the existing event stream on the client. No
+  migration, old task logs still display (as one "Set up sandbox" step), and the SSE stream
+  stays the single live source.
+- **Raw log.** `GET /tasks/{id}/log.txt` serves the full log as text; it is the fallback without
+  JavaScript and the download link on the page.
+- **Task list filters** (`/?status=active|needs_input|done|failed`) are computed from the
+  visible tasks; the 5 s refresh keeps the filter.
+- **No web fonts.** The new look uses the system font stack, so the page loads nothing from
+  outside the cluster.
+
 ## After release: structured questions
 
 - **Questions carry options** (BUILD_SPEC 10.5). The free-text box let answers drift from their

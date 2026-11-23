@@ -154,6 +154,9 @@ def test_change_is_committed_and_pushed_to_work_branch_only(sandbox):
     assert "[taskpod] cloning acme/shop (main)" in proc.stdout
     assert "claude: session started" in proc.stdout
     assert '{"type"' not in proc.stdout
+    # Step markers for the task page (BUILD_SPEC 10.6), in order
+    steps = [line.split()[1] for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
+    assert steps == ["clone", "claude", "push"]
 
 
 @needs_image

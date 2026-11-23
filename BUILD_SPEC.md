@@ -463,6 +463,16 @@ Rules specific to this pipeline:
 
 ---
 
+### 10.6 Steps on the task page
+
+The task page shows each attempt as a list of steps with their own status, duration and log, like a CI run. Logs start collapsed; the running step, and the step a run stopped at, are open.
+
+- The runner prints one line `TASKPOD_STEP <id> <title>` when a step starts. `plain`: `clone`, `claude`, `push`. `wavework`: `clone`, `beads`, `plan`, `implement`, `push`.
+- The worker adds `TASKPOD_STEP pr Open pull request` as an orchestrator event when the runner finished with `ok`.
+- These lines are stored as ordinary events. The page groups the event stream itself: `starting attempt N` opens an attempt with a `setup` step, each marker opens a step, and every other line belongs to the step before it. A `questions` event ends the attempt at its current step. The task's status decides how the latest step ends.
+- Steps not reached yet are listed from the pipeline's known steps, greyed out.
+- `GET /tasks/{id}/log.txt` returns the whole log as plain text, for download and for browsers without JavaScript.
+
 ## 11. Token vault
 
 - A user saves the token they created with `claude setup-token` through `PUT /api/me/token`.
