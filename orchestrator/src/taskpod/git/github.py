@@ -66,6 +66,9 @@ class GitHubApp:
     async def sandbox_token(self, repo: str) -> str:
         return await self._installation_token(repo, {"contents": "write"})
 
+    async def read_token(self, repo: str) -> str:
+        return await self._installation_token(repo, {"contents": "read"})
+
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         token = await self._installation_token(
             pr.repo, {"pull_requests": "write", "contents": "read"}

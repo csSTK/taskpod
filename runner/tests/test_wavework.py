@@ -90,6 +90,16 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
 
 
 @needs_image
+def test_steps_are_announced_in_order(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox)
+    assert result["result"] == "ok", proc.stdout
+    steps = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
+    assert [line.split()[1] for line in steps] == ["clone", "beads", "plan", "implement", "push"]
+    assert "TASKPOD_STEP implement Implement e2e-x1 with next-task (opus)" in steps
+
+
+@needs_image
 def test_missing_wavework_setup_fails_before_any_model_call(sandbox):
     proc, result = run(sandbox)
     assert result["result"] == "pipeline_not_installed", proc.stdout

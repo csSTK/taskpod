@@ -17,10 +17,11 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from taskpod import metrics, vault
+from taskpod import metrics, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import FailureReason, Task, TaskEvent, TaskStatus, User
+from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
+                                User)
 from taskpod.git.base import GitHost, GitHostError, PullRequestSpec
 from taskpod.k8s import jobs
 from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
@@ -114,6 +115,7 @@ class Worker:
             await self._guard(task.id, self.reconcile_pod_task)
         for task in pushing:
             await self._guard(task.id, self.open_pull_request)
+        await self.reconcile_scopes()
         await self.sweep()
         if time.monotonic() - self._last_housekeeping >= self.settings.housekeeping_interval_seconds:
             self._last_housekeeping = time.monotonic()
@@ -266,6 +268,9 @@ class Worker:
             task.status = TaskStatus.PUSHING
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
+            # The task page shows the rest as its own step (BUILD_SPEC 10.6).
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "TASKPOD_STEP pr Open pull request",
+                                 Redactor())
             await self._delete_sandbox(task)
         elif result.result == "needs_input":
             questions = await self._read_questions(task.id, pod.name)
@@ -318,6 +323,117 @@ class Worker:
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url}", Redactor())
             await self._finish(s, task, TaskStatus.DONE, None, None)
 
+    # Scoping chats (BUILD_SPEC 15.1): each agent turn is one short Job.
+
+    async def reconcile_scopes(self) -> None:
+        async with self.sessions() as s:
+            ids = (await s.execute(select(ScopeSession.id).where(ScopeSession.status.in_(ScopeStatus.BUSY))
+                                   .order_by(ScopeSession.updated_at))).scalars().all()
+        for sid in ids:
+            await self._guard(sid, self.reconcile_scope)
+
+    async def reconcile_scope(self, sid: uuid.UUID) -> None:
+        async with self.sessions() as s, s.begin():
+            sc = await s.get(ScopeSession, sid, with_for_update=True)
+            if sc is None or sc.status not in ScopeStatus.BUSY:
+                return
+            if sc.status == ScopeStatus.QUEUED:
+                running = await s.scalar(select(func.count()).select_from(ScopeSession).where(
+                    ScopeSession.user_id == sc.user_id, ScopeSession.status == ScopeStatus.RUNNING))
+                if running < self.settings.scope_max_parallel_per_user:
+                    await self._start_scope_turn(s, sc)
+                return
+            job = await self.cluster.get_job(sc.job_name)
+            if job is None:
+                await self._end_scope_turn(s, sc, error="The agent's sandbox disappeared. Send your message again.")
+                return
+            pod = await self.cluster.get_pod(sc.job_name)
+            if job.failed_reason == "DeadlineExceeded":
+                await self._end_scope_turn(s, sc, error=(
+                    f"The agent took longer than {self.settings.scope_timeout_seconds} seconds and was stopped."))
+                return
+            if pod is not None and pod.terminated:
+                await self._scope_result(s, sc, pod)
+                return
+            if job.failed_reason:
+                await self._end_scope_turn(s, sc, error=f"The agent's sandbox failed: {job.failed_reason}")
+            elif pod is not None and pod.waiting_reason in IMAGE_ERRORS:
+                await self._end_scope_turn(s, sc, error=f"The runner image could not be pulled: {pod.waiting_reason}")
+
+    async def _start_scope_turn(self, s: AsyncSession, sc: ScopeSession) -> None:
+        try:
+            isolation = await self._isolation()
+        except RuntimeClassMissing as exc:
+            await self._end_scope_turn(s, sc, error=str(exc))
+            return
+        stored = await self.cluster.read_user_secret(vault.user_secret_name(sc.user_id))
+        if stored is None:
+            await self._end_scope_turn(s, sc, error="You have no Claude token saved. Save it under My token.")
+            return
+        try:
+            claude_token = vault.decrypt(self.master_key, sc.user_id, stored)
+            git_token = await self.git.read_token(sc.repo)
+        except (vault.VaultError, GitHostError) as exc:
+            await self._end_scope_turn(s, sc, error=str(exc))
+            return
+        messages = (await s.execute(select(ScopeMessage.role, ScopeMessage.text)
+                                    .where(ScopeMessage.session_id == sc.id).order_by(ScopeMessage.id))).all()
+        prompt = scope.compose_prompt(sc.repo, sc.base_branch, [tuple(m) for m in messages], scope.load_draft(sc.draft))
+        sc.turn += 1
+        run = scope.ScopeRun(id=sc.id, user_id=sc.user_id, repo=sc.repo, base_branch=sc.base_branch, attempt=sc.turn)
+        secret = jobs.task_secret(run, self.settings, claude_token=claude_token, git_token=git_token,
+                                  prompt=prompt, minted_at=now().isoformat())
+        manifest = jobs.job_manifest(run, self.settings, runtime_class=isolation.runtime_class)
+        del claude_token, git_token
+        sc.job_name = jobs.job_name(run)
+        await self.cluster.create_secret(secret)
+        await self.cluster.create_job(manifest)
+        job = await self.cluster.get_job(sc.job_name)
+        if job is not None:
+            await self.cluster.set_secret_owner(sc.job_name, job)
+        sc.status = ScopeStatus.RUNNING
+        sc.isolation = isolation.mode
+        sc.updated_at = now()
+        audit(log, "scope_turn_started", scope_id=str(sc.id), user_id=str(sc.user_id), repo=sc.repo, turn=sc.turn)
+
+    async def _scope_result(self, s: AsyncSession, sc: ScopeSession, pod) -> None:
+        result = parse_termination_message(pod.termination_message)
+        if result is None:
+            job = await self.cluster.get_job(sc.job_name)
+            if job is not None and not job.failed_reason and not job.succeeded:
+                return  # wait for the Job condition, as for tasks
+            await self._end_scope_turn(s, sc, error=(
+                f"The agent's sandbox ended without a result ({pod.terminated_reason or 'no result'}, "
+                f"exit code {pod.exit_code})."))
+            return
+        if result.result != "ok":
+            reasons = {"token_rejected": "Your Claude token was rejected. Save a new one under My token.",
+                       "plan_limit": "Your Claude plan's usage limit is reached. Try again later.",
+                       "clone_failed": f"The repository {sc.repo} ({sc.base_branch}) could not be cloned.",
+                       "max_turns": "The agent used up its turns before answering. Ask a narrower question."}
+            await self._end_scope_turn(s, sc, error=reasons.get(result.result) or (result.summary or result.result))
+            return
+        lines = [line.text for line in await self.cluster.pod_logs(pod.name)]
+        turn = scope.parse_turn(lines, result.summary)
+        tools = [line[len("tool: "):] for line in lines if line.startswith("tool: ")][-40:]
+        redact = Redactor()
+        s.add(ScopeMessage(session_id=sc.id, role="agent", text=redact(turn.reply),
+                           options=json.dumps(turn.options) if turn.options else None,
+                           tools=json.dumps([redact(t) for t in tools]) if tools else None))
+        if turn.draft is not None:
+            sc.draft = redact(json.dumps(turn.draft, ensure_ascii=False))
+        await self._end_scope_turn(s, sc)
+
+    async def _end_scope_turn(self, s: AsyncSession, sc: ScopeSession, *, error: str | None = None) -> None:
+        if error:
+            s.add(ScopeMessage(session_id=sc.id, role="error", text=Redactor()(error)[:4000]))
+        if sc.job_name:
+            await self.cluster.delete_job(sc.job_name)
+            await self.cluster.delete_secret(sc.job_name)
+        sc.status = ScopeStatus.IDLE
+        sc.updated_at = now()
+        audit(log, "scope_turn_ended", scope_id=str(sc.id), user_id=str(sc.user_id), error=bool(error))
+
     # Step 6: clean up
 
     async def _finish(self, s: AsyncSession, task: Task, status: str, reason: str | None,
@@ -347,6 +463,8 @@ class Worker:
         """
         async with self.sessions() as s:
             live = {t.job_name for t in await repo.tasks_in(s, TaskStatus.WITH_POD)}
+            live |= set((await s.execute(select(ScopeSession.job_name).where(
+                ScopeSession.status == ScopeStatus.RUNNING))).scalars())
         for name, _task_id in await self.cluster.list_task_jobs():
             if name not in live:
                 await self.cluster.delete_job(name)

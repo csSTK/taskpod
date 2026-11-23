@@ -131,6 +131,13 @@ async def answer_task(session: AsyncSession, task: Task, answers: str, redactor:
     await add_event(session, task.id, "answers", answers, redactor)
 
 
+async def event_lines(session: AsyncSession, task_id: uuid.UUID) -> list[tuple[datetime, str, str]]:
+    """Every log line of a task, oldest first: (time, stage, line)."""
+    rows = await session.execute(
+        select(TaskEvent.at, TaskEvent.stage, TaskEvent.line).where(TaskEvent.task_id == task_id).order_by(TaskEvent.id))
+    return [tuple(r) for r in rows.all()]
+
+
 async def question_rounds(session: AsyncSession, task_id: uuid.UUID) -> list[tuple[str, str]]:
     """All earlier (questions, answers) rounds of a task, oldest first."""
     rows = await session.execute(

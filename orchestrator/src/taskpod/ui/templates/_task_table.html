@@ -1,17 +1,21 @@
+{% import "_macros.html" as m %}
 {% if tasks %}
-<table>
-  <thead><tr><th>Task</th><th>Repository</th><th>Pipeline</th><th>Status</th><th>Pull request</th><th>Created</th></tr></thead>
-  <tbody>
+<ul class="task-list">
   {% for t in tasks %}
-  <tr>
-    <td><a href="/tasks/{{ t.id }}">{% if t.ticket_key %}{{ t.ticket_key }}: {% endif %}{{ t.title }}</a></td>
-    <td>{{ t.repo }}</td>
-    <td>{{ t.pipeline }}</td>
-    <td><span class="status s-{{ t.status }}">{{ t.status }}</span>{% if t.failure_reason %} <small>{{ t.failure_reason }}</small>{% endif %}</td>
-    <td>{% if t.pr_url %}<a href="{{ t.pr_url }}">{{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}</td>
-    <td><time>{{ t.created_at.strftime('%Y-%m-%d %H:%M') }}</time></td>
-  </tr>
+  <li class="task-row">
+    <span class="task-icon s-{{ t.status }}">{{ m.task_icon(t.status) }}</span>
+    <span class="task-main">
+      <a class="task-title" href="/tasks/{{ t.id }}">{% if t.ticket_key %}{{ t.ticket_key }}: {% endif %}{{ t.title }}</a>
+      <span class="task-meta">
+        {{ t.repo }} · {{ t.base_branch }} → <code>{{ t.work_branch }}</code>
+        {% if t.attempt > 1 %} · attempt {{ t.attempt }}{% endif %}
+        · <span class="s-text s-{{ t.status }}">{{ m.STATUS_TEXT.get(t.status, t.status) }}</span>{% if t.failure_reason %} <code>{{ t.failure_reason }}</code>{% endif %}
+        {% if t.pr_url %} · <a href="{{ t.pr_url }}">PR {{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}
+      </span>
+    </span>
+    <span class="pill">{{ t.pipeline }}</span>
+    <time class="muted" datetime="{{ t.created_at.isoformat() }}">{{ t.created_at.strftime('%Y-%m-%d %H:%M') }}</time>
+  </li>
   {% endfor %}
-  </tbody>
-</table>
-{% else %}<p class="muted">No tasks yet.</p>{% endif %}
+</ul>
+{% else %}<p class="muted empty">No tasks here.</p>{% endif %}

@@ -11,6 +11,9 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   max_turns) echo "half" >> README.md; cat /fixtures/max_turns.jsonl; exit 1 ;;
   plan)      cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
   crash)     echo "segfault-ish" >&2; exit 139 ;;
+  scope)     echo "stray edit" >> README.md
+             jq -cn --arg r $'I read README.md.\nTASKPOD_SCOPE {"reply":"Which `README` section?","options":[{"label":"Top","recommended":true}],"draft":{"title":"Docs"}}' \
+               '{type:"result",subtype:"success",is_error:false,num_turns:2,result:$r}' ;;
   long)      echo "x" >> README.md
              summary="$(for i in $(seq 1 3000); do printf 'é"\n'; done)"
              jq -cn --arg r "$summary" '{type:"result",subtype:"success",is_error:false,result:$r}' ;;

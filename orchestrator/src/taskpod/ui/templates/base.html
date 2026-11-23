@@ -11,24 +11,32 @@
 </head>
 <body hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
   <header class="top">
-    <a class="brand" href="/">Taskpod</a>
-    {% if user %}
-    <nav>
-      <a href="/">Tasks</a>
-      <a href="/token">{{ "My API key" if credential_kind == "api_key" else "My token" }}</a>
-      {% if user.is_admin %}<a href="/admin">Admin</a>{% endif %}
+    <div class="top-inner">
+      <a class="brand" href="/">
+        <svg width="26" height="26" viewBox="0 0 26 26" fill="none" aria-hidden="true"><rect x="1" y="1" width="24" height="24" rx="7" fill="currentColor"/><path d="M8 9h10M13 9v9" stroke="var(--bg-card)" stroke-width="2.2" stroke-linecap="round"/></svg>
+        Taskpod
+      </a>
+      {% if user %}
+      {% set path = request.url.path %}
+      <nav aria-label="Main">
+        <a href="/" {% if path == "/" or path.startswith("/tasks") %}aria-current="page"{% endif %}>Tasks</a>
+        <a href="/scope" {% if path.startswith("/scope") %}aria-current="page"{% endif %}>Scope</a>
+        <a href="/token" {% if path == "/token" %}aria-current="page"{% endif %}>{{ "My API key" if credential_kind == "api_key" else "My token" }}</a>
+        {% if user.is_admin %}<a href="/admin" {% if path == "/admin" %}aria-current="page"{% endif %}>Admin</a>{% endif %}
+      </nav>
+      <span class="spacer"></span>
       <form method="post" action="/logout" class="inline">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button class="link" type="submit">Log out {{ user.display_name or user.subject }}</button>
       </form>
-    </nav>
-    {% endif %}
+      {% endif %}
+    </div>
   </header>
   {% if user and isolation_mode == "plain" %}<div class="banner warn" id="isolation-banner">{{ plain_banner }}</div>{% endif %}
   {% if user and egress_warning %}<div class="banner warn">{{ egress_warning }}</div>{% endif %}
   {% if me and me.token_expiring %}
   <div class="banner warn" id="expiry-banner">Your saved token expires on {{ me.token_expires_at[:10] }}. Run <code>claude setup-token</code> and <a href="/token">save the new one</a>.</div>
   {% endif %}
-  <main>{% block main %}{% endblock %}</main>
+  {% block wide %}<main>{% block main %}{% endblock %}</main>{% endblock %}
 </body>
 </html>

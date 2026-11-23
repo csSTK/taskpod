@@ -28,6 +28,7 @@ run_wavework() {
   local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
 
   # 1. Bare copy of the base branch as origin, and the working clone from it.
+  step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
   log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH}) for wavework"
   if ! retry clone_into "$origin" --bare --single-branch --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
     finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
@@ -50,6 +51,7 @@ run_wavework() {
   models="$(jq -r '[.models.planning // "opus", .models.orchestration // "opus"] | join(" ")' .claude/wavework.json)"
   local plan_model="${models% *}" orch_model="${models#* }"
 
+  step beads "Bootstrap beads"
   git config beads.role maintainer
   log "bootstrapping beads"
   if ! retry bd_quiet bootstrap --non-interactive; then
@@ -72,6 +74,7 @@ text. Ask each decision separately instead of combining several in one question.
 options list only when the answer has to be free text. The submitter can always write their own
 answer instead of an option."
 
+  step plan "Plan with text-to-task (${plan_model})"
   log "running text-to-task (model ${plan_model})"
   run_claude "$WORKDIR/text-to-task.jsonl" "$t2t_prompt" \
     --model "$plan_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
@@ -102,6 +105,7 @@ answer instead of an option."
   log "epic ${epic}"
 
   # 4. next-task: implement the epic and push it to the local origin.
+  step implement "Implement ${epic} with next-task (${orch_model})"
   log "running next-task ${epic} (model ${orch_model})"
   run_claude "$WORKDIR/next-task.jsonl" "/next-task ${epic}" \
     --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
@@ -121,6 +125,7 @@ answer instead of an option."
   fi
 
   # 6. Push the result to GitHub as the work branch, then publish the beads.
+  step push "Push ${TASKPOD_WORK_BRANCH}"
   log "pushing ${TASKPOD_WORK_BRANCH} (${new_sha})"
   if ! retry git -C "$origin" push --quiet "$REMOTE_URL" "${new_sha}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
     finish push_failed "$new_sha" "git push of ${TASKPOD_WORK_BRANCH} failed"

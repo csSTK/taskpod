@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.auth import local, sessions
-from taskpod.db.models import TaskStatus, User
+from taskpod.db import repo
+from taskpod.db.models import ScopeStatus, TaskStatus, User
 from taskpod.notice import USAGE_NOTICE
 from taskpod.questions import answers_from_form, parse_questions
 from taskpod.service import ServiceError
 
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+templates.env.filters["draft"] = scope_mod.load_draft
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
                 "Install gVisor or Kata Containers for stronger isolation.")
 
@@ -114,12 +118,40 @@ async def notice_accept(request: Request):
 
 # Tasks
 
+# Task list filters: key, label, statuses.
+FILTERS = (
+    ("all", "All", None),
+    ("active", "Active", (TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.PUSHING)),
+    ("needs_input", "Needs you", (TaskStatus.NEEDS_INPUT,)),
+    ("done", "Done", (TaskStatus.DONE,)),
+    ("failed", "Failed or cancelled", (TaskStatus.FAILED, TaskStatus.CANCELLED)),
+)
+
+# The steps each pipeline goes through, as the task page shows them before they start. The runner
+# and the worker announce each one with a `TASKPOD_STEP <id> <title>` line (BUILD_SPEC 10.6).
+PIPELINE_STEPS = {
+    "plain": [("clone", "Clone repository"), ("claude", "Run Claude Code"), ("push", "Commit and push"),
+              ("pr", "Open pull request")],
+    "wavework": [("clone", "Clone repository"), ("beads", "Bootstrap beads"), ("plan", "Plan with text-to-task"),
+                 ("implement", "Implement with next-task"), ("push", "Push work branch"), ("pr", "Open pull request")],
+}
+
+
+def _filtered(tasks, key: str):
+    statuses = dict((k, st) for k, _, st in FILTERS).get(key)
+    filters = [{"key": k, "label": label, "count": len(tasks) if st is None else sum(t.status in st for t in tasks)}
+               for k, label, st in FILTERS]
+    shown = tasks if statuses is None else [t for t in tasks if t.status in statuses]
+    return shown, filters
+
+
 @router.get("/")
-async def tasks_page(request: Request):
+async def tasks_page(request: Request, status: str = "all"):
     async with _db(request) as s:
         user = await page_user(request, s)
-        tasks = await service.visible_tasks(s, user)
-        return render(request, "tasks.html", user, tasks=tasks, repos=request.app.state.settings.allowed_repos)
+        tasks, filters = _filtered(await service.visible_tasks(s, user), status)
+        return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
+                      repos=request.app.state.settings.allowed_repos)
 
 
 @router.post("/tasks")
@@ -139,8 +171,9 @@ async def tasks_submit(request: Request):
                 raise
             async with _db(request) as s2:
                 user = await page_user(request, s2)
-                tasks = await service.visible_tasks(s2, user)
-                return render(request, "tasks.html", user, tasks=tasks, error=exc.message, form=dict(form),
+                tasks, filters = _filtered(await service.visible_tasks(s2, user), "all")
+                return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter="all",
+                              error=exc.message, form=dict(form),
                               repos=request.app.state.settings.allowed_repos, status=exc.status)
 
 
@@ -154,7 +187,20 @@ async def task_page(request: Request, task_id: str):
             questions = parse_questions(task.questions)
         return render(request, "task.html", user, task=task, questions=questions,
                       cancellable=task.status in service.CANCELLABLE,
+                      steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
+
+
+@router.get("/tasks/{task_id}/log.txt")
+async def task_log(request: Request, task_id: str):
+    """The whole log as plain text: for download, and for browsers without JavaScript."""
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        task = await service.get_task(s, user, task_id)
+        lines = [f"{at.strftime('%Y-%m-%d %H:%M:%S')} [{stage}] {line}"
+                 for at, stage, line in await repo.event_lines(s, task.id)]
+    return PlainTextResponse("\n".join(lines) + "\n", headers={
+        "Content-Disposition": f'inline; filename="taskpod-{task.id}.log"', "Cache-Control": "no-store"})
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -179,6 +225,80 @@ async def task_answer(request: Request, task_id: str):
     return back(f"/tasks/{task_id}")
 
 
+# Scoping chats (BUILD_SPEC 15.1)
+
+@router.get("/scope")
+async def scopes_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return render(request, "scopes.html", user, scopes=await service.list_scopes(s, user),
+                      repos=request.app.state.settings.allowed_repos)
+
+
+@router.post("/scope")
+async def scope_create(request: Request):
+    form = await request.form()
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                sc = await service.create_scope(s, request.app.state.settings, user,
+                                                repo_name=str(form.get("repo", "")), message=str(form.get("message", "")),
+                                                base_branch=str(form.get("base_branch", "") or "main"))
+            return back(f"/scope/{sc.id}")
+        except ServiceError as exc:
+            if exc.code in ("csrf", "notice_not_accepted"):
+                raise
+            async with _db(request) as s2:
+                user = await page_user(request, s2)
+                return render(request, "scopes.html", user, scopes=await service.list_scopes(s2, user),
+                              repos=request.app.state.settings.allowed_repos, error=exc.message, form=dict(form),
+                              status=exc.status)
+
+
+@router.get("/scope/{scope_id}")
+async def scope_page(request: Request, scope_id: str):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        sc = await service.get_scope(s, user, scope_id)
+        messages = await service.scope_messages(s, sc)
+        draft = scope_mod.load_draft(sc.draft)
+        last_agent = max((m.id for m in messages if m.role == "agent"), default=None)
+        return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
+                      readiness=scope_mod.readiness(draft), last_agent=last_agent,
+                      busy=sc.status in ScopeStatus.BUSY, loads=json.loads)
+
+
+@router.post("/scope/{scope_id}/messages")
+async def scope_message(request: Request, scope_id: str):
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.add_scope_message(s, user, scope_id, str(form.get("message", "")))
+    return back(f"/scope/{scope_id}")
+
+
+@router.post("/scope/{scope_id}/close")
+async def scope_close(request: Request, scope_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.close_scope(s, user, scope_id)
+    return back("/scope")
+
+
+@router.post("/scope/{scope_id}/task")
+async def scope_task(request: Request, scope_id: str):
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        task = await service.task_from_scope(
+            s, request.app.state.settings, user, scope_id,
+            title=str(form["title"]) if "title" in form else None,
+            prompt=str(form["prompt"]) if "prompt" in form else None)
+    return back(f"/tasks/{task.id}")
+
+
+# Token
 # Token
 
 @router.get("/token")

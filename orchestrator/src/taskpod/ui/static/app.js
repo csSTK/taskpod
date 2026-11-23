@@ -1,39 +1,290 @@
-// Live log for the task page: server-sent events from /api/tasks/{id}/events.
+// Task page: the log as CI-style steps. The page streams every event over SSE
+// (/api/tasks/{id}/events) and groups it here: "starting attempt N" opens an attempt,
+// "TASKPOD_STEP <id> <title>" lines (runner and worker, BUILD_SPEC 10.6) open a step, and every
+// other line belongs to the step before it.
 (function () {
-  const log = document.getElementById("log");
-  if (!log) return;
-  const taskId = log.dataset.task;
-  let lastId = 0;
+  const root = document.getElementById("steps");
+  if (!root) return;
+  const taskId = root.dataset.task;
+  const live = root.dataset.live === "yes";
+  const planned = JSON.parse(root.dataset.steps || "[]");
+  const list = document.getElementById("step-list");
+  const attemptsEl = document.getElementById("attempts");
+  const attemptTitle = document.getElementById("attempt-title");
+  const search = document.getElementById("log-search");
+  const expandAll = document.getElementById("expand-all");
+  const TERMINAL = ["done", "failed", "cancelled"];
+  const STATUS_TEXT = { queued: "Queued", starting: "Starting", running: "Running", pushing: "Opening PR",
+    needs_input: "Needs your answers", done: "Done", failed: "Failed", cancelled: "Cancelled" };
 
-  function append(e) {
-    const row = document.createElement("div");
+  let taskStatus = root.dataset.status;
+  const attempts = [];
+  let shown = null;  // the attempt on screen; null follows the latest
+
+  function icon(kind) {
+    const t = document.getElementById("icon-" + kind);
+    return t ? t.content.firstElementChild.cloneNode(true) : document.createElement("span");
+  }
+  const clock = (iso) => iso.slice(11, 19);
+  function duration(ms) {
+    if (!(ms >= 0)) return "";
+    const s = Math.round(ms / 1000);
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60);
+    return m < 60 ? m + "m " + (s % 60) + "s" : Math.floor(m / 60) + "h " + (m % 60) + "m";
+  }
+
+  function newStep(attempt, id, title, at) {
+    const step = { id, title, at, end: null, status: "running", lines: 0, open: false, toggled: false };
+    const li = document.createElement("li");
+    li.className = "step";
+    const head = document.createElement("button");
+    head.type = "button";
+    head.className = "step-head";
+    head.setAttribute("aria-expanded", "false");
+    const chevron = document.createElement("span");
+    chevron.className = "chevron";
+    chevron.setAttribute("aria-hidden", "true");
+    const ic = document.createElement("span");
+    ic.className = "step-icon";
+    const name = document.createElement("span");
+    name.className = "step-name";
+    name.textContent = title;
     const time = document.createElement("span");
-    time.className = "stage";
-    time.textContent = e.at.slice(11, 19) + " ";
-    const text = document.createElement("span");
-    text.className = e.stage;
-    text.textContent = (e.stage === "runner" ? "" : "[" + e.stage + "] ") + e.line;
-    row.append(time, text);
-    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
-    log.append(row);
-    if (atBottom) log.scrollTop = log.scrollHeight;
+    time.className = "step-time";
+    head.append(chevron, ic, name, time);
+    const log = document.createElement("div");
+    log.className = "step-log";
+    log.hidden = true;
+    li.append(head, log);
+    head.addEventListener("click", () => { step.toggled = true; setOpen(step, !step.open); });
+    Object.assign(step, { li, head, ic, time, log });
+    attempt.steps.push(step);
+    return step;
+  }
+
+  function setOpen(step, open) {
+    step.open = open && step.lines > 0;
+    step.log.hidden = !step.open;
+    step.head.setAttribute("aria-expanded", String(step.open));
+    step.li.classList.toggle("open", step.open);
+    if (step.open) step.log.scrollTop = step.log.scrollHeight;
+  }
+
+  function current(attempt) { return attempt.steps[attempt.steps.length - 1]; }
+
+  function newAttempt(n, at) {
+    const attempt = { n, steps: [], status: "running", answered: false };
+    attempts.push(attempt);
+    newStep(attempt, "setup", "Set up sandbox", at);
+    return attempt;
+  }
+
+  function addLine(step, e, text) {
+    step.lines += 1;
+    const row = document.createElement("div");
+    row.className = "ln";
+    const n = document.createElement("span");
+    n.className = "n";
+    n.textContent = step.lines;
+    const t = document.createElement("span");
+    t.className = "t";
+    t.textContent = clock(e.at);
+    const x = document.createElement("span");
+    x.className = "x " + e.stage;
+    x.textContent = text;
+    row.append(n, t, x);
+    const atBottom = step.log.scrollTop + step.log.clientHeight >= step.log.scrollHeight - 20;
+    step.log.append(row);
+    if (search.value) filterRow(row, search.value.toLowerCase());
+    if (step.open && atBottom) step.log.scrollTop = step.log.scrollHeight;
+    step.lastAt = e.at;
+  }
+
+  function onLine(e) {
+    const started = e.stage === "orchestrator" && /^starting attempt (\d+)/.exec(e.line);
+    if (started) { newAttempt(Number(started[1]), e.at); return; }
+    let attempt = attempts[attempts.length - 1] || newAttempt(1, e.at);
+    if (e.stage === "answers") {
+      // Answers arrive after an attempt ended with questions; they belong to that attempt.
+      attempt.answered = true;
+      addLine(current(attempt), e, "Your answers were sent; the task runs again.");
+      return;
+    }
+    const marker = /^TASKPOD_STEP (\S+) ?(.*)$/.exec(e.line);
+    if (marker) {
+      const prev = current(attempt);
+      prev.status = "done";
+      prev.end = e.at;
+      newStep(attempt, marker[1], marker[2] || marker[1], e.at);
+      return;
+    }
+    if (e.stage === "questions") {
+      let count = "";
+      try { count = JSON.parse(e.line).length + " "; } catch (err) { /* plain text */ }
+      const step = current(attempt);
+      step.status = "needs_input";
+      step.end = e.at;
+      attempt.status = "needs_input";
+      addLine(step, e, "Planning stopped with " + count + "questions for you.");
+      return;
+    }
+    const text = (e.stage === "runner" ? "" : "[" + e.stage + "] ") + e.line;
+    addLine(current(attempt), e, text);
+  }
+
+  // The task's status decides how the latest attempt's open step ends.
+  function applyStatus() {
+    const attempt = attempts[attempts.length - 1];
+    if (!attempt) return;
+    const step = current(attempt);
+    if (TERMINAL.includes(taskStatus)) {
+      attempt.status = taskStatus;
+      if (step.status === "running") {
+        step.status = taskStatus;
+        step.end = step.lastAt || step.at;
+      }
+    } else if (taskStatus === "needs_input") {
+      attempt.status = "needs_input";
+    }
+  }
+
+  function stepKind(step) {
+    return { running: "running", done: "done", failed: "failed", cancelled: "cancelled",
+             needs_input: "needs_input" }[step.status] || "queued";
+  }
+
+  function render() {
+    applyStatus();
+    const latest = attempts[attempts.length - 1];
+    const attempt = shown || latest;
+    if (!attempt) return;
+    // Steps of the attempt, then (latest attempt, still going) the steps still to come.
+    const items = attempt.steps.map((s) => s.li);
+    const pending = attempt === latest && !TERMINAL.includes(taskStatus) && taskStatus !== "needs_input";
+    const ended = attempt === latest && ["failed", "cancelled"].includes(taskStatus);
+    if (pending || ended) {
+      const seen = new Set(attempt.steps.map((s) => s.id));
+      planned.filter((p) => !seen.has(p.id)).forEach((p) => {
+        const li = document.createElement("li");
+        li.className = "step future";
+        const head = document.createElement("div");
+        head.className = "step-head";
+        const chevron = document.createElement("span");
+        chevron.className = "chevron";
+        const ic = document.createElement("span");
+        ic.className = "step-icon";
+        ic.append(icon(ended ? "skipped" : "queued"));
+        const name = document.createElement("span");
+        name.className = "step-name";
+        name.textContent = p.title;
+        head.append(chevron, ic, name);
+        li.append(head);
+        items.push(li);
+      });
+    }
+    list.replaceChildren(...items);
+    const now = Date.now();
+    attempt.steps.forEach((s, k) => {
+      const kind = stepKind(s);
+      s.ic.replaceChildren(icon(kind));
+      s.li.dataset.status = kind;
+      s.head.disabled = s.lines === 0;
+      const end = s.end || (attempt.steps[k + 1] && attempt.steps[k + 1].at);
+      s.time.textContent = end ? duration(Date.parse(end) - Date.parse(s.at))
+        : s.status === "running" ? duration(now - Date.parse(s.at)) : "";
+      // Open the step that is running or that stopped the run, unless you chose otherwise.
+      if (!s.toggled) setOpen(s, ["running", "failed", "needs_input"].includes(s.status));
+    });
+    attemptTitle.textContent = root.dataset.pipeline + " · attempt " + attempt.n;
+    expandAll.textContent = attempt.steps.some((s) => s.open) ? "Collapse all" : "Expand all";
+    renderAttempts(attempt);
+  }
+
+  function renderAttempts(active) {
+    attemptsEl.replaceChildren(...attempts.slice().reverse().map((a) => {
+      const li = document.createElement("li");
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "attempt";
+      if (a === active) b.setAttribute("aria-current", "true");
+      const kind = { running: "running", done: "done", failed: "failed", cancelled: "cancelled",
+                     needs_input: "needs_input" }[a.status] || "running";
+      const label = document.createElement("span");
+      label.textContent = "Attempt " + a.n;
+      const note = document.createElement("span");
+      note.className = "muted";
+      note.textContent = a.status === "needs_input" ? (a.answered ? "answered" : "questions") : (STATUS_TEXT[a.status] || "");
+      b.append(icon(kind), label, note);
+      b.addEventListener("click", () => {
+        shown = a === attempts[attempts.length - 1] ? null : a;
+        render();
+      });
+      li.append(b);
+      return li;
+    }));
+  }
+
+  function filterRow(row, q) {
+    row.hidden = !!q && !row.textContent.toLowerCase().includes(q);
+  }
+  search.addEventListener("input", () => {
+    const q = search.value.toLowerCase();
+    const attempt = shown || attempts[attempts.length - 1];
+    if (!attempt) return;
+    attempt.steps.forEach((s) => {
+      let hits = 0;
+      s.log.querySelectorAll(".ln").forEach((row) => { filterRow(row, q); hits += row.hidden ? 0 : 1; });
+      if (q) { s.toggled = true; setOpen(s, hits > 0); }
+    });
+  });
+  expandAll.addEventListener("click", () => {
+    const attempt = shown || attempts[attempts.length - 1];
+    if (!attempt) return;
+    const open = !attempt.steps.some((s) => s.open);
+    attempt.steps.forEach((s) => { s.toggled = true; setOpen(s, open); });
+    expandAll.textContent = open ? "Collapse all" : "Expand all";
+  });
+
+  function updateHeader(status) {
+    const badge = document.getElementById("task-status");
+    if (!badge || badge.dataset.status === status) return;
+    badge.dataset.status = status;
+    badge.textContent = STATUS_TEXT[status] || status;
+    badge.className = "s-text s-" + status;
+    const head = document.getElementById("task-icon");
+    if (head) {
+      const kind = { done: "done", failed: "failed", cancelled: "cancelled", needs_input: "needs_input",
+                     queued: "queued" }[status] || "running";
+      const svg = icon(kind);
+      svg.setAttribute("width", "26");
+      svg.setAttribute("height", "26");
+      head.className = "task-icon s-" + status;
+      head.replaceChildren(svg);
+    }
+  }
+
+  let pending = false;
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => { pending = false; render(); });
   }
 
   const source = new EventSource("/api/tasks/" + taskId + "/events");
-  source.addEventListener("line", (msg) => { const e = JSON.parse(msg.data); lastId = e.id; append(e); });
+  source.addEventListener("line", (msg) => { onLine(JSON.parse(msg.data)); schedule(); });
   source.addEventListener("status", (msg) => {
     const t = JSON.parse(msg.data);
-    const badge = document.getElementById("task-status");
-    if (badge && badge.textContent !== t.status && log.dataset.live === "yes") {
-      badge.textContent = t.status;
-      badge.className = "status s-" + t.status;
-    }
+    taskStatus = t.status;
+    updateHeader(t.status);
+    schedule();
   });
   source.addEventListener("end", () => {
     source.close();
-    // The page shows the final state (summary, PR link, questions) after a reload.
-    if (log.dataset.live === "yes") window.location.reload();
+    // Summary, PR link and questions are server-rendered: reload once the run settles.
+    if (live) window.location.reload();
   });
+  setInterval(() => { if (!TERMINAL.includes(taskStatus) && taskStatus !== "needs_input") render(); }, 1000);
 })();
 
 // Planning questions: one question at a time, then a review step. Without JS the form shows

@@ -407,6 +407,43 @@ async def test_form_rejects_other_without_own_answer(web, cluster, git):
 
 # M2 test 7 (stream): live log lines arrive over SSE
 
+async def test_task_list_filters(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    first = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    await c.post("/api/tasks", json={**TASK, "title": "Second task"}, headers=csrf(c))
+    async with app.state.sessions() as s, s.begin():
+        (await s.get(Task, uuid.UUID(first["id"]))).status = "failed"
+    page = (await c.get("/")).text
+    assert "All <span class=\"count\">2</span>" in page and "Failed or cancelled <span class=\"count\">1</span>" in page
+    failed = (await c.get("/?status=failed")).text
+    assert "Fix date format" in failed and "Second task" not in failed
+    assert 'hx-get="/?status=failed"' in failed  # the list keeps its filter while it refreshes
+    queued = (await c.get("/?status=active")).text
+    assert "Second task" in queued and "Fix date format" not in queued
+    assert "Second task" in (await c.get("/?status=nonsense")).text  # unknown filter shows all
+
+
+async def test_task_page_steps_and_raw_log(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    task = (await c.post("/api/tasks", json={**TASK, "repo": "acme/shop"}, headers=csrf(c))).json()
+    page = (await c.get(f"/tasks/{task['id']}")).text
+    assert 'id="step-list"' in page and '"id": "claude"' in page and '"title": "Open pull request"' in page
+    assert '<template id="icon-running">' in page
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    await worker.tick()
+    job = f"taskpod-task-{uuid.UUID(task['id']).hex[:8]}-1"
+    cluster.start_pod(job)
+    cluster.log(job, "TASKPOD_STEP clone Clone acme/shop (main)")
+    await worker.tick()
+    r = await c.get(f"/tasks/{task['id']}/log.txt")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    assert "[orchestrator] starting attempt 1" in r.text and "[runner] TASKPOD_STEP clone Clone acme/shop" in r.text
+    other = await client("bob", token=True)
+    assert (await other.get(f"/tasks/{task['id']}/log.txt")).status_code == 404
+
+
 async def test_live_log_stream(web, cluster, git):
     client, app, settings = web
     c = await client("ann", token=True)

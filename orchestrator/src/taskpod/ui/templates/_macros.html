@@ -1,0 +1,29 @@
+{# Status icons shared by the task list, the run page and app.js (via <template> copies). #}
+{% macro icon(kind, size=18) -%}
+{%- set label = {"done": "Done", "failed": "Failed", "running": "Running", "queued": "Waiting",
+                 "needs_input": "Needs your answers", "cancelled": "Cancelled", "skipped": "Not run"}.get(kind, kind) -%}
+<svg class="icon icon-{{ kind }}" width="{{ size }}" height="{{ size }}" viewBox="0 0 24 24" fill="none" role="img" aria-label="{{ label }}">
+{%- if kind == "done" -%}
+<circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M7.5 12.5l3 3 6-6.5" stroke="var(--on-status)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+{%- elif kind == "failed" -%}
+<circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7" stroke="var(--on-status)" stroke-width="2.2" stroke-linecap="round"/>
+{%- elif kind == "running" -%}
+<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path class="spin" d="M12 3a9 9 0 0 1 9 9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+{%- elif kind == "needs_input" -%}
+<circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M10 9.5a2 2 0 1 1 2.8 1.8c-.5.3-.8.7-.8 1.2V13M12 16.5h.01" stroke="var(--on-status)" stroke-width="2" stroke-linecap="round"/>
+{%- elif kind == "cancelled" -%}
+<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/><path d="M6 18L18 6" stroke="currentColor" stroke-width="2"/>
+{%- else -%}
+<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"{% if kind == "skipped" %} stroke-dasharray="3 3"{% endif %}/>
+{%- endif -%}
+</svg>
+{%- endmacro %}
+
+{# Task status -> icon kind. #}
+{% macro task_icon(status, size=20) -%}
+{{ icon({"done": "done", "failed": "failed", "cancelled": "cancelled", "needs_input": "needs_input",
+         "queued": "queued"}.get(status, "running"), size) }}
+{%- endmacro %}
+
+{% set STATUS_TEXT = {"queued": "Queued", "starting": "Starting", "running": "Running", "pushing": "Opening PR",
+                      "needs_input": "Needs your answers", "done": "Done", "failed": "Failed", "cancelled": "Cancelled"} %}

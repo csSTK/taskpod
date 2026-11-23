@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}{{ draft.title or "Scoping chat" }} · Taskpod{% endblock %}
+{% block main %}
+<nav aria-label="Breadcrumb" class="crumbs"><a href="/scope">Scope</a> / {{ scope.repo }} @ {{ scope.base_branch }}</nav>
+<div id="scope-live" class="scope"
+     {% if busy %}hx-get="/scope/{{ scope.id }}" hx-select="#scope-live" hx-target="this" hx-swap="outerHTML" hx-trigger="every 2s"{% endif %}>
+  <section class="chat" aria-label="Scoping chat">
+    <div class="chat-head">
+      <h1>{{ draft.title or "Scope the next task" }}</h1>
+      <span class="pill">read-only sandbox</span>
+    </div>
+    <ol class="messages" aria-live="polite">
+      {% for msg in messages %}
+      {% if msg.role == "user" %}
+      <li class="msg user"><span class="sr-only">You:</span>{{ msg.text }}</li>
+      {% elif msg.role == "error" %}
+      <li class="msg error-msg" role="alert">{{ msg.text }}</li>
+      {% else %}
+      <li class="msg agent">
+        <span class="sr-only">Agent:</span>
+        {% if msg.tools %}
+        <details class="tools">
+          <summary>{{ loads(msg.tools)|length }} step{{ "s" if loads(msg.tools)|length != 1 }} in the repository</summary>
+          <ul>{% for t in loads(msg.tools) %}<li><code>{{ t }}</code></li>{% endfor %}</ul>
+        </details>
+        {% endif %}
+        <div class="msg-text">{{ msg.text }}</div>
+        {% if msg.options %}
+        <div class="choices">
+          {% for o in loads(msg.options) %}
+          <form method="post" action="/scope/{{ scope.id }}/messages" class="inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="message" value="{{ o.label }}">
+            <button type="submit" class="choice{% if o.recommended %} rec-choice{% endif %}"
+                    {% if busy or msg.id != last_agent or scope.status == "closed" %}disabled{% endif %}>{{ o.label }}{% if o.recommended %} · recommended{% endif %}</button>
+          </form>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </li>
+      {% endif %}
+      {% endfor %}
+      {% if busy %}
+      <li class="msg agent thinking"><span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
+        {% if scope.status == "queued" %}Starting a sandbox…{% else %}The agent is reading the repository and answering…{% endif %}</li>
+      {% endif %}
+    </ol>
+    {% if scope.status != "closed" %}
+    <form method="post" action="/scope/{{ scope.id }}/messages" class="composer">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="scope-msg" class="sr-only">Message</label>
+      <textarea id="scope-msg" name="message" rows="2" required maxlength="10000" class="prose"
+                placeholder="{{ 'Wait for the agent…' if busy else 'Answer, or tell the agent what you want…' }}" {% if busy %}disabled{% endif %}></textarea>
+      <button type="submit" {% if busy %}disabled{% endif %}>Send</button>
+    </form>
+    <p class="composer-note muted">Each answer runs in a short-lived sandbox on your Claude seat that can read {{ scope.repo }} but not push.</p>
+    {% else %}
+    <p class="composer-note muted">This chat is closed.{% if scope.task_id %} <a href="/tasks/{{ scope.task_id }}">Open the task</a>.{% endif %}</p>
+    {% endif %}
+  </section>
+
+  <aside class="draft" aria-labelledby="draft-title">
+    <div class="draft-head"><h2 id="draft-title">Task draft</h2><span class="muted small">updated by the agent</span></div>
+    {% if draft.title or draft.task_text %}
+    <div class="draft-body">
+      <p class="draft-title">{{ draft.title or "Untitled" }}</p>
+      {% if draft.summary %}<p class="muted">{{ draft.summary }}</p>{% endif %}
+      {% for key, label in (("scope", "Scope"), ("out_of_scope", "Out of scope"), ("decisions", "Decisions")) %}
+      {% if draft[key] %}
+      <h3>{{ label }}</h3>
+      <ul class="{{ 'decided' if key == 'decisions' else '' }}">{% for item in draft[key] %}<li>{{ item }}</li>{% endfor %}</ul>
+      {% endif %}
+      {% endfor %}
+      {% if draft.open_questions %}
+      <h3>Still open</h3>
+      <ul class="open">{% for item in draft.open_questions %}<li>{{ item }}</li>{% endfor %}</ul>
+      {% endif %}
+    </div>
+    <div class="draft-foot">
+      <p class="readiness {{ 'ready' if readiness.ready else 'not-ready' }}">
+        {% if readiness.ready %}Ready: no open questions.{% elif not readiness.has_text %}No task text yet.{% else %}{{ readiness.open }} open question{{ "s" if readiness.open != 1 }}. You can still create the task.{% endif %}
+      </p>
+      {% if scope.task_id %}
+      <a class="button" href="/tasks/{{ scope.task_id }}">Open the task</a>
+      {% elif draft.task_text and not busy %}
+      <form method="post" action="/scope/{{ scope.id }}/task" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" id="create-task">Create task</button>
+      </form>
+      <details class="edit-draft">
+        <summary>Edit before creating</summary>
+        <form method="post" action="/scope/{{ scope.id }}/task">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label>Title <input name="title" value="{{ draft.title }}" maxlength="300" required></label>
+          <label>Task text <textarea name="prompt" rows="12" required>{{ draft.task_text }}</textarea></label>
+          <button type="submit">Create task from this text</button>
+        </form>
+      </details>
+      {% endif %}
+      {% if scope.status == "idle" and not scope.task_id %}
+      <form method="post" action="/scope/{{ scope.id }}/close" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="link">Close chat</button>
+      </form>
+      {% endif %}
+    </div>
+    {% else %}
+    <p class="draft-body muted">The agent fills this in as you talk: scope, decisions, open questions and the task text.</p>
+    {% endif %}
+  </aside>
+</div>
+{% endblock %}

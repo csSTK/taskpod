@@ -89,6 +89,10 @@ async def test_task_runs_to_pull_request_and_cleans_up(sessions, user, cluster, 
     log = await events(sessions, task_id)
     assert "[runner] [taskpod] cloning acme/shop (main)" in log
     assert "[runner] claude: done" in log
+    # The worker opens the task page's last step itself (BUILD_SPEC 10.6)
+    text = "\n".join(log)
+    assert text.index("runner finished") < text.index("[orchestrator] TASKPOD_STEP pr Open pull request") \
+        < text.index("pull request https://")
 
 
 async def test_no_changes(sessions, user, cluster, git):
