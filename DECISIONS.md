@@ -3,6 +3,26 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## After release: scoping chats
+
+- **A Job per turn instead of a long-lived pod** (BUILD_SPEC 15.1). A pod that waits for the
+  next message would need a channel from the orchestrator into the sandbox, which the network
+  policy rules out on purpose, and it would hold a sandbox slot while the user thinks. A turn
+  costs a clone and a cold start (about 10 to 30 s before the model starts), which is fine for a
+  chat where the agent reads code anyway.
+- **The whole conversation in every prompt, no session resume.** Resuming a Claude Code session
+  would mean carrying its session files between pods. Re-sending the conversation and the draft
+  keeps the sandbox stateless; the agent re-reads the files it needs. Chats are short, so the
+  prompt stays small.
+- **Read-only Git token** (`contents: read`), the edit tools disabled, and no push step. The
+  agent can still run shell commands to read code; anything it changes stays in the pod.
+- **Plain runner image** for every repository: scoping only reads, so it doesn't need
+  wavework's Node and beads. Beads data isn't bootstrapped in the scope pod.
+- **Private chats.** Admins see all tasks but not other users' chats: a chat is a draft, not
+  work submitted to the team.
+- **One running turn per user.** A turn is short; this keeps a user's chats from taking more
+  than one sandbox at a time, on top of their task slots.
+
 ## After release: CI-style task page
 
 - **Steps are log lines, not a column.** Runner and worker print `TASKPOD_STEP <id> <title>`

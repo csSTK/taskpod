@@ -20,6 +20,7 @@
       {% set path = request.url.path %}
       <nav aria-label="Main">
         <a href="/" {% if path == "/" or path.startswith("/tasks") %}aria-current="page"{% endif %}>Tasks</a>
+        <a href="/scope" {% if path.startswith("/scope") %}aria-current="page"{% endif %}>Scope</a>
         <a href="/token" {% if path == "/token" %}aria-current="page"{% endif %}>{{ "My API key" if credential_kind == "api_key" else "My token" }}</a>
         {% if user.is_admin %}<a href="/admin" {% if path == "/admin" %}aria-current="page"{% endif %}>Admin</a>{% endif %}
       </nav>

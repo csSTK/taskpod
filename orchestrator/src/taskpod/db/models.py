@@ -101,3 +101,46 @@ class TaskEvent(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     stage: Mapped[str] = mapped_column(Text)
     line: Mapped[str] = mapped_column(Text)
+
+
+class ScopeStatus:
+    """A scoping chat (BUILD_SPEC 15.1). `queued`/`running`: an agent turn is pending or in a pod."""
+    QUEUED = "queued"
+    RUNNING = "running"
+    IDLE = "idle"
+    CLOSED = "closed"
+
+    BUSY = (QUEUED, RUNNING)
+
+
+class ScopeSession(Base):
+    __tablename__ = "scope_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    repo: Mapped[str] = mapped_column(Text)
+    base_branch: Mapped[str] = mapped_column(Text, default="main")
+    status: Mapped[str] = mapped_column(Text, default=ScopeStatus.QUEUED, index=True)
+    turn: Mapped[int] = mapped_column(Integer, default=0)
+    job_name: Mapped[str | None] = mapped_column(Text)
+    isolation: Mapped[str | None] = mapped_column(Text)
+    draft: Mapped[str | None] = mapped_column(Text)
+    task_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("tasks.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    @property
+    def short_id(self) -> str:
+        return self.id.hex[:8]
+
+
+class ScopeMessage(Base):
+    __tablename__ = "scope_messages"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("scope_sessions.id", ondelete="CASCADE"), index=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    role: Mapped[str] = mapped_column(Text)  # user, agent, error
+    text: Mapped[str] = mapped_column(Text)
+    options: Mapped[str | None] = mapped_column(Text)  # JSON list of {label, recommended}
+    tools: Mapped[str | None] = mapped_column(Text)  # JSON list of the agent's tool lines this turn
