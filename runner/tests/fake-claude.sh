@@ -11,6 +11,12 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   max_turns) echo "half" >> README.md; cat /fixtures/max_turns.jsonl; exit 1 ;;
   plan)      cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
   crash)     echo "segfault-ish" >&2; exit 139 ;;
+  # Writes its result, then never exits (as with a pending ScheduleWakeup).
+  hang)      echo "hello" >> README.md; cat /fixtures/ok.jsonl; sleep 600 ;;
+  # Exits, but leaves a background process holding its stdout (a run_in_background shell).
+  orphan)    echo "hello" >> README.md; sleep 600 & cat /fixtures/ok.jsonl ;;
+  # Hangs without ever writing a result: only the Job deadline may stop that.
+  silent)    echo "hello" >> README.md; head -n 1 /fixtures/ok.jsonl; sleep 8; cat /fixtures/ok.jsonl ;;
   long)      echo "x" >> README.md
              summary="$(for i in $(seq 1 3000); do printf 'é"\n'; done)"
              jq -cn --arg r "$summary" '{type:"result",subtype:"success",is_error:false,result:$r}' ;;
