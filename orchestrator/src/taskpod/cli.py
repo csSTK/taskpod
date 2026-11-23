@@ -17,7 +17,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from taskpod import logs, vault
+from taskpod import logs, questions, vault
 from taskpod.config import ConfigError, Settings
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
@@ -257,6 +257,16 @@ async def _answer(args) -> None:
         if task is None:
             sys.exit("no such task")
         try:
+            items = json.loads(answers)
+        except json.JSONDecodeError:
+            items = None
+        if isinstance(items, list) and task.status == TaskStatus.NEEDS_INPUT:  # BUILD_SPEC 10.5
+            try:
+                answers = questions.encode_answers(questions.parse_questions(task.questions), items)
+            except questions.InvalidAnswers as exc:
+                print(json.dumps({"error": "invalid_answers", "detail": str(exc)}))
+                sys.exit(EXIT_REJECTED)
+        try:
             await repo.answer_task(s, task, answers, Redactor())
         except repo.NotWaitingForInput as exc:
             print(json.dumps({"error": "not_needs_input", "detail": str(exc)}))
@@ -313,7 +323,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("answer", help="answer a needs_input task and requeue it")
     p.add_argument("task_id")
-    p.add_argument("--answers")
+    p.add_argument("--answers", help="plain text, or a JSON list of {\"id\", \"choice\", \"note\"} per question")
     p.add_argument("--answers-file")
     p.add_argument("--wait", action="store_true", help="follow the log until the task ends")
     p.add_argument("--timeout", type=int, default=7200)

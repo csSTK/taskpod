@@ -119,6 +119,35 @@ def test_questions_end_in_needs_input(sandbox):
 
 
 @needs_image
+def test_questions_with_options_pass_through(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="options")
+    assert result == {"result": "needs_input"}
+    line = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")][-1]
+    questions = json.loads(line.removeprefix("TASKPOD_QUESTIONS "))
+    assert questions[0]["id"] == "maps-app"
+    assert questions[0]["question"] == "Which maps app should `mapsUrl` open?"  # inner backticks kept
+    assert questions[0]["options"][0] == {"label": "Google Maps", "recommended": True}
+    assert questions[1] == "Anything else?"
+
+
+@needs_image
+def test_text_to_task_is_told_to_ask_with_options(sandbox):
+    install_wavework(sandbox)
+    run(sandbox, t2t="options")
+    prompt = claude_calls(sandbox)[0][claude_calls(sandbox)[0].index("-p") + 1]
+    assert "TASKPOD_QUESTIONS <JSON array>" in prompt and '"recommended": true' in prompt
+
+
+@needs_image
+def test_empty_question_list_is_error(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, t2t="empty")
+    assert result["result"] == "error"
+    assert "unreadable format" in result["summary"]
+
+
+@needs_image
 def test_long_questions_arrive_complete_in_the_log(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="long")

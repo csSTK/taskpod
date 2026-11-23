@@ -20,16 +20,57 @@
   </form>
   {% endif %}
 </section>
-{% if questions is not none %}
-<section class="card">
-  <h2>Questions</h2>
-  <ol>{% for q in questions %}<li>{{ q }}</li>{% endfor %}</ol>
+{% if questions %}
+<section class="card questions" aria-labelledby="questions-title">
+  <h2 id="questions-title">Planning needs {{ questions|length }} decision{{ "s" if questions|length != 1 }}</h2>
+  <p class="muted">The planner stopped before creating tasks. No sandbox runs while it waits for you.</p>
   {% if task.user_id == user.id %}
-  <form method="post" action="/tasks/{{ task.id }}/answer">
+  <form method="post" action="/tasks/{{ task.id }}/answer" id="answer-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>Your answers <textarea name="answers" rows="6" required></textarea></label>
-    <button type="submit">Answer and run again</button>
+    <div class="q-progress" hidden>
+      <span class="q-step-label" aria-live="polite"></span>
+      <span class="q-dots" aria-hidden="true">{% for q in questions %}<span></span>{% endfor %}<span></span></span>
+      {% if questions|selectattr("has_recommended")|list %}<button type="button" class="secondary q-accept">Use all recommended</button>{% endif %}
+    </div>
+    {% for q in questions %}
+    <fieldset class="question" data-qid="{{ q.id }}">
+      <legend><span class="q-num">{{ loop.index }}.</span> {{ q.question }}</legend>
+      {% if q.context %}<p class="muted q-context">{{ q.context }}</p>{% endif %}
+      {% for o in q.options %}
+      <label class="option">
+        <input type="radio" name="choice-{{ q.id }}" value="{{ loop.index0 }}" required{% if o.recommended %} data-recommended{% endif %}>
+        <span class="option-body">
+          <span class="option-label">{{ o.label }}{% if o.recommended %} <span class="rec">Recommended</span>{% endif %}</span>
+          {% if o.detail %}<span class="option-detail">{{ o.detail }}</span>{% endif %}
+        </span>
+      </label>
+      {% endfor %}
+      {% if q.options %}
+      <label class="option other">
+        <input type="radio" name="choice-{{ q.id }}" value="other" required>
+        <span class="option-body"><span class="option-label">Something else…</span><span class="option-detail">Write your own answer below.</span></span>
+      </label>
+      <label class="note">Your own answer, or a note to the chosen option <span class="muted">(needed for “Something else”)</span>
+        <textarea name="note-{{ q.id }}" rows="3" maxlength="5000"></textarea></label>
+      {% else %}
+      <label class="note">Your answer <textarea name="note-{{ q.id }}" rows="3" maxlength="5000" required></textarea></label>
+      {% endif %}
+    </fieldset>
+    {% endfor %}
+    <div class="q-review" hidden>
+      <h3>Ready to run again</h3>
+      <p class="muted">Attempt {{ task.attempt + 1 }} starts with your prompt plus these decisions.</p>
+      <ol class="q-summary"></ol>
+    </div>
+    <div class="q-nav">
+      <button type="button" class="secondary q-back" hidden>Back</button>
+      <span class="spacer"></span>
+      <button type="button" class="q-next" hidden>Next question</button>
+      <button type="submit" class="q-submit">Answer and run again</button>
+    </div>
   </form>
+  {% else %}
+  <ol>{% for q in questions %}<li>{{ q.question }}</li>{% endfor %}</ol>
   {% endif %}
 </section>
 {% endif %}

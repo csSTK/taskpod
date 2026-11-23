@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from fastapi import APIRouter, Request
@@ -13,6 +12,7 @@ from taskpod import service
 from taskpod.auth import local, sessions
 from taskpod.db.models import TaskStatus, User
 from taskpod.notice import USAGE_NOTICE
+from taskpod.questions import answers_from_form, parse_questions
 from taskpod.service import ServiceError
 
 router = APIRouter()
@@ -150,11 +150,8 @@ async def task_page(request: Request, task_id: str):
         user = await page_user(request, s)
         task = await service.get_task(s, user, task_id)
         questions = None
-        if task.status == TaskStatus.NEEDS_INPUT and task.questions:
-            try:
-                questions = json.loads(task.questions)
-            except json.JSONDecodeError:
-                questions = [task.questions]
+        if task.status == TaskStatus.NEEDS_INPUT:
+            questions = parse_questions(task.questions)
         return render(request, "task.html", user, task=task, questions=questions,
                       cancellable=task.status in service.CANCELLABLE,
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
@@ -173,7 +170,12 @@ async def task_answer(request: Request, task_id: str):
     form = await request.form()
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
-        await service.answer_task(s, user, task_id, str(form.get("answers", "")))
+        if "answers" in form:  # one free-text box (older pages)
+            answers = str(form.get("answers", ""))
+        else:
+            task = await service.get_task(s, user, task_id)
+            answers = answers_from_form(parse_questions(task.questions), form)
+        await service.answer_task(s, user, task_id, answers)
     return back(f"/tasks/{task_id}")
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from datetime import datetime, timezone
@@ -11,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
+from taskpod.questions import format_round
 from taskpod.redact import Redactor
 
 
@@ -155,12 +155,7 @@ def compose_prompt(prompt: str, rounds: list[tuple[str, str]]) -> str:
     parts = [prompt.rstrip(), "", "## Clarifications", "",
              "Earlier planning runs asked these questions. The submitter's answers follow each round."]
     for number, (questions, answers) in enumerate(rounds, 1):
-        try:
-            items = json.loads(questions)
-            listed = "\n".join(f"- {q}" for q in items) if isinstance(items, list) else questions
-        except json.JSONDecodeError:
-            listed = questions
-        parts += ["", f"### Round {number}", "", "Questions:", listed, "", "Answers:", answers.strip()]
+        parts += ["", f"### Round {number}", "", *format_round(questions, answers)]
     return "\n".join(parts) + "\n"
 
 

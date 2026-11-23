@@ -3,6 +3,24 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## After release: structured questions
+
+- **Questions carry options** (BUILD_SPEC 10.5). The free-text box let answers drift from their
+  questions: the first real round came back as `1. a / 2. a / 3. a / 3. a` for four questions.
+  The wrapper prompt for `text-to-task` now asks for question objects with labelled options and
+  one recommended option, and answers are stored per question id. Taskpod owns this format
+  because the unattended wrapper prompt lives in `runner/wavework.sh`, not in wavework.
+- **Lenient parsing.** The orchestrator normalizes whatever the planner sends instead of
+  failing the task: plain strings become free-text questions, duplicate ids get positional
+  ones, more than one recommended option keeps only the first, and at most 20 questions with
+  8 options each are kept.
+- **Marker backticks.** The runner used to delete every backtick on the marker line, which
+  mangled question text that names code. It now strips only the backticks around the line.
+- **Old answers keep working.** Plain-text answers (API, `taskpod answer`, tasks that were
+  waiting during the upgrade) are stored and added to the prompt as before.
+- **No-JS form.** The task page posts one `choice-<id>` and `note-<id>` field per question and
+  works without JavaScript; `app.js` turns it into one question at a time with a review step.
+
 ## Release
 
 - **Images and chart on GHCR** (decided with the project owner, §20 item 6). Pushing a tag

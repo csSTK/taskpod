@@ -207,7 +207,7 @@ Postgres. All timestamps are UTC.
 | `work_branch` | text | `claude/<ticket_key>-<short id>`, or `claude/task-<short id>` without a ticket key. Always unique per task |
 | `pipeline` | text | `plain` or `wavework`, fixed when the task is created |
 | `questions` | text, null | Latest round of questions from the pipeline; all rounds are in `task_events` |
-| `answers` | text, null | Latest round of answers; all rounds are in `task_events` |
+| `answers` | text, null | Latest round of answers: JSON, one `{id, choice, note}` per question, or plain text; all rounds are in `task_events` |
 | `status` | text | see section 9 |
 | `failure_reason` | text, null | machine-readable code |
 | `failure_detail` | text, null | human-readable |
@@ -252,7 +252,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/tasks/{id}` | Task detail |
 | `GET /api/tasks/{id}/events` | Server-sent events stream of log lines |
 | `POST /api/tasks/{id}/cancel` | Cancel a `queued`, `starting`, `running` or `needs_input` task |
-| `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": "..."}`. Requeues the task |
+| `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": [{"id": "...", "choice": "<option label>", "note": "..."}]}`, one item per entry of the task's `question_items` (section 10.5), or plain text `{"answers": "..."}`. Requeues the task |
 | `GET /api/admin/preflight` | Latest preflight report (admin) |
 
 `POST /api/tasks` body:
@@ -438,7 +438,7 @@ Preconditions, checked by the entrypoint before any model call: the repo contain
 
 Steps:
 
-1. Run the `text-to-task` skill headless with the prompt to create an epic with child beads. The wrapper instructs it not to wait for answers: if the request is too vague, it must output its clarifying questions and stop. The entrypoint then prints one marker line to stdout, `TASKPOD_QUESTIONS <json array of strings>`, and exits with result `needs_input`. The termination message carries only the result code, because questions can exceed its 4096-byte limit. The orchestrator reads the marker line from the pod log and stores the questions.
+1. Run the `text-to-task` skill headless with the prompt to create an epic with child beads. The wrapper instructs it not to wait for answers: if the request is too vague, it must output its clarifying questions and stop. The entrypoint then prints one marker line to stdout, `TASKPOD_QUESTIONS <json array>`, and exits with result `needs_input`. Each element is one decision: `{"id": "short-slug", "question": "...", "context": "...", "options": [{"label": "...", "detail": "...", "recommended": true}]}`, with 2 to 4 options and at most one recommended; an empty `options` list means a free-text answer. Plain strings (older runner images) are accepted as free-text questions. The task page shows the options one question at a time, with a "Something else" own answer for every question, and stores one answer per question id. On requeue, each round is added to the prompt as "question → chosen option (+ note)". The termination message carries only the result code, because questions can exceed its 4096-byte limit. The orchestrator reads the marker line from the pod log and stores the questions.
 2. Run the `next-task` skill for the created epic.
 3. If the run produced no commits, exit with `no_changes`, as `plain` does. Otherwise verify that all new commits are on `TASKPOD_WORK_BRANCH` and pushed. Write the termination message with the last commit and the run summary.
 
