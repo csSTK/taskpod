@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -249,6 +250,26 @@ def test_push_failed(sandbox):
     _, result = run_entrypoint(sandbox, "edit")
     assert result["result"] == "push_failed"
     assert result["commit"]
+
+
+@needs_image
+@pytest.mark.parametrize("mode", ["hang", "orphan"])
+def test_session_that_does_not_exit_after_its_result_is_stopped(sandbox, mode):
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, mode, extra_env={"TASKPOD_CLAUDE_EXIT_GRACE": "2"})
+    assert time.monotonic() - started < 60, "the runner waited for the leftover process"
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert result["result"] == "ok"
+    assert remote_branches(sandbox) == ["claude/task-11111111", "main"]
+    assert "claude: finished (success" in proc.stdout
+    assert ("stopping it" in proc.stdout) == (mode == "hang")
+
+
+@needs_image
+def test_quiet_session_without_a_result_is_not_stopped(sandbox):
+    proc, result = run_entrypoint(sandbox, "silent", extra_env={"TASKPOD_CLAUDE_EXIT_GRACE": "2"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "stopping it" not in proc.stdout
 
 
 @needs_image
