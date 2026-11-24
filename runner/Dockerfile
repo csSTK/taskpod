@@ -39,10 +39,19 @@ RUN ln -s /home/runner/.local/bin/claude /usr/local/bin/claude
 COPY condense.jq result.jq wavework.sh /usr/local/lib/taskpod/
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
+# A turn that ends to wait for a background command looks finished to the runner, which then stops
+# the session (entrypoint.sh, run_claude). So commands run in the foreground, with long timeouts,
+# and the tools that only wait are denied below.
 ENV HOME=/home/runner \
     PATH=/home/runner/.local/bin:/usr/local/bin:/usr/bin:/bin \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-    DISABLE_AUTOUPDATER=1
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 \
+    BASH_DEFAULT_TIMEOUT_MS=900000 \
+    BASH_MAX_TIMEOUT_MS=3000000
+
+RUN mkdir -p /etc/claude-code \
+ && echo '{"permissions":{"deny":["ScheduleWakeup","Monitor","CronCreate"]}}' > /etc/claude-code/managed-settings.json
 
 USER 10001
 WORKDIR /work

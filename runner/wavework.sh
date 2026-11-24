@@ -13,7 +13,8 @@
 
 UNATTENDED_PROMPT="This is an unattended run: no human can answer and AskUserQuestion is not \
 available. Wherever a skill says to ask the user, take its default option (for watching CI: \
-Skip). Wherever it says to stop and report, stop and report. There is no Docker; a throwaway \
+Skip). Wherever it says to stop and report, stop and report. Background commands are not \
+available: never end your turn to wait for something, run it in the foreground. There is no Docker; a throwaway \
 PostgreSQL 16 server with PostGIS runs on 127.0.0.1:5432 (user taskpod, no password, URL in \
 \$TASKPOD_POSTGRES_URL). For browser tests, download the browser of the project's Playwright \
 version first, for example with playwright install chromium, without --with-deps: the system \
