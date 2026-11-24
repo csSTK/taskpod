@@ -3,6 +3,35 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## AppArmor and the bundled Postgres
+
+The cause of the crash recovery hang described under "Postgres storage and log retention": on
+Ubuntu 26.04 nodes (kernel 7.0, `kernel.apparmor_restrict_unprivileged_unconfined=1`, k3s 1.37)
+container processes run as `cri-containerd.apparmor.d//&unconfined`, and that profile does not
+allow signals to the stacked label. Postgres processes cannot signal each other: recovery never
+finishes, autovacuum never starts, and shutdown is not clean. In test pods signals were denied
+with the default profile, also with `allowPrivilegeEscalation: true`, and worked with `Unconfined`.
+
+- **`postgres.appArmorProfile`**, empty by default. Not `Unconfined` by default: Pod Security
+  `baseline` rejects it, and most clusters do not need it. The pod keeps non-root, seccomp and no
+  capabilities.
+
+## Browsers in the sandbox
+
+Replaces "browsers are not included" below.
+
+- **System libraries and fonts** for Playwright's Chromium and Firefox are in the runner image.
+  The browser itself belongs to the project's Playwright version and is downloaded per task, so
+  any repo works without its own image. WebKit's libraries are left out. The plain runner image
+  has no Node.js; repos that need it use a custom image.
+- **Egress:** `cdn.playwright.dev` and `playwright.download.prss.microsoft.com` are allowed by
+  default. Newer versions redirect Chromium to `storage.googleapis.com`. Anyone can own a bucket
+  there, so it stays opt-in through `egress.extraHosts`.
+- **`NO_PROXY=localhost,127.0.0.1,::1`**, it was empty: Playwright checks its dev server's URL
+  through the proxy, and the proxy's 403 counts as "already used".
+- Checked under gVisor with the proxy: Playwright 1.55.0, 1.58.0 and 1.65.1, Chromium and Firefox,
+  with a local web server (1.58.0 and 1.65.1 need `storage.googleapis.com`).
+
 ## Test database and time zones in the sandbox
 
 A wavework task on a project whose backend tests use Testcontainers stopped before

@@ -240,6 +240,8 @@ Rules:
 - If the project has tests, run the relevant ones and make them pass. A throwaway PostgreSQL 16
   server with PostGIS runs on 127.0.0.1:5432 (user taskpod, no password, URL in
   $TASKPOD_POSTGRES_URL). There is no Docker.
+- For browser tests, download the browser of the project's Playwright version first, for example
+  `npx playwright install chromium` (without --with-deps: the system libraries are installed).
 - Finish with a short summary of what you changed and why.
 
 The task:

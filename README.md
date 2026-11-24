@@ -59,7 +59,7 @@ You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a G
    ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
    ```
    ```bash
-   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.3 \
+   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.4 \
      -n taskpod-system -f my-values.yaml
    ```
    Helm prints how to open the task page and how to read the generated `admin` password.
@@ -78,10 +78,10 @@ public, so no pull secret is needed. To use your own build, set `image.<name>.re
 `tag`:
 
 ```bash
-docker build -t <registry>/taskpod-orchestrator:0.1.3 orchestrator
-docker build -t <registry>/taskpod-runner:0.1.3 runner
-docker build -t <registry>/taskpod-runner-wavework:0.1.3 -f runner/Dockerfile.wavework \
-  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.3 runner   # only for the wavework pipeline
+docker build -t <registry>/taskpod-orchestrator:0.1.4 orchestrator
+docker build -t <registry>/taskpod-runner:0.1.4 runner
+docker build -t <registry>/taskpod-runner-wavework:0.1.4 -f runner/Dockerfile.wavework \
+  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.4 runner   # only for the wavework pipeline
 ```
 
 The runner image is the sandbox. Teams can extend it with their language toolchains. The contract
@@ -100,8 +100,9 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
 | `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
-| `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries |
+| `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries. Newer Playwright versions (seen with 1.58 and 1.65) get Chromium through a redirect to `storage.googleapis.com`; that host is shared by all Google Cloud Storage buckets, so it is not on by default |
 | `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
+| `postgres.appArmorProfile` | `""` | AppArmor profile type of the bundled Postgres. Set `Unconfined` (Kubernetes 1.30+) if the node log shows AppArmor denying `signal` for `postgres`: it then hangs in recovery |
 | `postgres.storage` | `20Gi` | Size of a new volume claim. An existing claim keeps its size; grow it in place |
 
 See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.

@@ -142,7 +142,7 @@ def test_job_manifest_follows_spec():
     assert "GIT_TOKEN" not in env  # the Git token is a mounted file
     assert env["CLAUDE_CODE_OAUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["key"] == "claude-token"
     assert env["HTTPS_PROXY"]["valueFrom"]["secretKeyRef"]["key"] == "proxy-url"
-    assert env["NO_PROXY"]["value"] == ""
+    assert env["NO_PROXY"]["value"] == "localhost,127.0.0.1,::1"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]["value"] == "1"
     assert env["DISABLE_AUTOUPDATER"]["value"] == "1"
     assert env["TASKPOD_WORK_BRANCH"]["value"] == "claude/task-12345678"
