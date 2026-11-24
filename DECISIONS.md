@@ -3,6 +3,15 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## No background commands in a session
+
+A wavework task started its test suite in the background and ended its turn to wait. Claude Code
+would have resumed, but `run_claude` stops a session 60 s after a result event, so the task failed
+with "next-task stopped before pushing". The image sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`
+and long Bash timeouts (15 min default, 50 min max; the Job deadline still applies), and denies
+`ScheduleWakeup`, `Monitor` and `CronCreate` through managed settings. Checked with Claude Code
+2.1.311: the tools are gone from the session's tool list.
+
 ## AppArmor and the bundled Postgres
 
 The cause of the crash recovery hang described under "Postgres storage and log retention": on

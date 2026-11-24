@@ -176,6 +176,13 @@ def test_scope_turn_reads_and_answers_but_never_pushes(sandbox):
 
 
 @needs_image
+def test_no_background_commands(sandbox):
+    proc, _ = run_entrypoint(sandbox, "noop", command="env; cat /etc/claude-code/managed-settings.json")
+    assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1" in proc.stdout
+    assert all(tool in proc.stdout for tool in ("ScheduleWakeup", "Monitor", "CronCreate"))
+
+
+@needs_image
 def test_throwaway_postgis_database_and_time_zones(sandbox):
     proc, result = run_entrypoint(sandbox, "db")
     assert result["result"] == "ok", proc.stdout + proc.stderr
