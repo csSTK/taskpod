@@ -48,7 +48,8 @@ sandbox:
   resources: {}          # requests/limits for task pods; defaults: 500m/1Gi requests, 2/4Gi/10Gi limits
 
 egress:
-  allowedHosts: [api.anthropic.com, platform.claude.com]  # plus the Git host and its API host
+  # Plus the Git host and its API host. The last two serve Playwright's browser builds.
+  allowedHosts: [api.anthropic.com, platform.claude.com, cdn.playwright.dev, playwright.download.prss.microsoft.com]
   extraHosts: []         # e.g. registry.npmjs.org, pypi.org
   proxy:
     image: { repository: ubuntu/squid, tag: "6.13-25.04_beta" }
@@ -61,6 +62,7 @@ postgres:
   externalUrlSecretRef: ""   # existing Secret with key "url" (postgresql+asyncpg://...) when bundled=false
   storage: 20Gi              # used when the volume claim is created; grow an existing one in place
   storageClassName: ""
+  appArmorProfile: ""        # "" keeps the runtime's profile; Unconfined where it blocks Postgres's signals (README)
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { memory: 1Gi }

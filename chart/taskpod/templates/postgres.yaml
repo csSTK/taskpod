@@ -35,6 +35,9 @@ spec:
         runAsUser: 999
         fsGroup: 999
         seccompProfile: {type: RuntimeDefault}
+        {{- with .Values.postgres.appArmorProfile }}
+        appArmorProfile: {type: {{ . }}}  # needs Kubernetes 1.30
+        {{- end }}
       containers:
         - name: postgres
           image: {{ printf "%s:%s" .Values.postgres.image.repository .Values.postgres.image.tag }}

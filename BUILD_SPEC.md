@@ -359,7 +359,7 @@ Environment, from a per-task Secret with the same name as the Job that has an `o
 | --- | --- |
 | `CLAUDE_CODE_OAUTH_TOKEN` | The submitting user's token, decrypted by the orchestrator |
 | `HTTPS_PROXY`, `HTTP_PROXY` | `TASKPOD_EGRESS_PROXY_URL` |
-| `NO_PROXY` | empty |
+| `NO_PROXY` | `localhost,127.0.0.1,::1` |
 
 Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`.
 
@@ -512,7 +512,7 @@ Standard Kubernetes NetworkPolicy filters by IP and port, not by host name. A ho
 - `taskpod-sandbox` gets a default-deny policy for ingress and egress.
 - One allow rule: egress from sandbox pods to the egress proxy pods in `taskpod-system` on the proxy port, plus DNS to the cluster DNS service.
 - The egress proxy is a forward proxy (for example Squid or tinyproxy) that permits `CONNECT` only to hosts in `egress.allowedHosts`.
-- Default `egress.allowedHosts`: `api.anthropic.com`, the configured Git host and its API host. Confirm the complete list of hosts Claude Code needs in subscription mode against its network documentation during M3, and add them.
+- Default `egress.allowedHosts`: `api.anthropic.com`, `cdn.playwright.dev` and `playwright.download.prss.microsoft.com` (browser downloads), the configured Git host and its API host. Confirm the complete list of hosts Claude Code needs in subscription mode against its network documentation during M3, and add them.
 - Teams can add hosts (package registries) in chart values.
 
 If the cluster's network plugin does not enforce NetworkPolicy, the proxy is still configured through `HTTPS_PROXY`, but a pod could bypass it. Preflight detects this and the task page shows a warning.
@@ -594,12 +594,13 @@ sandbox:
   resources: {}
 
 egress:
-  allowedHosts: [api.anthropic.com]
+  allowedHosts: [api.anthropic.com, platform.claude.com, cdn.playwright.dev, playwright.download.prss.microsoft.com]
 
 postgres:
   bundled: true
   externalUrlSecretRef: ""
   storage: 20Gi
+  appArmorProfile: ""
 
 ingress:
   enabled: false

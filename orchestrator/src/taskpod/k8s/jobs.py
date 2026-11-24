@@ -94,7 +94,7 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
         env += [
             _secret_env("HTTPS_PROXY", name, "proxy-url"),
             _secret_env("HTTP_PROXY", name, "proxy-url"),
-            {"name": "NO_PROXY", "value": ""},
+            {"name": "NO_PROXY", "value": "localhost,127.0.0.1,::1"},
         ]
     plain = {
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
