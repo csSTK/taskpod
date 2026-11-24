@@ -1,7 +1,15 @@
 {% extends "base.html" %}
 {% block main %}
-<section class="card">
-  <h1>New task</h1>
+<div class="page-head">
+  <div>
+    <h1>Tasks</h1>
+    <p class="muted">Each task runs in its own sandbox and ends as a pull request from a <code>claude/…</code> branch.</p>
+  </div>
+  <a class="button secondary-link" href="/scope">Scope with agent</a>
+</div>
+
+<details class="card new-task" id="new-task" {% if error or form or not filters[0].count %}open{% endif %}>
+  <summary><span class="button">New task</span></summary>
   {% if not me.has_token %}
   <p class="error" id="no-token">You have no {{ "API key" if credential_kind == "api_key" else "Claude token" }} saved yet. <a href="/token">Save it</a> before you submit a task.</p>
   {% endif %}
@@ -19,9 +27,15 @@
     <label class="wide">Task <textarea name="prompt" rows="8" required placeholder="Paste the ticket text or describe the change">{{ form.prompt if form else '' }}</textarea></label>
     <div class="wide"><button type="submit" {% if not me.has_token %}disabled{% endif %}>Submit task</button></div>
   </form>
-</section>
-<section class="card" id="task-list" hx-get="/" hx-select="#task-list" hx-target="this" hx-swap="outerHTML" hx-trigger="every 5s">
-  <h2>My tasks</h2>
+</details>
+
+<nav class="chips" aria-label="Filter tasks">
+  {% for f in filters %}
+  <a href="/?status={{ f.key }}" {% if f.key == current_filter %}aria-current="page"{% endif %}>{{ f.label }} <span class="count">{{ f.count }}</span></a>
+  {% endfor %}
+</nav>
+
+<section id="task-list" hx-get="/?status={{ current_filter }}" hx-select="#task-list" hx-target="this" hx-swap="outerHTML" hx-trigger="every 5s" aria-label="My tasks">
   {% include "_task_table.html" %}
 </section>
 {% endblock %}

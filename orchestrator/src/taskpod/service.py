@@ -6,6 +6,7 @@ someone else.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -14,10 +15,10 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskpod import vault
+from taskpod import questions, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import Task, TaskStatus, User
+from taskpod.db.models import ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
 from taskpod.logs import audit
 from taskpod.redact import Redactor
 
@@ -79,6 +80,13 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
         "isolation": task.isolation,
         "attempt": task.attempt,
         "questions": task.questions,
+        # The same questions, normalized: what POST .../answer expects one answer for each.
+        "question_items": [
+            {"id": q.id, "question": q.question, "context": q.context,
+             "options": [{"label": o.label, "detail": o.detail, "recommended": o.recommended}
+                         for o in q.options]}
+            for q in questions.parse_questions(task.questions)
+        ],
         "summary": task.summary,
         "pr_url": task.pr_url,
         "commit_sha": task.commit_sha,
@@ -177,14 +185,24 @@ async def cancel_task(s: AsyncSession, user: User, task_id: str) -> Task:
     return task
 
 
-async def answer_task(s: AsyncSession, user: User, task_id: str, answers: str) -> Task:
+async def answer_task(s: AsyncSession, user: User, task_id: str, answers: str | list[dict]) -> Task:
+    """Answers a `needs_input` task: plain text, or one `{id, choice, note}` per question."""
     task = await get_task(s, user, task_id, lock=True)
     if task.user_id != user.id:
         raise ServiceError(403, "not_submitter", "Only the submitter can answer a task's questions.")
-    if not (answers or "").strip():
-        raise ServiceError(422, "invalid_answers", "Answers are required.")
+    if task.status != TaskStatus.NEEDS_INPUT:
+        raise ServiceError(409, "not_needs_input", f"task is {task.status}, not needs_input")
+    if isinstance(answers, list):
+        try:
+            text = questions.encode_answers(questions.parse_questions(task.questions), answers)
+        except questions.InvalidAnswers as exc:
+            raise ServiceError(422, "invalid_answers", str(exc)) from None
+    else:
+        text = (answers or "").strip()
+        if not text:
+            raise ServiceError(422, "invalid_answers", "Answers are required.")
     try:
-        await repo.answer_task(s, task, answers.strip(), Redactor())
+        await repo.answer_task(s, task, text, Redactor())
     except repo.NotWaitingForInput as exc:
         raise ServiceError(409, "not_needs_input", str(exc)) from None
     audit(log, "task_answered", user_id=str(user.id), task_id=str(task.id))
@@ -193,3 +211,118 @@ async def answer_task(s: AsyncSession, user: User, task_id: str, answers: str) -
 
 async def list_users(s: AsyncSession) -> list[User]:
     return list((await s.execute(select(User).order_by(User.created_at))).scalars())
+
+
+# Scoping chats (BUILD_SPEC 15.1)
+
+def _check_repo_and_branch(settings: Settings, user: User, repo_name: str, base_branch: str | None) -> tuple[str, str]:
+    if user.accepted_notice_at is None:
+        raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
+    if not user.has_token:
+        raise ServiceError(409, "no_token", "Save your Claude token before you start a scoping chat.")
+    repo_name = (repo_name or "").strip()
+    if not _REPO.match(repo_name) or not settings.repo_allowed(repo_name):
+        raise ServiceError(403, "repo_not_allowed", f"{repo_name or 'This repository'} is not an allowed repository.")
+    base_branch = (base_branch or "main").strip()
+    if not _BRANCH.match(base_branch) or ".." in base_branch:
+        raise ServiceError(422, "invalid_scope", "That is not a valid branch name.")
+    return repo_name, base_branch
+
+
+def _message_text(text: str) -> str:
+    text = (text or "").strip()
+    if not text:
+        raise ServiceError(422, "invalid_message", "Write a message first.")
+    if len(text) > scope.MAX_MESSAGE:
+        raise ServiceError(422, "invalid_message", f"Messages are limited to {scope.MAX_MESSAGE} characters.")
+    return text
+
+
+async def create_scope(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, message: str,
+                       base_branch: str | None = None) -> ScopeSession:
+    repo_name, base_branch = _check_repo_and_branch(settings, user, repo_name, base_branch)
+    text = _message_text(message)
+    sc = ScopeSession(id=uuid.uuid4(), user_id=user.id, repo=repo_name, base_branch=base_branch,
+                      status=ScopeStatus.QUEUED, turn=0)
+    s.add(sc)
+    await s.flush()
+    s.add(ScopeMessage(session_id=sc.id, role="user", text=text))
+    audit(log, "scope_created", user_id=str(user.id), scope_id=str(sc.id), repo=repo_name)
+    return sc
+
+
+async def get_scope(s: AsyncSession, user: User, scope_id: str, *, lock: bool = False) -> ScopeSession:
+    """The scoping chat, if it is this user's. Chats are private: admins don't see others' chats."""
+    try:
+        sid = uuid.UUID(str(scope_id))
+    except ValueError:
+        raise ServiceError(404, "not_found", "No such scoping chat.") from None
+    sc = await s.get(ScopeSession, sid, with_for_update=lock)
+    if sc is None or sc.user_id != user.id:
+        raise ServiceError(404, "not_found", "No such scoping chat.")
+    return sc
+
+
+async def scope_messages(s: AsyncSession, sc: ScopeSession) -> list[ScopeMessage]:
+    rows = await s.execute(select(ScopeMessage).where(ScopeMessage.session_id == sc.id).order_by(ScopeMessage.id))
+    return list(rows.scalars())
+
+
+async def list_scopes(s: AsyncSession, user: User) -> list[ScopeSession]:
+    rows = await s.execute(select(ScopeSession).where(ScopeSession.user_id == user.id)
+                           .order_by(ScopeSession.updated_at.desc()).limit(100))
+    return list(rows.scalars())
+
+
+async def add_scope_message(s: AsyncSession, user: User, scope_id: str, message: str) -> ScopeSession:
+    sc = await get_scope(s, user, scope_id, lock=True)
+    text = _message_text(message)
+    if sc.status in ScopeStatus.BUSY:
+        raise ServiceError(409, "scope_busy", "The agent is still answering. Wait for its reply.")
+    if sc.status == ScopeStatus.CLOSED:
+        raise ServiceError(409, "scope_closed", "This scoping chat is closed.")
+    if not user.has_token:
+        raise ServiceError(409, "no_token", "Save your Claude token before you continue.")
+    s.add(ScopeMessage(session_id=sc.id, role="user", text=text))
+    sc.status = ScopeStatus.QUEUED
+    sc.updated_at = repo.now()
+    return sc
+
+
+async def close_scope(s: AsyncSession, user: User, scope_id: str) -> ScopeSession:
+    sc = await get_scope(s, user, scope_id, lock=True)
+    if sc.status in ScopeStatus.BUSY:
+        raise ServiceError(409, "scope_busy", "The agent is still answering. Wait for its reply.")
+    sc.status = ScopeStatus.CLOSED
+    sc.updated_at = repo.now()
+    return sc
+
+
+def scope_json(sc: ScopeSession, messages: list[ScopeMessage]) -> dict:
+    draft = scope.load_draft(sc.draft)
+    return {
+        "scope_id": str(sc.id), "repo": sc.repo, "base_branch": sc.base_branch, "status": sc.status,
+        "turn": sc.turn, "task_id": str(sc.task_id) if sc.task_id else None,
+        "draft": draft, "readiness": scope.readiness(draft),
+        "messages": [{"id": m.id, "at": m.at.isoformat() if m.at else None, "role": m.role, "text": m.text,
+                      "options": json.loads(m.options) if m.options else [],
+                      "tools": json.loads(m.tools) if m.tools else []} for m in messages],
+        "created_at": sc.created_at.isoformat() if sc.created_at else None,
+        "updated_at": sc.updated_at.isoformat() if sc.updated_at else None,
+    }
+
+
+async def task_from_scope(s: AsyncSession, settings: Settings, user: User, scope_id: str, *,
+                          title: str | None = None, prompt: str | None = None) -> Task:
+    """Creates the task from the chat's draft (or the edited title and text) and links the two."""
+    sc = await get_scope(s, user, scope_id, lock=True)
+    if sc.task_id:
+        raise ServiceError(409, "scope_used", "A task was already created from this chat.")
+    draft = scope.load_draft(sc.draft)
+    task = await create_task(s, settings, user, repo_name=sc.repo, base_branch=sc.base_branch,
+                             title=title if title is not None else draft["title"],
+                             prompt=prompt if prompt is not None else draft["task_text"])
+    sc.task_id = task.id
+    sc.status = ScopeStatus.CLOSED
+    sc.updated_at = repo.now()
+    return task

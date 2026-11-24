@@ -11,6 +11,10 @@ case "$prompt" in
     case "${FAKE_T2T:-epic}" in
       epic)      echo "e2e-x1" > /tmp/fake-epic; result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
       questions) result $'The request is unclear.\nTASKPOD_QUESTIONS ["Which PDF?","Which date format?"]' ;;
+      options)   q='[{"id":"maps-app","question":"Which maps app should `mapsUrl` open?","options":[{"label":"Google Maps","recommended":true},{"label":"Apple Maps"}]},"Anything else?"]'
+                 result "Two decisions are open.
+\`TASKPOD_QUESTIONS $q\`" ;;
+      empty)     result $'Unclear.\nTASKPOD_QUESTIONS []' ;;
       long)      q="$(jq -cn '[range(0;60) | "Question \(.): " + ("x" * 100)]')"
                  result "Unclear.
 TASKPOD_QUESTIONS $q" ;;

@@ -1,40 +1,116 @@
 {% extends "base.html" %}
+{% import "_macros.html" as m %}
 {% block title %}{{ task.title }} · Taskpod{% endblock %}
-{% block main %}
-<section class="card">
-  <h1>{% if task.ticket_key %}{{ task.ticket_key }}: {% endif %}{{ task.title }}</h1>
-  <dl class="facts">
-    <dt>Status</dt><dd><span class="status s-{{ task.status }}" id="task-status">{{ task.status }}</span>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %}</dd>
-    <dt>Repository</dt><dd>{{ task.repo }} · {{ task.base_branch }} → <code>{{ task.work_branch }}</code></dd>
-    <dt>Pipeline</dt><dd>{{ task.pipeline }}{% if task.attempt > 1 %} · attempt {{ task.attempt }}{% endif %}</dd>
-    <dt>Isolation</dt><dd>{{ task.isolation or "not started" }}</dd>
-    {% if task.pr_url %}<dt>Pull request</dt><dd><a href="{{ task.pr_url }}" id="pr-link">{{ task.pr_url }}</a></dd>{% endif %}
-  </dl>
+{% block wide %}
+<div class="run-head">
+  <div class="run-head-inner">
+    <nav aria-label="Breadcrumb" class="crumbs"><a href="/">Tasks</a> / {{ task.repo }}</nav>
+    <div class="run-title">
+      <span class="task-icon s-{{ task.status }}" id="task-icon">{{ m.task_icon(task.status, 26) }}</span>
+      <h1>{% if task.ticket_key %}{{ task.ticket_key }}: {% endif %}{{ task.title }}</h1>
+      {% if cancellable %}
+      <form method="post" action="/tasks/{{ task.id }}/cancel">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary danger-text" id="cancel">Cancel task</button>
+      </form>
+      {% endif %}
+    </div>
+    <p class="run-facts">
+      <span><strong class="s-text s-{{ task.status }}" id="task-status" data-status="{{ task.status }}">{{ m.STATUS_TEXT.get(task.status, task.status) }}</strong>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
+      <span>{{ task.base_branch }} → <code>{{ task.work_branch }}</code></span>
+      <span>{{ task.pipeline }} pipeline</span>
+      <span>{{ task.isolation or "not started" }}{% if task.isolation %} sandbox{% endif %}</span>
+      {% if task.pr_url %}<span><a href="{{ task.pr_url }}" id="pr-link">Pull request {{ '#' ~ task.pr_url.rsplit('/', 1)[1] }}</a></span>{% endif %}
+    </p>
+  </div>
+</div>
+<main class="run">
   {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
-  {% if task.failure_detail %}<p class="error">{{ task.failure_detail }}</p>{% endif %}
-  {% if task.summary %}<h2>Summary</h2><div class="summary">{{ task.summary }}</div>{% endif %}
-  {% if cancellable %}
-  <form method="post" action="/tasks/{{ task.id }}/cancel">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="danger" id="cancel">Cancel task</button>
-  </form>
-  {% endif %}
-</section>
-{% if questions is not none %}
-<section class="card">
-  <h2>Questions</h2>
-  <ol>{% for q in questions %}<li>{{ q }}</li>{% endfor %}</ol>
+  {% if task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
+  {% if task.summary %}<section class="card"><h2>Summary</h2><div class="summary">{{ task.summary }}</div></section>{% endif %}
+{% if questions %}
+<section class="card questions" aria-labelledby="questions-title">
+  <h2 id="questions-title">Planning needs {{ questions|length }} decision{{ "s" if questions|length != 1 }}</h2>
+  <p class="muted">The planner stopped before creating tasks. No sandbox runs while it waits for you.</p>
   {% if task.user_id == user.id %}
-  <form method="post" action="/tasks/{{ task.id }}/answer">
+  <form method="post" action="/tasks/{{ task.id }}/answer" id="answer-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>Your answers <textarea name="answers" rows="6" required></textarea></label>
-    <button type="submit">Answer and run again</button>
+    <div class="q-progress" hidden>
+      <span class="q-step-label" aria-live="polite"></span>
+      <span class="q-dots" aria-hidden="true">{% for q in questions %}<span></span>{% endfor %}<span></span></span>
+      {% if questions|selectattr("has_recommended")|list %}<button type="button" class="secondary q-accept">Use all recommended</button>{% endif %}
+    </div>
+    {% for q in questions %}
+    <fieldset class="question" data-qid="{{ q.id }}">
+      <legend><span class="q-num">{{ loop.index }}.</span> {{ q.question }}</legend>
+      {% if q.context %}<p class="muted q-context">{{ q.context }}</p>{% endif %}
+      {% for o in q.options %}
+      <label class="option">
+        <input type="radio" name="choice-{{ q.id }}" value="{{ loop.index0 }}" required{% if o.recommended %} data-recommended{% endif %}>
+        <span class="option-body">
+          <span class="option-label">{{ o.label }}{% if o.recommended %} <span class="rec">Recommended</span>{% endif %}</span>
+          {% if o.detail %}<span class="option-detail">{{ o.detail }}</span>{% endif %}
+        </span>
+      </label>
+      {% endfor %}
+      {% if q.options %}
+      <label class="option other">
+        <input type="radio" name="choice-{{ q.id }}" value="other" required>
+        <span class="option-body"><span class="option-label">Something else…</span><span class="option-detail">Write your own answer below.</span></span>
+      </label>
+      <label class="note">Your own answer, or a note to the chosen option <span class="muted">(needed for “Something else”)</span>
+        <textarea name="note-{{ q.id }}" rows="3" maxlength="5000"></textarea></label>
+      {% else %}
+      <label class="note">Your answer <textarea name="note-{{ q.id }}" rows="3" maxlength="5000" required></textarea></label>
+      {% endif %}
+    </fieldset>
+    {% endfor %}
+    <div class="q-review" hidden>
+      <h3>Ready to run again</h3>
+      <p class="muted">Attempt {{ task.attempt + 1 }} starts with your prompt plus these decisions.</p>
+      <ol class="q-summary"></ol>
+    </div>
+    <div class="q-nav">
+      <button type="button" class="secondary q-back" hidden>Back</button>
+      <span class="spacer"></span>
+      <button type="button" class="q-next" hidden>Next question</button>
+      <button type="submit" class="q-submit">Answer and run again</button>
+    </div>
   </form>
+  {% else %}
+  <ol>{% for q in questions %}<li>{{ q.question }}</li>{% endfor %}</ol>
   {% endif %}
 </section>
 {% endif %}
-<section class="card">
-  <h2>Log</h2>
-  <pre class="log" id="log" data-task="{{ task.id }}" data-live="{{ 'yes' if live else 'no' }}"></pre>
-</section>
+  <div class="run-body">
+    <aside class="run-side" aria-label="Run navigation">
+      <h2 class="side-title">Attempts</h2>
+      <ol class="attempts" id="attempts"><li class="muted">Attempt {{ task.attempt }}</li></ol>
+      <h2 class="side-title">This task</h2>
+      <ul class="side-links">
+        <li><a href="#prompt">Prompt</a></li>
+        <li><a href="/tasks/{{ task.id }}/log.txt">Raw log</a></li>
+      </ul>
+    </aside>
+    <section class="steps-card" aria-labelledby="steps-title" id="steps"
+             data-task="{{ task.id }}" data-live="{{ 'yes' if live else 'no' }}" data-pipeline="{{ task.pipeline }}"
+             data-status="{{ task.status }}" data-steps='{{ steps|tojson }}'>
+      <div class="steps-head">
+        <h2 id="steps-title"><span id="attempt-title">{{ task.pipeline }} · attempt {{ task.attempt }}</span></h2>
+        <label class="search"><span class="sr-only">Search logs</span><input type="search" id="log-search" placeholder="Search logs"></label>
+        <button type="button" class="secondary" id="expand-all">Expand all</button>
+      </div>
+      <ol class="step-list" id="step-list"></ol>
+      <noscript><p class="steps-foot">The step view needs JavaScript. <a href="/tasks/{{ task.id }}/log.txt">Open the raw log</a>.</p></noscript>
+      <p class="steps-foot muted">Open a step to see its log, or <a href="/tasks/{{ task.id }}/log.txt" download>download the raw log</a>.</p>
+    </section>
+  </div>
+  <details class="card prompt" id="prompt">
+    <summary>Prompt</summary>
+    <pre class="summary">{{ task.prompt }}</pre>
+  </details>
+</main>
+{% for kind in ("done", "failed", "running", "queued", "needs_input", "cancelled", "skipped") %}
+<template id="icon-{{ kind }}">{{ m.icon(kind, 18) }}</template>
+{% endfor %}
 {% endblock %}

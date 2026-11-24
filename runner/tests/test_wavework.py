@@ -90,6 +90,16 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
 
 
 @needs_image
+def test_steps_are_announced_in_order(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox)
+    assert result["result"] == "ok", proc.stdout
+    steps = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
+    assert [line.split()[1] for line in steps] == ["clone", "beads", "plan", "implement", "push"]
+    assert "TASKPOD_STEP implement Implement e2e-x1 with next-task (opus)" in steps
+
+
+@needs_image
 def test_missing_wavework_setup_fails_before_any_model_call(sandbox):
     proc, result = run(sandbox)
     assert result["result"] == "pipeline_not_installed", proc.stdout
@@ -116,6 +126,35 @@ def test_questions_end_in_needs_input(sandbox):
     assert len(claude_calls(sandbox)) == 1  # next-task never ran
     assert "bd dolt push" not in bd_calls(sandbox)
     assert remote_branches(sandbox) == ["main"]
+
+
+@needs_image
+def test_questions_with_options_pass_through(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="options")
+    assert result == {"result": "needs_input"}
+    line = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")][-1]
+    questions = json.loads(line.removeprefix("TASKPOD_QUESTIONS "))
+    assert questions[0]["id"] == "maps-app"
+    assert questions[0]["question"] == "Which maps app should `mapsUrl` open?"  # inner backticks kept
+    assert questions[0]["options"][0] == {"label": "Google Maps", "recommended": True}
+    assert questions[1] == "Anything else?"
+
+
+@needs_image
+def test_text_to_task_is_told_to_ask_with_options(sandbox):
+    install_wavework(sandbox)
+    run(sandbox, t2t="options")
+    prompt = claude_calls(sandbox)[0][claude_calls(sandbox)[0].index("-p") + 1]
+    assert "TASKPOD_QUESTIONS <JSON array>" in prompt and '"recommended": true' in prompt
+
+
+@needs_image
+def test_empty_question_list_is_error(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, t2t="empty")
+    assert result["result"] == "error"
+    assert "unreadable format" in result["summary"]
 
 
 @needs_image

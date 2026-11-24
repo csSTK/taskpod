@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -36,8 +37,30 @@ class TaskBody(Strict):
     base_branch: str | None = Field(default=None, max_length=200)
 
 
+class AnswerItem(Strict):
+    id: str = Field(max_length=40)
+    choice: str | None = Field(default=None, max_length=300)
+    note: str = Field(default="", max_length=5000)
+
+
 class AnswerBody(Strict):
-    answers: str = Field(max_length=50_000)
+    # Plain text, or one item per question of `question_items` (BUILD_SPEC 10.5).
+    answers: Annotated[str, Field(max_length=50_000)] | Annotated[list[AnswerItem], Field(max_length=20)]
+
+
+class ScopeBody(Strict):
+    repo: str = Field(max_length=200)
+    message: str = Field(max_length=10_000)
+    base_branch: str | None = Field(default=None, max_length=200)
+
+
+class MessageBody(Strict):
+    message: str = Field(max_length=10_000)
+
+
+class ScopeTaskBody(Strict):
+    title: str | None = Field(default=None, max_length=300)
+    prompt: str | None = Field(default=None, max_length=100_000)
 
 
 class LoginBody(Strict):
@@ -168,7 +191,51 @@ async def cancel_task(request: Request, task_id: str):
 async def answer_task(request: Request, task_id: str, body: AnswerBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        return service.task_json(await service.answer_task(s, user, task_id, body.answers))
+        answers = body.answers if isinstance(body.answers, str) else [a.model_dump() for a in body.answers]
+        return service.task_json(await service.answer_task(s, user, task_id, answers))
+
+
+# Scoping chats (BUILD_SPEC 15.1)
+
+@router.get("/api/scopes")
+async def list_scopes(request: Request):
+    async with _db(request) as s:
+        user = await _user(request, s)
+        return {"scopes": [service.scope_json(sc, []) for sc in await service.list_scopes(s, user)]}
+
+
+@router.post("/api/scopes", status_code=201)
+async def create_scope(request: Request, body: ScopeBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        sc = await service.create_scope(s, request.app.state.settings, user, repo_name=body.repo,
+                                        message=body.message, base_branch=body.base_branch)
+        return service.scope_json(sc, await service.scope_messages(s, sc))
+
+
+@router.get("/api/scopes/{scope_id}")
+async def get_scope(request: Request, scope_id: str):
+    async with _db(request) as s:
+        user = await _user(request, s)
+        sc = await service.get_scope(s, user, scope_id)
+        return service.scope_json(sc, await service.scope_messages(s, sc))
+
+
+@router.post("/api/scopes/{scope_id}/messages")
+async def scope_message(request: Request, scope_id: str, body: MessageBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        sc = await service.add_scope_message(s, user, scope_id, body.message)
+        return service.scope_json(sc, await service.scope_messages(s, sc))
+
+
+@router.post("/api/scopes/{scope_id}/task", status_code=201)
+async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        task = await service.task_from_scope(s, request.app.state.settings, user, scope_id,
+                                             title=body.title, prompt=body.prompt)
+        return service.task_json(task)
 
 
 @router.get("/api/tasks/{task_id}/events")

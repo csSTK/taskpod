@@ -208,7 +208,7 @@ Postgres. All timestamps are UTC.
 | `work_branch` | text | `claude/<ticket_key>-<short id>`, or `claude/task-<short id>` without a ticket key. Always unique per task |
 | `pipeline` | text | `plain` or `wavework`, fixed when the task is created |
 | `questions` | text, null | Latest round of questions from the pipeline; all rounds are in `task_events` |
-| `answers` | text, null | Latest round of answers; all rounds are in `task_events` |
+| `answers` | text, null | Latest round of answers: JSON, one `{id, choice, note}` per question, or plain text; all rounds are in `task_events` |
 | `status` | text | see section 9 |
 | `failure_reason` | text, null | machine-readable code |
 | `failure_detail` | text, null | human-readable |
@@ -253,7 +253,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/tasks/{id}` | Task detail |
 | `GET /api/tasks/{id}/events` | Server-sent events stream of log lines |
 | `POST /api/tasks/{id}/cancel` | Cancel a `queued`, `starting`, `running` or `needs_input` task |
-| `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": "..."}`. Requeues the task |
+| `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": [{"id": "...", "choice": "<option label>", "note": "..."}]}`, one item per entry of the task's `question_items` (section 10.5), or plain text `{"answers": "..."}`. Requeues the task |
 | `GET /api/admin/preflight` | Latest preflight report (admin) |
 
 `POST /api/tasks` body:
@@ -440,7 +440,7 @@ Preconditions, checked by the entrypoint before any model call: the repo contain
 
 Steps:
 
-1. Run the `text-to-task` skill headless with the prompt to create an epic with child beads. The wrapper instructs it not to wait for answers: if the request is too vague, it must output its clarifying questions and stop. The entrypoint then prints one marker line to stdout, `TASKPOD_QUESTIONS <json array of strings>`, and exits with result `needs_input`. The termination message carries only the result code, because questions can exceed its 4096-byte limit. The orchestrator reads the marker line from the pod log and stores the questions.
+1. Run the `text-to-task` skill headless with the prompt to create an epic with child beads. The wrapper instructs it not to wait for answers: if the request is too vague, it must output its clarifying questions and stop. The entrypoint then prints one marker line to stdout, `TASKPOD_QUESTIONS <json array>`, and exits with result `needs_input`. Each element is one decision: `{"id": "short-slug", "question": "...", "context": "...", "options": [{"label": "...", "detail": "...", "recommended": true}]}`, with 2 to 4 options and at most one recommended; an empty `options` list means a free-text answer. Plain strings (older runner images) are accepted as free-text questions. The task page shows the options one question at a time, with a "Something else" own answer for every question, and stores one answer per question id. On requeue, each round is added to the prompt as "question → chosen option (+ note)". The termination message carries only the result code, because questions can exceed its 4096-byte limit. The orchestrator reads the marker line from the pod log and stores the questions.
 2. Run the `next-task` skill for the created epic.
 3. If the run produced no commits, exit with `no_changes`, as `plain` does. Otherwise verify that all new commits are on `TASKPOD_WORK_BRANCH` and pushed. Write the termination message with the last commit and the run summary.
 
@@ -464,6 +464,16 @@ Rules specific to this pipeline:
 - The task page shows the pipeline name on each task. Showing wavework's wave and sub-agent data there is a later feature.
 
 ---
+
+### 10.6 Steps on the task page
+
+The task page shows each attempt as a list of steps with their own status, duration and log, like a CI run. Logs start collapsed; the running step, and the step a run stopped at, are open.
+
+- The runner prints one line `TASKPOD_STEP <id> <title>` when a step starts. `plain`: `clone`, `claude`, `push`. `wavework`: `clone`, `beads`, `plan`, `implement`, `push`.
+- The worker adds `TASKPOD_STEP pr Open pull request` as an orchestrator event when the runner finished with `ok`.
+- These lines are stored as ordinary events. The page groups the event stream itself: `starting attempt N` opens an attempt with a `setup` step, each marker opens a step, and every other line belongs to the step before it. A `questions` event ends the attempt at its current step. The task's status decides how the latest step ends.
+- Steps not reached yet are listed from the pipeline's known steps, greyed out.
+- `GET /tasks/{id}/log.txt` returns the whole log as plain text, for download and for browsers without JavaScript.
 
 ## 11. Token vault
 
@@ -530,6 +540,18 @@ Server-rendered. Pages:
 6. **Admin**: users, all tasks, preflight report.
 
 There is no control to choose another user for a task.
+
+### 15.1 Scoping chats
+
+A user can talk the next task through with an agent before the task exists (page **Scope**). The agent reads the repository and keeps a task draft up to date: title, scope, out of scope, decisions, open questions and the full task text. **Create task** turns the draft (optionally edited) into a normal task and closes the chat. The aim is a task text complete enough that the run does not stop with questions.
+
+- **One Job per agent turn.** Sending a message queues a turn. The worker runs it like a task with pipeline `scope`: Job `taskpod-scope-<id>-<turn>`, the submitter's Claude token, the plain runner image, the same isolation, egress proxy and Pod Security settings, `activeDeadlineSeconds` = `TASKPOD_SCOPE_TIMEOUT_SECONDS` (900) and `--max-turns` = `TASKPOD_SCOPE_MAX_TURNS` (40). The Job and its Secret are deleted when the turn ends.
+- **Read-only.** The Git token is an installation token with `contents: read` only. The runner clones the base branch, disables the edit tools (`Edit`, `Write`, `NotebookEdit`, `AskUserQuestion`) and never pushes.
+- **Stateless sandbox.** Each turn's prompt holds the instructions, the whole conversation and the current draft. The agent ends its final message with one line `TASKPOD_SCOPE {"reply", "options", "draft"}`, which the runner prints and the worker reads from the pod log. Without a readable marker, the final message becomes the reply and the draft stays as it was.
+- **Limits.** One running turn per user (`scope_max_parallel_per_user`, 1); further turns wait as `queued`. A failed turn (timeout, rejected token, plan limit, clone failure) becomes an error message in the chat; the user can send again.
+- **Privacy.** A chat is visible only to its user, admins included.
+- **Data.** Tables `scope_sessions` (repo, base branch, status `queued|running|idle|closed`, turn, job name, draft JSON, created task) and `scope_messages` (role `user|agent|error`, text, options JSON, the agent's tool lines JSON).
+- **API.** `GET/POST /api/scopes`, `GET /api/scopes/{id}`, `POST /api/scopes/{id}/messages` (`{"message"}`), `POST /api/scopes/{id}/task` (optional `{"title", "prompt"}`).
 
 ---
 

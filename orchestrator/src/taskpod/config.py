@@ -77,6 +77,9 @@ class Settings:
     runtime_class: str = "auto"
     task_timeout_seconds: int = 3600
     wavework_timeout_seconds: int = 3600
+    scope_timeout_seconds: int = 900
+    scope_max_turns: int = 40
+    scope_max_parallel_per_user: int = 1
     max_turns: int = 80
     max_parallel_per_user: int = 2
     wavework_max_parallel_per_user: int = 1
@@ -158,6 +161,8 @@ class Settings:
             runtime_class=runtime_class,
             task_timeout_seconds=_int(env, "TASKPOD_TASK_TIMEOUT_SECONDS", 3600),
             wavework_timeout_seconds=_int(env, "TASKPOD_WAVEWORK_TIMEOUT_SECONDS", 3600),
+            scope_timeout_seconds=_int(env, "TASKPOD_SCOPE_TIMEOUT_SECONDS", 900),
+            scope_max_turns=_int(env, "TASKPOD_SCOPE_MAX_TURNS", 40),
             max_turns=_int(env, "TASKPOD_MAX_TURNS", 80),
             max_parallel_per_user=_int(env, "TASKPOD_MAX_PARALLEL_PER_USER", 2),
             wavework_max_parallel_per_user=_int(env, "TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER", 1),
@@ -195,6 +200,8 @@ class Settings:
         return self.repo_pipelines.get(repo, self.pipeline_default)
 
     def timeout_for(self, pipeline: str) -> int:
+        if pipeline == "scope":
+            return self.scope_timeout_seconds
         return self.wavework_timeout_seconds if pipeline == "wavework" else self.task_timeout_seconds
 
     def require_web(self) -> None:

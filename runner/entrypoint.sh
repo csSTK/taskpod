@@ -17,9 +17,13 @@ LIB_DIR="${TASKPOD_LIB_DIR:-/usr/local/lib/taskpod}"
 REMOTE_URL="${TASKPOD_GIT_REMOTE_URL:-https://${TASKPOD_GIT_HOST:-}/${TASKPOD_REPO:-}.git}"
 PIPELINE="${TASKPOD_PIPELINE:-plain}"
 MAX_TURNS="${TASKPOD_MAX_TURNS:-80}"
+CLAUDE_EXIT_GRACE="${TASKPOD_CLAUDE_EXIT_GRACE:-60}"  # seconds of quiet after the result event
 MAX_MESSAGE_BYTES=4000  # Kubernetes keeps at most 4096 bytes
 
 log() { echo "[taskpod] $*"; }
+# step <id> <title>: starts a step on the task page (BUILD_SPEC 10.6). The orchestrator stores the
+# line like any other; the page groups the log lines after it under this step.
+step() { echo "TASKPOD_STEP $1 $2"; }
 
 # Writes the termination message and exits. Truncates the summary by bytes until it fits.
 finish() {
@@ -58,18 +62,59 @@ clone_into() {
   git clone --quiet "$@" "$dir" 2>&1
 }
 
+# has_result <log file>: true once the session has written its final `result` event.
+has_result() {
+  grep -q '"type":"result"' "$1" 2>/dev/null \
+    && jq -R -e -n '[inputs | fromjson? | select(type == "object" and .type == "result")] | length > 0' \
+         < "$1" > /dev/null 2>&1
+}
+
 # run_claude <log file> <prompt> [extra claude flags...]
 # Runs one headless session. The full stream-json goes to the log file, readable lines to stdout.
+#
+# The session is over once Claude Code writes its `result` event, but the process does not
+# always exit then: a pending ScheduleWakeup or a background shell it started can keep it (or
+# a child holding its stdout) alive until the Job deadline. So claude runs in its own process
+# group; once a result is written and the log stays quiet for CLAUDE_EXIT_GRACE seconds, the
+# whole group is stopped. Leftover background processes are stopped in any case.
 run_claude() {
-  local logfile="$1" prompt="$2"
+  local logfile="$1" prompt="$2" pid follower size last_size=-1 quiet_since=$SECONDS result_seen=""
   shift 2
-  claude -p "$prompt" \
+  : > "$logfile"
+  # Without job control a background child is not a group leader, so setsid execs claude in
+  # place: $pid is claude, and also its process group id.
+  setsid claude -p "$prompt" \
     --output-format stream-json --verbose \
     --max-turns "$MAX_TURNS" \
     --dangerously-skip-permissions \
     "$@" \
-    < /dev/null 2> "$logfile.stderr" \
-    | tee "$logfile" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" || true
+    < /dev/null > "$logfile" 2> "$logfile.stderr" &
+  pid=$!
+  tail -n +1 -f --pid="$pid" "$logfile" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" &
+  follower=$!
+
+  while kill -0 "$pid" 2>/dev/null; do
+    size="$(stat -c %s "$logfile" 2>/dev/null || echo 0)"
+    if [ "$size" != "$last_size" ]; then
+      last_size="$size"
+      quiet_since=$SECONDS
+      [ -n "$result_seen" ] || ! has_result "$logfile" || result_seen=1
+    elif [ -n "$result_seen" ] && [ $((SECONDS - quiet_since)) -ge "$CLAUDE_EXIT_GRACE" ]; then
+      log "claude did not exit ${CLAUDE_EXIT_GRACE}s after its result; stopping it"
+      break
+    fi
+    sleep 1
+  done
+
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do
+    kill -0 -- "-$pid" 2>/dev/null || break
+    sleep 1
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  wait "$follower" 2>/dev/null || true
+  return 0
 }
 
 # classify <log file>: sets CODE and SUMMARY from the session's final events (result.jq).
@@ -136,7 +181,30 @@ start_postgres() {
     tail -n 5 "$data/initdb.log" "$data/server.log" 2>/dev/null | sed 's/^/[taskpod]   /' || true
   fi
 }
-start_postgres
+# ---- scope pipeline: one agent turn of a scoping chat (BUILD_SPEC 15.1) ----
+# Read-only: the Git token can only read, the edit tools are disabled and nothing is pushed.
+# The prompt file holds the whole conversation; the agent ends with a TASKPOD_SCOPE line,
+# which the orchestrator reads from the pod log.
+run_scope() {
+  local marker
+  step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
+  log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH}) to scope a task"
+  if ! retry clone_into "$REPO_DIR" --depth 50 --single-branch --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
+    finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
+  fi
+  cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
+  step answer "Answer"
+  run_claude "$WORKDIR/scope.jsonl" "$(cat "$PROMPT_FILE")" \
+    --disallowedTools "Edit,Write,NotebookEdit,AskUserQuestion"
+  classify "$WORKDIR/scope.jsonl"
+  [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+  marker="$(printf '%s\n' "$SUMMARY" | grep -E '^`?TASKPOD_SCOPE ' | tail -n 1 | sed -e 's/^`//' -e 's/`[[:space:]]*$//' || true)"
+  [ -z "$marker" ] || echo "$marker"
+  finish ok "" "$SUMMARY"
+}
+
+# Scoping is read-only and runs no tests, so it gets no database.
+[ "$PIPELINE" = scope ] || start_postgres
 
 case "$PIPELINE" in
   plain) ;;
@@ -145,12 +213,14 @@ case "$PIPELINE" in
     . "$LIB_DIR/wavework.sh"
     run_wavework
     ;;  # run_wavework always finishes
+  scope) run_scope ;;  # run_scope always finishes
   *) finish error "" "Unknown pipeline: $PIPELINE" ;;
 esac
 
 # ---- plain pipeline ----
 
 # 2. Clone and create the work branch.
+step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
 log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
 if ! retry clone_into "$REPO_DIR" --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
   finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
@@ -178,12 +248,14 @@ EOF
   cat "$PROMPT_FILE"
 )"
 
+step claude "Run Claude Code"
 log "running claude (max turns ${MAX_TURNS})"
 CLAUDE_LOG="$WORKDIR/claude.jsonl"
 run_claude "$CLAUDE_LOG" "$TASK_PROMPT"
 classify "$CLAUDE_LOG"
 [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
 
+step push "Commit and push ${TASKPOD_WORK_BRANCH}"
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.
 git add -A
 if git diff --cached --quiet && [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then

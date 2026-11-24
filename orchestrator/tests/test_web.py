@@ -340,7 +340,109 @@ async def test_answer_via_api(web, cluster, git):
     assert r.json()["status"] == "queued" and r.json()["attempt"] == 2
 
 
+QUESTIONS = [{"id": "fmt", "question": "Which date format?", "context": "The PDF shows dates.",
+              "options": [{"label": "ISO 8601", "detail": "2026-11-23", "recommended": True},
+                          {"label": "German", "detail": "23.11.2026"}]},
+             {"id": "where", "question": "Where else?", "options": []}]
+
+
+async def _needs_input(app, task_id):
+    async with app.state.sessions() as s, s.begin():
+        t = await s.get(Task, uuid.UUID(task_id))
+        t.status, t.questions = "needs_input", json.dumps(QUESTIONS)
+
+
+async def test_structured_questions_on_the_page_and_via_api(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    await _needs_input(app, task["id"])
+
+    page = (await c.get(f"/tasks/{task['id']}")).text
+    assert 'name="choice-fmt" value="0" required data-recommended' in page
+    assert "Recommended" in page and "23.11.2026" in page and "Something else" in page
+    assert 'name="note-where" rows="3" maxlength="5000" required' in page  # free-text question
+    assert "Use all recommended" in page
+
+    items = (await c.get(f"/api/tasks/{task['id']}")).json()["question_items"]
+    assert [q["id"] for q in items] == ["fmt", "where"] and items[0]["options"][0]["recommended"] is True
+
+    r = await c.post(f"/api/tasks/{task['id']}/answer", headers=csrf(c),
+                     json={"answers": [{"id": "fmt", "choice": "Klingon"}, {"id": "where", "note": "x"}]})
+    assert r.status_code == 422 and r.json()["code"] == "invalid_answers"
+    r = await c.post(f"/api/tasks/{task['id']}/answer", headers=csrf(c),
+                     json={"answers": [{"id": "fmt", "choice": "ISO 8601"}, {"id": "where", "note": "The mail too."}]})
+    assert r.json()["status"] == "queued"
+    async with app.state.sessions() as s:
+        stored = json.loads((await s.get(Task, uuid.UUID(task["id"]))).answers)
+    assert stored == [{"id": "fmt", "choice": "ISO 8601", "note": ""},
+                      {"id": "where", "choice": None, "note": "The mail too."}]
+
+
+async def test_structured_answers_from_the_form(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    await _needs_input(app, task["id"])
+    form = {"csrf_token": c.csrf, "choice-fmt": "other", "note-fmt": "US style", "note-where": "Nowhere."}
+    r = await c.post(f"/tasks/{task['id']}/answer", data=form)
+    assert r.status_code == 303
+    async with app.state.sessions() as s:
+        t = await s.get(Task, uuid.UUID(task["id"]))
+    assert t.status == "queued"
+    assert json.loads(t.answers)[0] == {"id": "fmt", "choice": None, "note": "US style"}
+
+
+async def test_form_rejects_other_without_own_answer(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    await _needs_input(app, task["id"])
+    r = await c.post(f"/tasks/{task['id']}/answer",
+                     data={"csrf_token": c.csrf, "choice-fmt": "other", "note-fmt": "", "note-where": "x"})
+    assert r.status_code == 422 and "needs an option or your own answer" in r.text
+    async with app.state.sessions() as s:
+        assert (await s.get(Task, uuid.UUID(task["id"]))).status == "needs_input"
+
+
 # M2 test 7 (stream): live log lines arrive over SSE
+
+async def test_task_list_filters(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    first = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    await c.post("/api/tasks", json={**TASK, "title": "Second task"}, headers=csrf(c))
+    async with app.state.sessions() as s, s.begin():
+        (await s.get(Task, uuid.UUID(first["id"]))).status = "failed"
+    page = (await c.get("/")).text
+    assert "All <span class=\"count\">2</span>" in page and "Failed or cancelled <span class=\"count\">1</span>" in page
+    failed = (await c.get("/?status=failed")).text
+    assert "Fix date format" in failed and "Second task" not in failed
+    assert 'hx-get="/?status=failed"' in failed  # the list keeps its filter while it refreshes
+    queued = (await c.get("/?status=active")).text
+    assert "Second task" in queued and "Fix date format" not in queued
+    assert "Second task" in (await c.get("/?status=nonsense")).text  # unknown filter shows all
+
+
+async def test_task_page_steps_and_raw_log(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    task = (await c.post("/api/tasks", json={**TASK, "repo": "acme/shop"}, headers=csrf(c))).json()
+    page = (await c.get(f"/tasks/{task['id']}")).text
+    assert 'id="step-list"' in page and '"id": "claude"' in page and '"title": "Open pull request"' in page
+    assert '<template id="icon-running">' in page
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    await worker.tick()
+    job = f"taskpod-task-{uuid.UUID(task['id']).hex[:8]}-1"
+    cluster.start_pod(job)
+    cluster.log(job, "TASKPOD_STEP clone Clone acme/shop (main)")
+    await worker.tick()
+    r = await c.get(f"/tasks/{task['id']}/log.txt")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    assert "[orchestrator] starting attempt 1" in r.text and "[runner] TASKPOD_STEP clone Clone acme/shop" in r.text
+    other = await client("bob", token=True)
+    assert (await other.get(f"/tasks/{task['id']}/log.txt")).status_code == 404
+
 
 async def test_live_log_stream(web, cluster, git):
     client, app, settings = web

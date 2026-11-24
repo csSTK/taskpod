@@ -43,6 +43,57 @@ cause this incident.
 - **Postgres resources** (`postgres.resources`): requests 100m CPU / 256Mi, limit 1Gi memory.
   Without them the pod was BestEffort and the first to be killed under node memory pressure.
 
+## After release: scoping chats
+
+- **A Job per turn instead of a long-lived pod** (BUILD_SPEC 15.1). A pod that waits for the
+  next message would need a channel from the orchestrator into the sandbox, which the network
+  policy rules out on purpose, and it would hold a sandbox slot while the user thinks. A turn
+  costs a clone and a cold start (about 10 to 30 s before the model starts), which is fine for a
+  chat where the agent reads code anyway.
+- **The whole conversation in every prompt, no session resume.** Resuming a Claude Code session
+  would mean carrying its session files between pods. Re-sending the conversation and the draft
+  keeps the sandbox stateless; the agent re-reads the files it needs. Chats are short, so the
+  prompt stays small.
+- **Read-only Git token** (`contents: read`), the edit tools disabled, and no push step. The
+  agent can still run shell commands to read code; anything it changes stays in the pod.
+- **Plain runner image** for every repository: scoping only reads, so it doesn't need
+  wavework's Node and beads. Beads data isn't bootstrapped in the scope pod.
+- **Private chats.** Admins see all tasks but not other users' chats: a chat is a draft, not
+  work submitted to the team.
+- **One running turn per user.** A turn is short; this keeps a user's chats from taking more
+  than one sandbox at a time, on top of their task slots.
+
+## After release: CI-style task page
+
+- **Steps are log lines, not a column.** Runner and worker print `TASKPOD_STEP <id> <title>`
+  markers (BUILD_SPEC 10.6) and the page groups the existing event stream on the client. No
+  migration, old task logs still display (as one "Set up sandbox" step), and the SSE stream
+  stays the single live source.
+- **Raw log.** `GET /tasks/{id}/log.txt` serves the full log as text; it is the fallback without
+  JavaScript and the download link on the page.
+- **Task list filters** (`/?status=active|needs_input|done|failed`) are computed from the
+  visible tasks; the 5 s refresh keeps the filter.
+- **No web fonts.** The new look uses the system font stack, so the page loads nothing from
+  outside the cluster.
+
+## After release: structured questions
+
+- **Questions carry options** (BUILD_SPEC 10.5). The free-text box let answers drift from their
+  questions: the first real round came back as `1. a / 2. a / 3. a / 3. a` for four questions.
+  The wrapper prompt for `text-to-task` now asks for question objects with labelled options and
+  one recommended option, and answers are stored per question id. Taskpod owns this format
+  because the unattended wrapper prompt lives in `runner/wavework.sh`, not in wavework.
+- **Lenient parsing.** The orchestrator normalizes whatever the planner sends instead of
+  failing the task: plain strings become free-text questions, duplicate ids get positional
+  ones, more than one recommended option keeps only the first, and at most 20 questions with
+  8 options each are kept.
+- **Marker backticks.** The runner used to delete every backtick on the marker line, which
+  mangled question text that names code. It now strips only the backticks around the line.
+- **Old answers keep working.** Plain-text answers (API, `taskpod answer`, tasks that were
+  waiting during the upgrade) are stored and added to the prompt as before.
+- **No-JS form.** The task page posts one `choice-<id>` and `note-<id>` field per question and
+  works without JavaScript; `app.js` turns it into one question at a time with a review step.
+
 ## Release
 
 - **Images and chart on GHCR** (decided with the project owner, §20 item 6). Pushing a tag

@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,24 @@ def test_change_is_committed_and_pushed_to_work_branch_only(sandbox):
     assert "[taskpod] cloning acme/shop (main)" in proc.stdout
     assert "claude: session started" in proc.stdout
     assert '{"type"' not in proc.stdout
+    # Step markers for the task page (BUILD_SPEC 10.6), in order
+    steps = [line.split()[1] for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
+    assert steps == ["clone", "claude", "push"]
+
+
+@needs_image
+def test_scope_turn_reads_and_answers_but_never_pushes(sandbox):
+    proc, result = run_entrypoint(sandbox, "scope", extra_env={"TASKPOD_PIPELINE": "scope"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert result["result"] == "ok" and "commit" not in result
+    line = [x for x in proc.stdout.splitlines() if x.startswith("TASKPOD_SCOPE ")][-1]
+    assert json.loads(line.removeprefix("TASKPOD_SCOPE "))["reply"] == "Which `README` section?"
+    assert remote_branches(sandbox) == ["main"]  # the stray edit went nowhere
+    args = (sandbox / "out" / "claude-args").read_text().split("\0")
+    assert args[args.index("--disallowedTools") + 1] == "Edit,Write,NotebookEdit,AskUserQuestion"
+    assert args[args.index("-p") + 1] == "Add the line 'hello' to README.md"  # the prompt as is, no task wrapper
+    steps = [x.split()[1] for x in proc.stdout.splitlines() if x.startswith("TASKPOD_STEP ")]
+    assert steps == ["clone", "answer"]
 
 
 @needs_image
@@ -243,6 +262,26 @@ def test_push_failed(sandbox):
     _, result = run_entrypoint(sandbox, "edit")
     assert result["result"] == "push_failed"
     assert result["commit"]
+
+
+@needs_image
+@pytest.mark.parametrize("mode", ["hang", "orphan"])
+def test_session_that_does_not_exit_after_its_result_is_stopped(sandbox, mode):
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, mode, extra_env={"TASKPOD_CLAUDE_EXIT_GRACE": "2"})
+    assert time.monotonic() - started < 60, "the runner waited for the leftover process"
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert result["result"] == "ok"
+    assert remote_branches(sandbox) == ["claude/task-11111111", "main"]
+    assert "claude: finished (success" in proc.stdout
+    assert ("stopping it" in proc.stdout) == (mode == "hang")
+
+
+@needs_image
+def test_quiet_session_without_a_result_is_not_stopped(sandbox):
+    proc, result = run_entrypoint(sandbox, "silent", extra_env={"TASKPOD_CLAUDE_EXIT_GRACE": "2"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "stopping it" not in proc.stdout
 
 
 @needs_image

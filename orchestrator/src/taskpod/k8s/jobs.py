@@ -10,6 +10,7 @@ from taskpod.db.models import Task
 LABEL_TASK = "taskpod/task-id"
 LABEL_USER = "taskpod/user-id"
 LABEL_ATTEMPT = "taskpod/attempt"
+LABEL_KIND = "taskpod/kind"
 ANNOTATION_GIT_TOKEN_MINTED = "taskpod/git-token-minted-at"
 
 CONTAINER = "runner"
@@ -28,7 +29,9 @@ class Resources:
 
 
 def job_name(task: Task) -> str:
-    return f"taskpod-task-{task.short_id}-{task.attempt}"
+    # A scoping chat turn (BUILD_SPEC 15.1) runs through the same Job code with `pipeline` "scope".
+    kind = "scope" if task.pipeline == "scope" else "task"
+    return f"taskpod-{kind}-{task.short_id}-{task.attempt}"
 
 
 def labels(task: Task) -> dict[str, str]:
@@ -36,6 +39,7 @@ def labels(task: Task) -> dict[str, str]:
         LABEL_TASK: str(task.id),
         LABEL_USER: str(task.user_id),
         LABEL_ATTEMPT: str(task.attempt),
+        LABEL_KIND: "scope" if task.pipeline == "scope" else "task",
         "app.kubernetes.io/managed-by": "taskpod",
     }
 
@@ -106,7 +110,7 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
         "TASKPOD_GIT_HOST": settings.git_host,
         "TASKPOD_BASE_BRANCH": task.base_branch,
         "TASKPOD_WORK_BRANCH": task.work_branch,
-        "TASKPOD_MAX_TURNS": str(settings.max_turns),
+        "TASKPOD_MAX_TURNS": str(settings.scope_max_turns if task.pipeline == "scope" else settings.max_turns),
         "TASKPOD_TITLE": task.title,
         "TASKPOD_GIT_AUTHOR_NAME": settings.git_author_name,
         "TASKPOD_GIT_AUTHOR_EMAIL": settings.git_author_email,

@@ -77,6 +77,8 @@ spec:
             - {name: TASKPOD_TASK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.timeoutSeconds | quote }}}
             - {name: TASKPOD_WAVEWORK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.waveworkTimeoutSeconds | quote }}}
             - {name: TASKPOD_MAX_TURNS, value: {{ .Values.sandbox.maxTurns | quote }}}
+            - {name: TASKPOD_SCOPE_TIMEOUT_SECONDS, value: {{ .Values.sandbox.scopeTimeoutSeconds | quote }}}
+            - {name: TASKPOD_SCOPE_MAX_TURNS, value: {{ .Values.sandbox.scopeMaxTurns | quote }}}
             - {name: TASKPOD_MAX_PARALLEL_PER_USER, value: {{ .Values.sandbox.maxParallelPerUser | quote }}}
             - {name: TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER, value: {{ .Values.sandbox.waveworkMaxParallelPerUser | quote }}}
             - {name: TASKPOD_BRANCH_RETENTION_DAYS, value: {{ .Values.sandbox.branchRetentionDays | quote }}}
