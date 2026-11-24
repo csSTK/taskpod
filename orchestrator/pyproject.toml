@@ -1,6 +1,6 @@
 [project]
 name = "taskpod"
-version = "0.1.4"
+version = "0.1.5"
 description = "Runs headless Claude Code tasks in Kubernetes sandbox pods and opens pull requests"
 requires-python = ">=3.12"
 dependencies = [
