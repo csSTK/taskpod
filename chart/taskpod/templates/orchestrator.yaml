@@ -81,6 +81,7 @@ spec:
             - {name: TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER, value: {{ .Values.sandbox.waveworkMaxParallelPerUser | quote }}}
             - {name: TASKPOD_BRANCH_RETENTION_DAYS, value: {{ .Values.sandbox.branchRetentionDays | quote }}}
             - {name: TASKPOD_NEEDS_INPUT_DAYS, value: {{ .Values.sandbox.needsInputDays | quote }}}
+            - {name: TASKPOD_EVENT_RETENTION_DAYS, value: {{ .Values.sandbox.eventRetentionDays | quote }}}
             {{- with .Values.sandbox.resources }}
             - {name: TASKPOD_SANDBOX_RESOURCES, value: {{ toJson . | quote }}}
             {{- end }}

@@ -13,7 +13,9 @@
 
 UNATTENDED_PROMPT="This is an unattended run: no human can answer and AskUserQuestion is not \
 available. Wherever a skill says to ask the user, take its default option (for watching CI: \
-Skip). Wherever it says to stop and report, stop and report."
+Skip). Wherever it says to stop and report, stop and report. There is no Docker; a throwaway \
+PostgreSQL 16 server with PostGIS runs on 127.0.0.1:5432 (user taskpod, no password, URL in \
+\$TASKPOD_POSTGRES_URL)."
 
 # bd_quiet <bd args...>: runs bd, keeps the last lines of its output (it prints progress bars).
 bd_quiet() {

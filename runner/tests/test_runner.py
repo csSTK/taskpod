@@ -157,6 +157,18 @@ def test_change_is_committed_and_pushed_to_work_branch_only(sandbox):
 
 
 @needs_image
+def test_throwaway_postgis_database_and_time_zones(sandbox):
+    proc, result = run_entrypoint(sandbox, "db")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "[taskpod] test database ready: postgresql://taskpod@127.0.0.1:5432/postgres" in proc.stdout
+    assert (sandbox / "out" / "db").read_text().split()[-1].startswith("3.")  # PostGIS version
+    env = (sandbox / "out" / "claude-env").read_text()
+    assert "TASKPOD_POSTGRES_URL=postgresql://taskpod@127.0.0.1:5432/postgres" in env
+    proc, _ = run_entrypoint(sandbox, "noop", command="TZ=Europe/Berlin date +%Z")
+    assert proc.stdout.strip() in ("CET", "CEST")
+
+
+@needs_image
 def test_claude_invocation(sandbox):
     run_entrypoint(sandbox, "edit")
     args = (sandbox / "out" / "claude-args").read_text().split("\0")[:-1]

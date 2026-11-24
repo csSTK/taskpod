@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from taskpod import metrics, vault
@@ -355,12 +355,14 @@ class Worker:
                 await self.cluster.delete_secret(secret.name)
 
 
-    # Housekeeping (BUILD_SPEC 9): expire unanswered questions, delete stale work branches.
+    # Housekeeping (BUILD_SPEC 9): expire unanswered questions, delete stale work branches and
+    # old log lines.
 
     async def housekeeping(self) -> None:
         try:
             await self.expire_needs_input()
             await self.delete_stale_branches()
+            await self.delete_old_events()
         except Exception:
             log.exception("housekeeping failed")
 
@@ -401,3 +403,26 @@ class Worker:
                     await repo.add_event(s, t.id, STAGE_ORCHESTRATOR,
                                          f"deleted work branch {t.work_branch}", Redactor())
                     audit(log, "branch_deleted", task_id=str(t.id), branch=t.work_branch)
+
+    async def delete_old_events(self, batch: int = 10_000) -> int:
+        """Log lines of tasks that finished more than `event_retention_days` ago; 0 keeps them.
+
+        The task row (status, failure, PR link, last questions and answers) stays. Deletes in
+        batches so one run never writes a large burst of WAL on a nearly full volume.
+        """
+        if self.settings.event_retention_days <= 0:
+            return 0
+        cutoff = now() - timedelta(days=self.settings.event_retention_days)
+        old = (select(TaskEvent.id).join(Task, Task.id == TaskEvent.task_id)
+               .where(Task.status.in_(TaskStatus.TERMINAL), Task.finished_at < cutoff).limit(batch))
+        total = 0
+        while True:
+            async with self.sessions() as s, s.begin():
+                deleted = (await s.execute(delete(TaskEvent).where(TaskEvent.id.in_(old))
+                                           .execution_options(synchronize_session=False))).rowcount
+            total += deleted
+            if deleted < batch:
+                break
+        if total:
+            log.info("deleted old task log lines", extra={"rows": total})
+        return total

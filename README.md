@@ -100,6 +100,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
 | `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries |
 | `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
+| `postgres.storage` | `20Gi` | Size of a new volume claim. An existing claim keeps its size; grow it in place |
 
 See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
 
@@ -152,7 +153,9 @@ there.
   submissions, tokens saved or deleted, cancels and user creation.
 - **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
   cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
-  branches of failed or cancelled tasks without a PR after `sandbox.branchRetentionDays`.
+  branches of failed or cancelled tasks without a PR after `sandbox.branchRetentionDays`. It
+  deletes the log lines of tasks that finished more than `sandbox.eventRetentionDays` (30) ago;
+  the tasks themselves stay.
 - **Upgrades:** `helm upgrade` keeps the generated master key, session secret and passwords, so saved
   tokens and sessions keep working.
 - **Uninstall:** `helm uninstall taskpod -n taskpod-system` removes everything, including users'

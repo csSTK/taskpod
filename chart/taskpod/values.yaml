@@ -41,6 +41,7 @@ sandbox:
   waveworkTimeoutSeconds: 3600
   waveworkMaxParallelPerUser: 1
   branchRetentionDays: 7
+  eventRetentionDays: 30 # delete log lines of tasks finished this long ago; 0 keeps them
   needsInputDays: 14
   resources: {}          # requests/limits for task pods; defaults: 500m/1Gi requests, 2/4Gi/10Gi limits
 
@@ -56,8 +57,11 @@ postgres:
   bundled: true
   image: { repository: postgres, tag: "16" }
   externalUrlSecretRef: ""   # existing Secret with key "url" (postgresql+asyncpg://...) when bundled=false
-  storage: 5Gi
+  storage: 20Gi              # used when the volume claim is created; grow an existing one in place
   storageClassName: ""
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
 
 orchestrator:
   resources:

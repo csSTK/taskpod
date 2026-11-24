@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import httpx
+from sqlalchemy import func, select
 
 from conftest import make_settings
 from taskpod.db import repo
@@ -46,6 +47,38 @@ async def test_stale_work_branches_are_deleted_once(sessions, user, cluster, git
     assert (await load(sessions, old_failed)).branch_deleted_at is not None
     await worker.delete_stale_branches()
     assert git.deleted_branches == [branch]  # never twice
+
+
+async def test_old_task_logs_are_deleted(sessions, user, cluster, git):
+    worker = Worker(make_settings(event_retention_days=30), sessions, cluster, git)
+    old_done = await submit(sessions, user)
+    old_failed = await submit(sessions, user)
+    recent = await submit(sessions, user)
+    waiting = await submit(sessions, user)
+    async with sessions() as s, s.begin():
+        for tid in (old_done, old_failed, recent, waiting):
+            s.add_all(TaskEvent(task_id=tid, stage="claude", line=f"line {i}") for i in range(3))
+    await _age(sessions, old_done, status="done", days=31)
+    await _age(sessions, old_failed, status="failed", days=40)
+    await _age(sessions, recent, status="done", days=5)
+    await _age(sessions, waiting, status="needs_input", days=60)
+
+    async def lines(task_id):
+        async with sessions() as s:
+            return await s.scalar(select(func.count()).select_from(TaskEvent).where(TaskEvent.task_id == task_id))
+
+    assert await worker.delete_old_events(batch=1) > 0  # several batches
+    assert await lines(old_done) == 0 and await lines(old_failed) == 0
+    assert await lines(recent) > 0 and await lines(waiting) > 0
+    assert (await load(sessions, old_done)).status == "done"  # the task itself stays
+    assert await worker.delete_old_events() == 0
+
+
+async def test_task_logs_kept_when_retention_is_off(sessions, user, cluster, git):
+    worker = Worker(make_settings(event_retention_days=0), sessions, cluster, git)
+    task = await submit(sessions, user)
+    await _age(sessions, task, status="done", days=400)
+    assert await worker.delete_old_events() == 0
 
 
 async def test_unanswered_questions_expire(sessions, user, cluster, git):
