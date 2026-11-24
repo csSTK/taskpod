@@ -168,6 +168,7 @@ All orchestrator settings come from environment variables, set by the chart.
 | `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER` | Running `wavework` tasks per user | `1` |
 | `TASKPOD_NEEDS_INPUT_DAYS` | Days a task may wait for answers before it is cancelled | `14` |
 | `TASKPOD_BRANCH_RETENTION_DAYS` | Days before work branches of failed tasks without a PR are deleted | `7` |
+| `TASKPOD_EVENT_RETENTION_DAYS` | Days after a task finishes before its `task_events` lines are deleted; `0` keeps them | `30` |
 
 Only `subscription` must be implemented in v1. The other `TASKPOD_MODEL_AUTH` values must be accepted by the config parser and fail with a clear "not implemented in v1" error, so the switch exists.
 
@@ -332,7 +333,8 @@ The loop must be idempotent and safe to restart: all state lives in Postgres and
 
 Base: `ubuntu:24.04`. Contents:
 
-- `git`, `ca-certificates`, `curl`, `jq`, `ripgrep`, build basics.
+- `git`, `ca-certificates`, `curl`, `jq`, `ripgrep`, build basics, `tzdata`.
+- PostgreSQL 16 with PostGIS, which the entrypoint starts as a throwaway test database on 127.0.0.1:5432 (`TASKPOD_POSTGRES_URL`). Optional for custom images.
 - Claude Code CLI, installed with the official native installer. Pin the version with a build argument and record it as an image label.
 - A non-root user `runner` (uid 10001) with home `/home/runner` and a writable `/work`.
 - `entrypoint.sh`.
@@ -587,6 +589,7 @@ sandbox:
   waveworkTimeoutSeconds: 3600
   waveworkMaxParallelPerUser: 1
   branchRetentionDays: 7
+  eventRetentionDays: 30
   needsInputDays: 14
   resources: {}
 
@@ -596,7 +599,7 @@ egress:
 postgres:
   bundled: true
   externalUrlSecretRef: ""
-  storage: 5Gi
+  storage: 20Gi
 
 ingress:
   enabled: false

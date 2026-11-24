@@ -102,6 +102,7 @@ class Settings:
     public_url: str = ""
     sandbox_resources: dict = field(default_factory=dict)
     branch_retention_days: int = 7
+    event_retention_days: int = 30
     needs_input_days: int = 14
     housekeeping_interval_seconds: int = 300
 
@@ -187,6 +188,7 @@ class Settings:
             public_url=env.get("TASKPOD_PUBLIC_URL", "").rstrip("/"),
             sandbox_resources=_json_object(env, "TASKPOD_SANDBOX_RESOURCES"),
             branch_retention_days=_int(env, "TASKPOD_BRANCH_RETENTION_DAYS", 7),
+            event_retention_days=_int(env, "TASKPOD_EVENT_RETENTION_DAYS", 30),
             needs_input_days=_int(env, "TASKPOD_NEEDS_INPUT_DAYS", 14),
             housekeeping_interval_seconds=_int(env, "TASKPOD_HOUSEKEEPING_INTERVAL_SECONDS", 300),
         )

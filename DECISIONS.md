@@ -3,6 +3,46 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Test database and time zones in the sandbox
+
+A wavework task on a project whose backend tests use Testcontainers stopped before
+implementing anything: the sandbox has no Docker (and must not: no privileged pods, no
+Docker socket), no system time zone data, and no browser for e2e tests.
+
+- **`tzdata`** is in the runner image.
+- **Throwaway PostgreSQL 16 with PostGIS 3** (Ubuntu's `postgresql-16-postgis-3`) is in the
+  runner image. The entrypoint starts it before either pipeline, as the runner user, data in
+  `/work/postgres`, listening on 127.0.0.1:5432 only, trust auth, fsync off. It exports
+  `TASKPOD_POSTGRES_URL` and `PG*`, and the prompts tell the agent it exists. It lives as long as
+  the pod, so nothing persists between tasks. A custom image without it, or a failed start, only
+  logs a warning. Always on: it costs about two seconds and some memory per task, a setting
+  was not worth it.
+- **Projects opt in on their side**: their test setup uses `TASKPOD_POSTGRES_URL` when it is
+  set instead of starting a container.
+- **Cost:** the runner image grows from 1.04 GB to 1.62 GB, mostly PostGIS's GDAL dependencies.
+- **Browsers for e2e tests are not included.** They are project-specific and large; a project
+  that needs them needs its own runner image.
+
+## Postgres storage and log retention
+
+Found on a self-managed cluster: the bundled Postgres sat in crash recovery and every pod that
+needs the database failed with it. The volume was not full (42%, 17M of WAL), so the cause is
+still open. The retention and volume size changes prevent a full volume later, they did not
+cause this incident.
+
+- **`task_events` retention.** The spec has no retention for log lines, so the table only grew.
+  Housekeeping now deletes the log lines of `done`, `failed` and `cancelled` tasks that finished
+  more than `sandbox.eventRetentionDays` (default 30, `0` keeps them) ago. The task row stays, so
+  the task list, status, failure and PR link are unchanged; only the live log of old tasks is
+  empty. It deletes in batches of 10 000 rows so a run never writes a large burst of WAL.
+  Postgres reuses the freed space after autovacuum; the files on disk do not shrink.
+- **Volume default 20Gi** instead of 5Gi. A StatefulSet's `volumeClaimTemplates` cannot change,
+  so the chart looks up an existing `taskpod-postgres` and keeps the size it was created with;
+  `helm upgrade` on an existing install does not fail. To grow an existing volume, edit the
+  volume claim (needs `allowVolumeExpansion` on its StorageClass).
+- **Postgres resources** (`postgres.resources`): requests 100m CPU / 256Mi, limit 1Gi memory.
+  Without them the pod was BestEffort and the first to be killed under node memory pressure.
+
 ## After release: scoping chats
 
 - **A Job per turn instead of a long-lived pod** (BUILD_SPEC 15.1). A pod that waits for the

@@ -1,4 +1,10 @@
 {{- if .Values.postgres.bundled }}
+{{- /* volumeClaimTemplates cannot change on an existing StatefulSet: keep the size it was created
+  with, so a new postgres.storage default never breaks `helm upgrade`. */ -}}
+{{- $storage := .Values.postgres.storage -}}
+{{- with lookup "apps/v1" "StatefulSet" .Release.Namespace "taskpod-postgres" -}}
+{{- $storage = (index .spec.volumeClaimTemplates 0).spec.resources.requests.storage -}}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -45,6 +51,9 @@ spec:
           readinessProbe:
             exec: {command: ["pg_isready", "-U", "taskpod"]}
             periodSeconds: 3
+          {{- with .Values.postgres.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
           lifecycle:
             # The volume claim outlives `helm uninstall`, the generated password does not. After a
             # reinstall, set the role's password to the current one (local socket, trusted).
@@ -71,5 +80,5 @@ spec:
         {{- with .Values.postgres.storageClassName }}
         storageClassName: {{ . }}
         {{- end }}
-        resources: {requests: {storage: {{ .Values.postgres.storage }}}}
+        resources: {requests: {storage: {{ $storage }}}}
 {{- end }}

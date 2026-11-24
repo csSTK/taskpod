@@ -163,6 +163,24 @@ git config --global init.defaultBranch main
 git config --global credential."https://${TASKPOD_GIT_HOST}".helper \
   "!f() { test \"\$1\" = get || exit 0; echo username=x-access-token; printf 'password=%s\n' \"\$(cat '$GIT_TOKEN_FILE')\"; }; f"
 
+# Throwaway PostgreSQL 16 with PostGIS for the project's tests, on 127.0.0.1 only, gone with the
+# pod. Trust auth, no fsync. A custom image without it, or a failed start, only logs a warning.
+start_postgres() {
+  local bin=/usr/lib/postgresql/16/bin data="$WORKDIR/postgres"
+  [ -x "$bin/initdb" ] || return 0
+  mkdir -p "$data"
+  if "$bin/initdb" -D "$data/data" -U taskpod --auth=trust -E UTF8 --locale=C.UTF-8 > "$data/initdb.log" 2>&1 \
+     && "$bin/pg_ctl" -D "$data/data" -l "$data/server.log" -w -t 60 start \
+          -o "-c listen_addresses=127.0.0.1 -p 5432 -k $data -c fsync=off -c synchronous_commit=off \
+              -c full_page_writes=off -c dynamic_shared_memory_type=mmap" > /dev/null 2>&1; then
+    export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=taskpod PGDATABASE=postgres
+    export TASKPOD_POSTGRES_URL="postgresql://taskpod@127.0.0.1:5432/postgres"
+    log "test database ready: $TASKPOD_POSTGRES_URL (PostgreSQL 16 with PostGIS)"
+  else
+    log "warning: the test database did not start; see $data"
+    tail -n 5 "$data/initdb.log" "$data/server.log" 2>/dev/null | sed 's/^/[taskpod]   /' || true
+  fi
+}
 # ---- scope pipeline: one agent turn of a scoping chat (BUILD_SPEC 15.1) ----
 # Read-only: the Git token can only read, the edit tools are disabled and nothing is pushed.
 # The prompt file holds the whole conversation; the agent ends with a TASKPOD_SCOPE line,
@@ -184,6 +202,9 @@ run_scope() {
   [ -z "$marker" ] || echo "$marker"
   finish ok "" "$SUMMARY"
 }
+
+# Scoping is read-only and runs no tests, so it gets no database.
+[ "$PIPELINE" = scope ] || start_postgres
 
 case "$PIPELINE" in
   plain) ;;
@@ -216,7 +237,9 @@ Rules:
 - Work only inside the current repository directory.
 - Do not run `git push`, do not create branches, and do not open pull requests. The change is
   committed and pushed for you after you finish.
-- If the project has tests, run the relevant ones and make them pass.
+- If the project has tests, run the relevant ones and make them pass. A throwaway PostgreSQL 16
+  server with PostGIS runs on 127.0.0.1:5432 (user taskpod, no password, URL in
+  $TASKPOD_POSTGRES_URL). There is no Docker.
 - Finish with a short summary of what you changed and why.
 
 The task:

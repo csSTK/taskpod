@@ -6,9 +6,14 @@ ARG CLAUDE_CODE_VERSION=2.1.311
 LABEL org.opencontainers.image.title="taskpod-runner" \
       io.taskpod.claude-code-version="${CLAUDE_CODE_VERSION}"
 
+# tzdata: tests that use named time zones. PostgreSQL with PostGIS: the throwaway test database
+# the entrypoint starts (no Docker in the sandbox, so no Testcontainers). No default cluster.
 RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-common \
+ && sed -i 's/^#\?create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      git ca-certificates curl jq ripgrep build-essential \
+      git ca-certificates curl jq ripgrep build-essential tzdata \
+      postgresql-16 postgresql-16-postgis-3 \
  && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 10001 runner \
