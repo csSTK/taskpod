@@ -252,7 +252,9 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/tasks` | List own tasks (admins: all, with `?all=1`) |
 | `GET /api/tasks/{id}` | Task detail |
 | `GET /api/tasks/{id}/events` | Server-sent events stream of log lines |
-| `POST /api/tasks/{id}/cancel` | Cancel a `queued`, `starting`, `running` or `needs_input` task |
+| `POST /api/tasks/{id}/start` | Queue a `waiting` task (submitter only) |
+| `POST /api/tasks/{id}/rerun` | Queue a `failed` or `cancelled` task without a PR again from scratch (submitter only): next attempt, new work branch `…-r<attempt>`, earlier answers kept |
+| `POST /api/tasks/{id}/cancel` | Cancel a `waiting`, `queued`, `starting`, `running` or `needs_input` task |
 | `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": [{"id": "...", "choice": "<option label>", "note": "..."}]}`, one item per entry of the task's `question_items` (section 10.5), or plain text `{"answers": "..."}`. Requeues the task |
 | `GET /api/admin/preflight` | Latest preflight report (admin) |
 
@@ -294,6 +296,7 @@ queued -> starting -> running -> pushing -> done
 
 | Status | Meaning |
 | --- | --- |
+| `waiting` | Saved for later (`hold`). Uses no slot; the submitter starts it, which moves it to `queued` |
 | `queued` | Accepted, waiting for a free slot for this user |
 | `starting` | Job and per-task Secret created, pod not yet running |
 | `running` | Runner is working |

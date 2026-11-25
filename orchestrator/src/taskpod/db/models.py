@@ -15,6 +15,7 @@ class Base(DeclarativeBase):
 
 
 class TaskStatus:
+    WAITING = "waiting"  # held by its submitter until they start it
     QUEUED = "queued"
     STARTING = "starting"
     RUNNING = "running"

@@ -26,7 +26,7 @@ log = logging.getLogger("taskpod.service")
 
 TOKEN_LIFETIME = timedelta(days=365)
 EXPIRY_WARNING = timedelta(days=30)
-CANCELLABLE = (TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.NEEDS_INPUT)
+CANCELLABLE = (TaskStatus.WAITING, TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.NEEDS_INPUT)
 
 _TOKEN_SHAPES = {
     # `claude setup-token` output, and Anthropic API keys
@@ -131,7 +131,8 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
 
 
 async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, title: str,
-                      prompt: str, ticket_key: str | None = None, base_branch: str | None = None) -> Task:
+                      prompt: str, ticket_key: str | None = None, base_branch: str | None = None,
+                      hold: bool = False) -> Task:
     if user.accepted_notice_at is None:
         raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
     if not user.has_token:
@@ -147,7 +148,7 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
         raise ServiceError(422, "invalid_task", "That is not a valid branch name.")
     task = await repo.create_task(
         s, user=user, repo=repo_name, title=title[:300], prompt=prompt, pipeline=settings.pipeline_for(repo_name),
-        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch,
+        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch, hold=hold,
     )
     audit(log, "task_submitted", user_id=str(user.id), task_id=str(task.id), repo=repo_name, pipeline=task.pipeline)
     return task
@@ -182,6 +183,43 @@ async def cancel_task(s: AsyncSession, user: User, task_id: str) -> Task:
     await repo.add_event(s, task.id, "orchestrator", f"cancelled by {who}", Redactor())
     audit(log, "task_cancelled", user_id=str(user.id), task_id=str(task.id))
     # The reconcile loop deletes the Job and Secret on its next tick (sweep).
+    return task
+
+
+def can_rerun(task: Task) -> bool:
+    return task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED) and not task.pr_url
+
+
+async def _own_task_to_run(s: AsyncSession, settings: Settings, user: User, task_id: str) -> Task:
+    """The locked task, checked like a new submission: it will run on this user's Claude seat."""
+    task = await get_task(s, user, task_id, lock=True)
+    if task.user_id != user.id:
+        raise ServiceError(403, "not_submitter", "Only the submitter can start a task.")
+    if not user.has_token:
+        raise ServiceError(409, "no_token", "Save your Claude token before you start a task.")
+    if not settings.repo_allowed(task.repo):
+        raise ServiceError(403, "repo_not_allowed", f"{task.repo} is not an allowed repository.")
+    return task
+
+
+async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: str) -> Task:
+    """Queues a `waiting` task."""
+    task = await _own_task_to_run(s, settings, user, task_id)
+    if task.status != TaskStatus.WAITING:
+        raise ServiceError(409, "not_waiting", f"A task that is {task.status} cannot be started.")
+    task.status = TaskStatus.QUEUED
+    await repo.add_event(s, task.id, "orchestrator", "started by its submitter", Redactor())
+    audit(log, "task_started", user_id=str(user.id), task_id=str(task.id))
+    return task
+
+
+async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: str) -> Task:
+    """Queues a failed or cancelled task again, from scratch, with its earlier answers."""
+    task = await _own_task_to_run(s, settings, user, task_id)
+    if not can_rerun(task):
+        raise ServiceError(409, "not_rerunnable", "Only a failed or cancelled task without a pull request can run again.")
+    await repo.rerun_task(s, task)
+    audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt)
     return task
 
 
@@ -313,7 +351,8 @@ def scope_json(sc: ScopeSession, messages: list[ScopeMessage]) -> dict:
 
 
 async def task_from_scope(s: AsyncSession, settings: Settings, user: User, scope_id: str, *,
-                          title: str | None = None, prompt: str | None = None) -> Task:
+                          title: str | None = None, prompt: str | None = None,
+                          hold: bool = False) -> Task:
     """Creates the task from the chat's draft (or the edited title and text) and links the two."""
     sc = await get_scope(s, user, scope_id, lock=True)
     if sc.task_id:
@@ -321,7 +360,7 @@ async def task_from_scope(s: AsyncSession, settings: Settings, user: User, scope
     draft = scope.load_draft(sc.draft)
     task = await create_task(s, settings, user, repo_name=sc.repo, base_branch=sc.base_branch,
                              title=title if title is not None else draft["title"],
-                             prompt=prompt if prompt is not None else draft["task_text"])
+                             prompt=prompt if prompt is not None else draft["task_text"], hold=hold)
     sc.task_id = task.id
     sc.status = ScopeStatus.CLOSED
     sc.updated_at = repo.now()

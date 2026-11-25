@@ -22,7 +22,7 @@ DURATION = Histogram(
     buckets=(30, 60, 120, 300, 600, 900, 1800, 3600, 7200, float("inf")), registry=REGISTRY,
 )
 
-ALL_STATUSES = (TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.PUSHING,
+ALL_STATUSES = (TaskStatus.WAITING, TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.PUSHING,
                 TaskStatus.NEEDS_INPUT, TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED)
 
 

@@ -22,8 +22,8 @@
 {# Task status -> icon kind. #}
 {% macro task_icon(status, size=20) -%}
 {{ icon({"done": "done", "failed": "failed", "cancelled": "cancelled", "needs_input": "needs_input",
-         "queued": "queued"}.get(status, "running"), size) }}
+         "queued": "queued", "waiting": "queued"}.get(status, "running"), size) }}
 {%- endmacro %}
 
-{% set STATUS_TEXT = {"queued": "Queued", "starting": "Starting", "running": "Running", "pushing": "Opening PR",
+{% set STATUS_TEXT = {"waiting": "Waiting for you to start it", "queued": "Queued", "starting": "Starting", "running": "Running", "pushing": "Opening PR",
                       "needs_input": "Needs your answers", "done": "Done", "failed": "Failed", "cancelled": "Cancelled"} %}

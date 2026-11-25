@@ -587,3 +587,61 @@ async def test_oidc_email_domain_restriction(sessions, cluster, git):
                          allowed_email_domains=("example.com",))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
         assert (await c.get("/auth/callback")).status_code == 403
+
+
+# Save for later and run again
+
+async def test_held_task_waits_until_started(web, cluster, git):
+    client, app, settings = web
+    c, other = await client("hold-a", token=True), await client("hold-b", token=True, admin=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    task = (await c.post("/api/tasks", json={**TASK, "hold": True}, headers=csrf(c))).json()
+    assert task["status"] == "waiting"
+    await worker.tick()
+    assert (await c.get(f"/api/tasks/{task['id']}")).json()["status"] == "waiting" and cluster.jobs == {}
+    assert "Start now" in (await c.get(f"/tasks/{task['id']}")).text
+    assert (await other.post(f"/api/tasks/{task['id']}/start", headers=csrf(other))).status_code == 403
+    assert (await c.post(f"/api/tasks/{task['id']}/start", headers=csrf(c))).json()["status"] == "queued"
+    assert (await c.post(f"/api/tasks/{task['id']}/start", headers=csrf(c))).status_code == 409
+    await worker.tick()
+    assert (await c.get(f"/api/tasks/{task['id']}")).json()["status"] == "starting"
+
+
+async def test_save_for_later_form(web):
+    client, _, _ = web
+    c = await client("hold-form", token=True)
+    r = await c.post("/tasks", data={**TASK, "hold": "1", "csrf_token": c.csrf})
+    assert r.status_code == 303
+    assert (await c.get("/api/tasks")).json()["tasks"][0]["status"] == "waiting"
+
+
+async def test_run_again(web, cluster, git):
+    client, app, settings = web
+    c, admin = await client("rerun-a", token=True), await client("rerun-b", token=True, admin=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    url = f"/api/tasks/{task['id']}"
+    assert (await c.post(f"{url}/rerun", headers=csrf(c))).status_code == 409
+    await worker.tick()
+    name = next(iter(cluster.jobs))
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({"result": "plan_limit", "summary": "limit"}), exit_code=1)
+    await worker.tick()
+    assert (await c.get(url)).json()["status"] == "failed"
+    assert "Run again" in (await c.get(f"/tasks/{task['id']}")).text
+    assert (await admin.post(f"{url}/rerun", headers=csrf(admin))).status_code == 403
+    again = (await c.post(f"{url}/rerun", headers=csrf(c))).json()
+    assert (again["status"], again["attempt"], again["failure_reason"], again["summary"]) == ("queued", 2, None, None)
+    assert again["work_branch"] == task["work_branch"] + "-r2" and again["prompt"] == task["prompt"]
+    await worker.tick()
+    assert list(cluster.jobs) == [f"taskpod-task-{task['id'][:8]}-2"]
+
+
+async def test_run_again_needs_no_pull_request(web):
+    client, app, _ = web
+    c = await client("rerun-pr", token=True)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    async with app.state.sessions() as s, s.begin():
+        t = await s.get(Task, uuid.UUID(task["id"]))
+        t.status, t.pr_url = "cancelled", "https://github.com/acme/shop/pull/1"
+    assert (await c.post(f"/api/tasks/{task['id']}/rerun", headers=csrf(c))).status_code == 409
