@@ -223,7 +223,7 @@ Postgres. All timestamps are UTC.
 | `commit_sha` | text, null | |
 | `depends_on` | uuid, null, fk tasks | "Start after": the task this one waits for (same user and repository). Kept after the task is released |
 | `depends_pending` | text, null | `done` or `merged` while the task still waits for `depends_on`; cleared when it is released, started by hand or run again |
-| `continue_branch` | text, null | Branch the next attempt starts from instead of `base_branch`; a revision sets it to `work_branch` |
+| `continue_branch` | text, null | Branch the next attempt starts from instead of `base_branch`; a revision sets it to `work_branch`, and so does a failed or paused run that pushed partial work (section 9) |
 | `revised_at` | timestamptz, null | When the submitter last asked for a revision; review feedback up to then was already sent |
 | `created_at`, `started_at`, `finished_at` | timestamptz | |
 
@@ -262,7 +262,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/tasks/{id}/events` | Server-sent events stream of log lines |
 | `POST /api/tasks/{id}/start` | Queue a `waiting` task (submitter only), also one that waits for another task |
 | `POST /api/tasks/{id}/start-after` | Make a `waiting` or `queued` task wait for another task (submitter only). Body: `{"task_id": "...", "when": "done"\|"merged"}`; `task_id: null` stops waiting (the task stays `waiting`). 422 `invalid_dependency` or `dependency_cycle` |
-| `POST /api/tasks/{id}/rerun` | Queue a `failed` or `cancelled` task without a PR again from scratch (submitter only): next attempt, new work branch `…-r<attempt>`, earlier answers kept |
+| `POST /api/tasks/{id}/rerun` | Queue a `failed` or `cancelled` task without a PR again (submitter only): next attempt, earlier answers kept. With partial work (`partial_branch` in the task JSON) it continues on the same work branch; otherwise, or with `?fresh=1`, it starts from scratch on a new work branch `…-r<attempt>` |
 | `POST /api/tasks/{id}/revise` | Revise a finished task from its open PR's review (submitter only). Optional body `{"instructions": "..."}`. 409 `not_revisable`, `pr_merged`, `pr_closed`; 422 `nothing_to_revise` without new feedback or instructions (section 9) |
 | `POST /api/tasks/{id}/cancel` | Cancel a `waiting`, `queued`, `starting`, `running` or `needs_input` task |
 | `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": [{"id": "...", "choice": "<option label>", "note": "..."}]}`, one item per entry of the task's `question_items` (section 10.5), or plain text `{"answers": "..."}`. Requeues the task |
@@ -338,13 +338,14 @@ A reconcile loop (`worker.py`) runs every 5 seconds and on Job watch events:
 
 Rules that belong to the lifecycle:
 
-- Plan limit: a run that ends with `plan_limit` does not fail. The task becomes `waiting` with `resume_at` set to the reset time the runner reported (`resets_at`, section 10.3) plus one minute, or, without one, to now plus `TASKPOD_PLAN_LIMIT_RETRY_SECONDS`. `plan_limit_resumes` counts these pauses; once it reaches `TASKPOD_PLAN_LIMIT_MAX_RESUMES`, the next `plan_limit` fails the task with `plan_limit` as before. At `resume_at` the loop queues the task again on the same work branch (a run stopped by the limit has pushed nothing) as its next attempt; Start now does the same earlier, and the task can be cancelled while it waits. The limit belongs to the user's plan, so while a task of a user is paused, the loop starts none of that user's other `queued` tasks; they start after the reset, or once the paused task is started or cancelled. The task page and list show "Paused: plan limit, resumes at HH:MM UTC", and `task_events` records the pause and the resume. A `waiting` task without `resume_at` (Save for later) is never queued by the loop and holds nothing back.
+- Plan limit: a run that ends with `plan_limit` does not fail. The task becomes `waiting` with `resume_at` set to the reset time the runner reported (`resets_at`, section 10.3) plus one minute, or, without one, to now plus `TASKPOD_PLAN_LIMIT_RETRY_SECONDS`. `plan_limit_resumes` counts these pauses; once it reaches `TASKPOD_PLAN_LIMIT_MAX_RESUMES`, the next `plan_limit` fails the task with `plan_limit` as before. At `resume_at` the loop queues the task again on the same work branch as its next attempt, continuing on the partial work the stopped run pushed there (see Partial work below); Start now does the same earlier, and the task can be cancelled while it waits. The limit belongs to the user's plan, so while a task of a user is paused, the loop starts none of that user's other `queued` tasks; they start after the reset, or once the paused task is started or cancelled. The task page and list show "Paused: plan limit, resumes at HH:MM UTC", and `task_events` records the pause and the resume. A `waiting` task without `resume_at` (Save for later) is never queued by the loop and holds nothing back.
 - Answering a `needs_input` task increments `tasks.attempt` and returns it to `queued`. Its previous Job and Secret are already deleted at that point (step 6).
 - A `needs_input` task that waits longer than `TASKPOD_NEEDS_INPUT_DAYS` is set to `cancelled` by the cleanup CronJob.
 - A `needs_input` task has no pod and does not count towards `TASKPOD_MAX_PARALLEL_PER_USER`. Active means `starting`, `running` or `pushing`.
 - Every round of questions and answers is appended to `task_events` (stages `questions` and `answers`). `tasks.questions` and `tasks.answers` hold the latest round only. On requeue, all earlier rounds are added to the prompt.
 - Git token refresh: GitHub App installation tokens expire after one hour and cannot be extended. While a task is `starting` or `running`, the loop mints a new token every 45 minutes and updates the per-task Secret (section 10.2).
 - **Revise.** The submitter of a task with a PR that is `done` (or whose last revision `failed` or was `cancelled`) can ask for a revision from the task page or `POST /api/tasks/{id}/revise`, with optional extra instructions. The orchestrator then reads the PR through the GitHub App: it refuses when the PR is merged or closed, or no longer has `work_branch` as its head. It collects the review summaries, review comments (marked as outdated when their line is no longer in the diff) and conversation comments written after `revised_at`, only from authors with write access (`OWNER`, `MEMBER`, `COLLABORATOR`) and without Taskpod's own comments. Without new feedback and without instructions it refuses. The revision request (feedback and instructions) is stored as a `revision` event; the task becomes the next attempt, `queued`, with `continue_branch` = `work_branch` and `revised_at` = now, and keeps `pr_url`. Its prompt is the task prompt with its clarifications, followed by the latest revision request. The runner continues the PR branch (section 10.3) and pushes new commits to it, which updates the PR. In `pushing`, a task that has a `pr_url` gets one PR comment with the run's summary instead of a new PR (section 10.4). There is no trigger from GitHub: the cluster may not be reachable by webhooks.
+- Partial work: when a run fails after the agent started (`plan_limit`, `max_turns`, `timeout`, a killed pod, …), the runner pushes the unfinished work to the work branch without a PR (section 10.3) and the loop sets `continue_branch` = `work_branch` (only that branch is accepted). If the pod ended without a readable result, the loop asks the Git host whether the work branch exists. Tasks with a PR (revisions) save no partial work. The task JSON shows `partial_branch`, and the task page links the branch and its comparison with the base. The next attempt starts from that branch: the plan limit resume does so by itself; "Run again" does by default, and "Start fresh" (`?fresh=1`) runs on a new branch and clears `continue_branch`. The prompt of such an attempt gets a section telling the agent that earlier partial work is on the branch and to continue from it.
 - Work branches are unique per task (see `tasks.work_branch`), so a resubmitted ticket never collides with an earlier attempt. The cleanup CronJob deletes remote work branches of `failed` and `cancelled` tasks that have no PR after `TASKPOD_BRANCH_RETENTION_DAYS`. It only ever deletes branches recorded in `tasks`.
 
 The loop must be idempotent and safe to restart: all state lives in Postgres and Kubernetes, none in memory. Only one orchestrator replica runs the loop (use a Kubernetes Lease for leader election, or set replicas to 1 in v1 and document it).
@@ -385,7 +386,9 @@ Environment, from a per-task Secret with the same name as the Job that has an `o
 | `HTTPS_PROXY`, `HTTP_PROXY` | `TASKPOD_EGRESS_PROXY_URL` |
 | `NO_PROXY` | `localhost,127.0.0.1,::1` |
 
-Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_CONTINUE_BRANCH` (only when `tasks.continue_branch` is set), `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`.
+Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_CONTINUE_BRANCH` (only when `tasks.continue_branch` is set), `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`, `TASKPOD_DEADLINE` (Unix time at which `activeDeadlineSeconds` ends), and `TASKPOD_SAVE_PARTIAL=0` for a task with a PR (a revision).
+
+`terminationGracePeriodSeconds: 20`: enough for the runner to push partial work on SIGTERM (section 10.3), short enough that a cancelled task's pod is gone within 30 seconds.
 
 Extra plain environment from chart values `sandbox.env` (all repositories) and `sandbox.repoEnv` (`"owner/name": {...}`, wins over `env`), after the variables above, plus `TASKPOD_EXTRA_ENV` with their names. Names starting with `TASKPOD_`, `ANTHROPIC_` or `CLAUDE_CODE_`, the proxy variables, `DISABLE_AUTOUPDATER`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `HOME` and `PATH` are rejected at install and at orchestrator start.
 
@@ -405,7 +408,7 @@ Hard rules:
 1. Configure git identity and a credential helper that reads `/secrets/git/token` on every call (do not put the token into the clone URL or the git config).
 2. `git clone` the repo into `/work/repo`, check out `TASKPOD_BASE_BRANCH`, create `TASKPOD_WORK_BRANCH`. With `TASKPOD_CONTINUE_BRANCH` set, clone that branch instead and create `TASKPOD_WORK_BRANCH` from it, so the new commits go on top of the earlier work and the push is a fast-forward. `no_changes` then means no commits on top of it.
 3. Run Claude Code headless in `/work/repo` with the prompt from `/task/prompt.md`, streaming JSON output, with `TASKPOD_MAX_TURNS` and without interactive permission prompts.
-4. If there are no changes, exit with result `no_changes`.
+4. If there are no changes, exit with result `no_changes`. If the session failed (any result other than `ok`), save the partial work instead (below) and exit with that result.
 5. Commit all changes with message `<TASKPOD_TITLE>` and a trailer `Task: <task id>`, then push `TASKPOD_WORK_BRANCH`.
 6. Write a JSON result to `/dev/termination-log` and exit.
 
@@ -428,13 +431,16 @@ Termination message format:
 
 A `plan_limit` result adds `"resets_at": <unix seconds>` when Claude Code's output says when the limit resets (`resetsAt` of the rejected `rate_limit_event`); without it the orchestrator uses its retry delay (section 9).
 
-`result` is one of `ok`, `no_changes`, `needs_input`, `pipeline_not_installed`, `clone_failed`, `token_rejected`, `plan_limit`, `max_turns`, `push_failed`, `error`. The entrypoint maps Claude Code's exit state and final JSON event to these codes. The mapping for `token_rejected` and `plan_limit` depends on the CLI's actual error output and must be confirmed with a real run during M1.
+`result` is one of `ok`, `no_changes`, `needs_input`, `pipeline_not_installed`, `clone_failed`, `token_rejected`, `plan_limit`, `max_turns`, `timeout`, `push_failed`, `error`. A failed run that pushed partial work adds `"partial_branch": "<TASKPOD_WORK_BRANCH>"` and sets `commit` to the pushed commit. The entrypoint maps Claude Code's exit state and final JSON event to these codes. The mapping for `token_rejected` and `plan_limit` depends on the CLI's actual error output and must be confirmed with a real run during M1.
 
 Additional entrypoint rules:
 
 - Assert at start that the process is not root; exit with `error` otherwise. Custom team images must not break this silently.
 - Write the stream-JSON output to a file and derive the result code from the final result event (its subtype and error text) with `jq`, not from the exit code. Capture a real sample of each failure during M1 and keep the samples as test fixtures.
 - The termination message is limited to 4096 bytes by Kubernetes. Truncate the summary by bytes, not characters.
+- Partial work. Once the agent has started, every failure keeps its work: commit the whole working tree as `WIP (taskpod): <TASKPOD_TITLE>` (body: the reason, "No pull request was opened", the `Task:` trailer; commit hooks skipped) and push it to `TASKPOD_WORK_BRANCH`, never to any other branch and never with force. No PR is opened. Write the result before the push, so it survives a kill during the push. Skipped when `TASKPOD_SAVE_PARTIAL=0`.
+- Time limit. Stop the agent `TASKPOD_SAVE_RESERVE_SECONDS` (default 120) before `TASKPOD_DEADLINE`, save the partial work and exit with `timeout`, so the work is saved before the Job deadline kills the pod.
+- SIGTERM (deadline, cancel, node drain): stop the agent, save the partial work with one push attempt of at most 10 seconds, write the result (`timeout` near the deadline, otherwise `error`) and exit within the termination grace period.
 
 ### 10.4 Pull request
 
@@ -452,7 +458,7 @@ A pipeline is how the work is done inside the sandbox. Everything outside the sa
 
 Contract every pipeline must meet:
 
-- Input: the cloned repo on `TASKPOD_WORK_BRANCH`, the prompt file, the environment from 10.2.
+- Input: the cloned repo on `TASKPOD_WORK_BRANCH` (with `TASKPOD_CONTINUE_BRANCH`, starting from that branch), the prompt file, the environment from 10.2.
 - Output: commits on `TASKPOD_WORK_BRANCH` pushed to the remote, and the termination message from 10.3.
 - It must never push to `TASKPOD_BASE_BRANCH` and never open or merge a pull request.
 
@@ -486,7 +492,7 @@ To verify first in M1b, before anything else is built on it: that wavework's ski
 
 Rules specific to this pipeline:
 
-- wavework runs several sub-agents plus reviewers per task and uses several times more of the user's plan than `plain`. `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER` (default 1) is an additional limit inside the general one, not a separate allowance: with the defaults a user can run 2 `plain` tasks, or 1 `wavework` and 1 `plain`, never 3 tasks. `plan_limit` must be handled cleanly mid-run: whatever was pushed to the work branch stays, no PR is opened, and the task pauses until the limit resets (section 9).
+- wavework runs several sub-agents plus reviewers per task and uses several times more of the user's plan than `plain`. `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER` (default 1) is an additional limit inside the general one, not a separate allowance: with the defaults a user can run 2 `plain` tasks, or 1 `wavework` and 1 `plain`, never 3 tasks. `plan_limit` must be handled cleanly mid-run: the partial work is saved as in 10.3 (waves already pushed to the local origin plus the working tree), no PR is opened, and the task pauses until the limit resets (section 9); the resumed run continues on that work.
 - `TASKPOD_MAX_TURNS` applies to the top-level session only. Sub-agents are not limited by it. The timeout `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` (default 3600) is therefore the only cost limit for this pipeline. This is an accepted risk for v1; raise the timeout only once there is real usage data.
 - Beads created during the run are part of the branch and therefore of the PR.
 - The `Task: <task id>` commit trailer is required only for `plain`. For `wavework`, the task id is in the PR body.
@@ -566,7 +572,7 @@ Server-rendered. Pages:
 1. **Login.**
 2. **Usage notice** (first login only): the text from section 2 and a confirm button.
 3. **Tasks**: form (repo dropdown from allowed repos, title, ticket key, prompt text area, "Start after" one of the user's tasks once its PR is opened or merged) and a table of the user's tasks with status and PR link; a task that waits for another shows "waits for #<short id>". When the user has unfinished tasks on the chosen repository and base branch, the form warns and offers "Start after this" for each with one click. It does not block submitting.
-4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button. The task it waits for (and whether that one failed), the tasks waiting for it, and for a `queued` or `waiting` task without a dependency the overlap warning with "Start after" buttons. For the submitter of a finished task with a PR: **Revise from review**, with an optional text box for extra instructions (section 9). The prompt section shows the latest revision request.
+4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button. The task it waits for (and whether that one failed), the tasks waiting for it, and for a `queued` or `waiting` task without a dependency the overlap warning with "Start after" buttons. For the submitter of a finished task with a PR: **Revise from review**, with an optional text box for extra instructions (section 9). The prompt section shows the latest revision request. For a failed, cancelled or paused task with partial work: links to the work branch and its comparison with the base; for a failed or cancelled one "Continue" (default) and "Start fresh" instead of "Run again".
 5. **My token**: save or replace token, expiry date, delete. Short instructions: run `claude setup-token` on your own machine and paste the result.
 6. **Admin**: users, all tasks, preflight report.
 

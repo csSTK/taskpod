@@ -19,6 +19,18 @@ PIPELINE="${TASKPOD_PIPELINE:-plain}"
 MAX_TURNS="${TASKPOD_MAX_TURNS:-80}"
 CLAUDE_EXIT_GRACE="${TASKPOD_CLAUDE_EXIT_GRACE:-60}"  # seconds of quiet after the result event
 MAX_MESSAGE_BYTES=4000  # Kubernetes keeps at most 4096 bytes
+# Partial work (BUILD_SPEC 10.3): stop the agent this many seconds before TASKPOD_DEADLINE (the end
+# of the Job's activeDeadlineSeconds, as a Unix time), so its work can still be committed and pushed.
+SAVE_RESERVE="${TASKPOD_SAVE_RESERVE_SECONDS:-120}"
+SOFT_DEADLINE=""
+if [[ "${TASKPOD_DEADLINE:-}" =~ ^[0-9]+$ ]]; then SOFT_DEADLINE=$((TASKPOD_DEADLINE - SAVE_RESERVE)); fi
+TERM_PUSH_TIMEOUT="${TASKPOD_TERM_PUSH_TIMEOUT:-10}"  # must fit in the pod's termination grace period
+SAVE_ENABLED=""    # set while an agent may have changed the working tree
+BASE_SHA=""        # the commit the work started from (base branch, or TASKPOD_CONTINUE_BRANCH)
+PARTIAL_BRANCH=""  # set once partial work is on the remote work branch
+PARTIAL_COMMIT=""
+CLAUDE_PID=""
+TIMED_OUT=""
 
 RESETS_AT=""  # plan_limit: when the limit resets (epoch seconds), set by classify
 log() { echo "[taskpod] $*"; }
@@ -26,23 +38,31 @@ log() { echo "[taskpod] $*"; }
 # line like any other; the page groups the log lines after it under this step.
 step() { echo "TASKPOD_STEP $1 $2"; }
 
-# Writes the termination message and exits. Truncates the summary by bytes until it fits.
-# A plan_limit result carries `resets_at` when Claude Code reported it (BUILD_SPEC 10.3).
-finish() {
-  trap - ERR
+# write_result <result> [commit] [summary]: writes the termination message. Truncates the summary
+# by bytes until it fits. A plan_limit result carries `resets_at` when Claude Code reported it, and
+# a failed run that pushed partial work carries `partial_branch` (BUILD_SPEC 10.3).
+write_result() {
   local result="$1" commit="${2:-}" summary="${3:-}" limit=2000 message clipped
   while :; do
     # iconv -c drops a multi-byte character cut in half by head -c.
     clipped="$(printf '%s' "$summary" | head -c "$limit" | iconv -f UTF-8 -t UTF-8 -c || true)"
     message="$(jq -cn --arg r "$result" --arg c "$commit" --arg s "$clipped" --arg ra "$RESETS_AT" \
+      --arg p "$PARTIAL_BRANCH" \
       '{result: $r} + (if $c != "" then {commit: $c} else {} end) + (if $s != "" then {summary: $s} else {} end)
-       + (if $r == "plan_limit" and ($ra | test("^[0-9]+$")) then {resets_at: ($ra | tonumber)} else {} end)')"
+       + (if $r == "plan_limit" and ($ra | test("^[0-9]+$")) then {resets_at: ($ra | tonumber)} else {} end)
+       + (if $p != "" then {partial_branch: $p} else {} end)')"
     [ "$(printf '%s' "$message" | wc -c)" -le "$MAX_MESSAGE_BYTES" ] && break
     limit=$((limit / 2))
   done
   printf '%s' "$message" > "$TERMINATION_LOG"
-  log "result: $result"
-  [ "$result" = "ok" ] && exit 0 || exit 1
+}
+
+# Writes the termination message and exits.
+finish() {
+  trap - ERR
+  write_result "$@"
+  log "result: $1"
+  [ "$1" = "ok" ] && exit 0 || exit 1
 }
 
 # retry <command...>: up to 3 attempts, 5 and 10 seconds apart. For network steps (clone, push,
@@ -50,7 +70,7 @@ finish() {
 retry() {
   local attempt=1
   until "$@"; do
-    [ "$attempt" -ge 3 ] && return 1
+    [ "$attempt" -ge "${RETRY_ATTEMPTS:-3}" ] && return 1
     log "attempt ${attempt} failed, retrying in $((attempt * 5))s: $1 ${2:-}"
     sleep $((attempt * 5))
     attempt=$((attempt + 1))
@@ -93,10 +113,16 @@ run_claude() {
     "$@" \
     < /dev/null > "$logfile" 2> "$logfile.stderr" &
   pid=$!
+  CLAUDE_PID=$pid
   tail -n +1 -f --pid="$pid" "$logfile" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" &
   follower=$!
 
   while kill -0 "$pid" 2>/dev/null; do
+    if [ -z "$result_seen" ] && [ -n "$SOFT_DEADLINE" ] && [ "$(date +%s)" -ge "$SOFT_DEADLINE" ]; then
+      log "the task's time limit is near; stopping claude to save its work"
+      TIMED_OUT=1
+      break
+    fi
     size="$(stat -c %s "$logfile" 2>/dev/null || echo 0)"
     if [ "$size" != "$last_size" ]; then
       last_size="$size"
@@ -117,14 +143,116 @@ run_claude() {
   kill -KILL -- "-$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   wait "$follower" 2>/dev/null || true
+  CLAUDE_PID=""
   return 0
 }
+
+# stop_claude: on SIGTERM, ends a session that is still running (its whole process group).
+stop_claude() {
+  [ -n "$CLAUDE_PID" ] || return 0
+  kill -TERM -- "-$CLAUDE_PID" 2>/dev/null || true
+  for _ in 1 2 3; do
+    kill -0 -- "-$CLAUDE_PID" 2>/dev/null || return 0
+    sleep 1
+  done
+  kill -KILL -- "-$CLAUDE_PID" 2>/dev/null || true
+  sleep 0.2
+}
+
+# save_partial <reason> [push timeout]: after a failed or stopped run, commits whatever is in the
+# working tree as a clearly labelled WIP commit and pushes it to TASKPOD_WORK_BRANCH, and to no
+# other branch. Opens no pull request. Sets PARTIAL_BRANCH and PARTIAL_COMMIT once the remote
+# work branch holds the work. Best effort: never fails the runner. Runs at most once.
+save_partial() {
+  local reason="$1" push_timeout="${2:-120}" head origin_head
+  [ -n "$SAVE_ENABLED" ] || return 0
+  SAVE_ENABLED=""
+  if [ "${TASKPOD_SAVE_PARTIAL:-1}" = 0 ]; then
+    log "not saving partial work (a revision: the work branch is an open pull request)"
+    return 0
+  fi
+  cd "$REPO_DIR" 2>/dev/null || return 0
+  if [ "$TASKPOD_WORK_BRANCH" = "$TASKPOD_BASE_BRANCH" ]; then
+    log "warning: not saving partial work: the work branch is the base branch"
+    return 0
+  fi
+  git add -A > /dev/null 2>&1 || true
+  if ! git diff --cached --quiet 2>/dev/null; then
+    # --no-verify: a project's commit hooks must not reject unfinished work.
+    if ! git commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
+         -m "Unfinished work, saved automatically after the run stopped (${reason}). No pull request was opened." \
+         -m "Task: ${TASKPOD_TASK_ID}" > /dev/null 2>&1; then
+      log "warning: the partial work could not be committed"
+      return 0
+    fi
+  fi
+  head="$(git rev-parse HEAD 2>/dev/null)" || return 0
+  if [ -n "${WAVEWORK_ORIGIN:-}" ]; then
+    # wavework pushes finished waves to its local origin; keep those too.
+    git fetch --quiet origin > /dev/null 2>&1 || true
+    origin_head="$(git rev-parse -q --verify "refs/remotes/origin/${TASKPOD_BASE_BRANCH}" 2>/dev/null || true)"
+    if [ -n "$origin_head" ] && ! git merge-base --is-ancestor "$origin_head" "$head" 2>/dev/null; then
+      if git merge-base --is-ancestor "$head" "$origin_head" 2>/dev/null; then
+        head="$origin_head"
+      elif git merge --quiet --no-edit --no-verify "$origin_head" > /dev/null 2>&1; then
+        head="$(git rev-parse HEAD)"
+      else
+        git merge --abort > /dev/null 2>&1 || true
+        log "warning: the pushed waves and the working tree diverged; saving the working tree only"
+      fi
+    fi
+  fi
+  if [ "$head" = "$BASE_SHA" ]; then
+    log "no new partial work to save"  # a continued run's earlier work stays on its branch
+    return 0
+  fi
+  log "saving partial work: pushing ${head} to ${TASKPOD_WORK_BRANCH} (no pull request)"
+  if retry timeout "$push_timeout" git push --quiet "$REMOTE_URL" "${head}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+    PARTIAL_BRANCH="$TASKPOD_WORK_BRANCH"
+    PARTIAL_COMMIT="$head"
+    log "partial work pushed to ${TASKPOD_WORK_BRANCH} (${head})"
+  else
+    log "warning: pushing the partial work failed"
+  fi
+}
+
+# fail_with_partial <result> <summary>: saves partial work, then finishes with the result. The
+# result is written first, so it survives even if the pod is killed during the push.
+fail_with_partial() {
+  write_result "$1" "" "$2"
+  trap '' TERM  # a SIGTERM now must not interrupt the save; the kubelet's SIGKILL still ends it
+  save_partial "$1"
+  finish "$1" "$PARTIAL_COMMIT" "$2"
+}
+
+# SIGTERM: the Job deadline, a cancel or a node drain deletes the pod. bash runs this handler as
+# soon as the current foreground command ends (run_claude waits in 1-second steps). Within the
+# termination grace period: stop claude, save partial work with one short push attempt, finish.
+on_term() {
+  trap '' TERM
+  local code=error summary="The runner was stopped (SIGTERM) before it finished"
+  if [ -n "$SOFT_DEADLINE" ] && [ "$(date +%s)" -ge $((TASKPOD_DEADLINE - 30)) ]; then
+    code=timeout
+    summary="The task reached its time limit"
+  fi
+  log "received SIGTERM; stopping"
+  write_result "$code" "" "$summary"
+  stop_claude
+  RETRY_ATTEMPTS=1 save_partial "stopped" "$TERM_PUSH_TIMEOUT"
+  finish "$code" "$PARTIAL_COMMIT" "$summary"
+}
+trap on_term TERM
 
 # classify <log file>: sets CODE and SUMMARY from the session's final events (result.jq).
 # On any result other than ok, writes the final result / limit / retry events (no message
 # content) to stdout, so every failure leaves a real sample (DECISIONS.md: plan_limit).
 classify() {
   local logfile="$1" out
+  if [ -n "$TIMED_OUT" ]; then
+    CODE=timeout
+    SUMMARY="Stopped at the task's time limit before Claude Code finished"
+    return 0
+  fi
   out="$(jq -nR -r -f "$LIB_DIR/result.jq" < "$logfile" 2>/dev/null || true)"
   CODE="$(printf '%s\n' "$out" | head -n 1)"
   SUMMARY="$(printf '%s\n' "$out" | tail -n +2)"
@@ -320,9 +448,12 @@ EOF
 step claude "Run Claude Code"
 log "running claude (max turns ${MAX_TURNS})"
 CLAUDE_LOG="$WORKDIR/claude.jsonl"
+SAVE_ENABLED=1
 run_claude "$CLAUDE_LOG" "$TASK_PROMPT"
 classify "$CLAUDE_LOG"
-[ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+# Any failure from here on keeps the agent's work on the work branch (plan_limit, max_turns, timeout).
+[ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
+SAVE_ENABLED=""
 
 step push "Commit and push ${TASKPOD_WORK_BRANCH}"
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.

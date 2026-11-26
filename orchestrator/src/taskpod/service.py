@@ -15,7 +15,7 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskpod import questions, revise, scope, vault
+from taskpod import partial, questions, revise, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
@@ -102,6 +102,8 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
         "commit_sha": task.commit_sha,
         "continue_branch": task.continue_branch,
         "revised_at": task.revised_at.isoformat() if task.revised_at else None,
+        # The work branch holds a failed run's partial work; "Run again" continues on it by default.
+        "partial_branch": task.work_branch if partial.has_partial_work(task) else None,
         "created_at": task.created_at.isoformat() if task.created_at else None,
         "started_at": task.started_at.isoformat() if task.started_at else None,
         "finished_at": task.finished_at.isoformat() if task.finished_at else None,
@@ -331,14 +333,16 @@ async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: s
     return task
 
 
-async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: str) -> Task:
-    """Queues a failed or cancelled task again, from scratch, with its earlier answers."""
+async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: str, *, fresh: bool = False) -> Task:
+    """Queues a failed or cancelled task again, with its earlier answers. It continues on the partial
+    work an earlier run left on its work branch, unless there is none or `fresh` asks to start over."""
     task = await _own_task_to_run(s, settings, user, task_id)
     if not can_rerun(task):
         raise ServiceError(409, "not_rerunnable", "Only a failed or cancelled task without a pull request can run again.")
     task.depends_pending = None  # a task run again by hand no longer waits for another one
-    await repo.rerun_task(s, task)
-    audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt)
+    keep = partial.can_continue(task) and not fresh
+    await repo.rerun_task(s, task, keep_branch=keep)
+    audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt, continued=keep)
     return task
 
 

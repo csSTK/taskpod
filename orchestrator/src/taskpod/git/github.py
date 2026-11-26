@@ -178,6 +178,15 @@ class GitHubApp:
             return False
         raise GitHostError(f"could not delete {branch} (HTTP {resp.status_code}) {_message(resp)}".strip())
 
+    async def branch_exists(self, repo: str, branch: str) -> bool:
+        token = await self._installation_token(repo, {"contents": "read"})
+        resp = await self._request("GET", f"/repos/{repo}/git/ref/heads/{branch}", token)
+        if resp.status_code == 200:
+            return True
+        if resp.status_code == 404:
+            return False
+        raise GitHostError(f"could not look up {branch} (HTTP {resp.status_code}) {_message(resp)}".strip())
+
 
 def _feedback(item: dict, kind: str, at: str | None, body: str, **extra) -> Feedback | None:
     """One feedback item, or None for Taskpod's own comments and for authors without write access."""

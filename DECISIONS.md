@@ -3,6 +3,56 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Keep the work of a failed run
+
+A run that ended at the plan limit, the turn limit or the Job deadline, or whose pod was killed,
+lost everything the agent wrote. Now the runner saves it, and the next attempt continues on it.
+
+- **What is saved.** Any non-`ok` result after the agent started (plain: the `claude` step;
+  wavework: `next-task`, not `text-to-task`, which writes only beads) commits the working tree as
+  `WIP (taskpod): <title>` with the reason and the `Task:` trailer, `--no-verify` so a project's
+  commit hooks cannot reject unfinished code, and pushes it to `TASKPOD_WORK_BRANCH`. The target is
+  always `<sha>:refs/heads/$TASKPOD_WORK_BRANCH`, never forced; the runner refuses when the work
+  branch equals the base branch. For wavework the waves already pushed to the local origin are
+  merged in first, so finished and half-done waves both survive. Sub-agent worktrees are not saved.
+  No PR is opened. The termination message gets `partial_branch` and `commit`. The result is
+  written before the push, so a pod killed mid-push still reports its real result.
+- **Not for revisions.** A revision runs on an open PR's branch; WIP commits there could be merged
+  by accident. The orchestrator sets `TASKPOD_SAVE_PARTIAL=0` for tasks with a PR, and the runner
+  then saves nothing (as before).
+- **Timeout without depending on SIGTERM.** A pod killed by `activeDeadlineSeconds` is deleted;
+  its termination message is often gone before the loop reads it. So the orchestrator passes the
+  deadline as a Unix time (`TASKPOD_DEADLINE`, Job creation time + pipeline timeout) and the runner
+  stops the agent `TASKPOD_SAVE_RESERVE_SECONDS` (120) before it, saves the work and ends with the
+  new result code `timeout`. `activeDeadlineSeconds` stays the hard limit. Image pull time counts
+  against both, as before; clock skew between orchestrator and node shifts the soft deadline.
+- **SIGTERM** (deadline, cancel, node drain): bash as PID 1 now traps it. The handler runs within a
+  second (run_claude waits in 1 s steps), stops the session's process group, makes one push attempt
+  of at most 10 s, writes the result and exits. `terminationGracePeriodSeconds` went from 5 to 20,
+  which still keeps a cancelled task's pod gone within 30 s (M2 test 6). On DeadlineExceeded the
+  loop now waits for a still-terminating pod (at most timeout + grace + 60 s after the start) and
+  reads its result. Since the runner cannot tell a cancel from a deadline, a cancelled run's work
+  is pushed too; the orchestrator does not record it (the task is already `cancelled`), and the
+  branch cleanup removes it like any other work branch.
+- **When the result is lost anyway** (deadline with the pod already gone, a crash without a
+  termination message), the loop asks the Git host whether the work branch exists
+  (`GitHost.branch_exists`, `contents: read`) and records it as partial work if so.
+- **No new column.** The revise feature's `tasks.continue_branch` and runner variable
+  `TASKPOD_CONTINUE_BRANCH` already mean "the next attempt starts from this branch". A failed or
+  paused run that pushed partial work sets `continue_branch` to its own `work_branch` (any other
+  branch a runner reports is ignored). "Partial work" is: `continue_branch == work_branch`, no
+  PR (with a PR, `continue_branch` means a revision), branch not deleted by the cleanup.
+- **Next attempt.** The plan limit resume keeps the work branch and so continues on it by itself.
+  "Run again" continues by default (same work branch); "Start fresh" (`fresh=1`) takes the old
+  path with a new `…-r<n>` branch and clears `continue_branch`. The old branch is then no longer
+  recorded on the task, so the cleanup does not delete it; it stays on the remote until someone
+  deletes it (accepted: the user chose to leave it). A continued attempt's prompt gets an "Earlier
+  partial work" section; a revision's prompt is unchanged.
+- **Continuing** uses the revise mechanics: the runner clones the work branch and pushes on top.
+  A continued run that adds nothing ends `no_changes`, as a revision does, and the task keeps its
+  partial work for the next try. The branch is based on the base as it was in the first run; it is
+  not rebased.
+
 ## Backend tests in the sandbox
 
 Projects whose backend tests start PostgreSQL through Testcontainers (a Spring Boot app with
@@ -124,8 +174,8 @@ again by hand once the limit reset. Now it pauses and resumes on its own (BUILD_
   and `tasks.plan_limit_resumes` (migration 0004). A held task (Save for later) has no
   `resume_at` and is untouched by the loop.
 - **Next attempt, same work branch.** Resuming increments `attempt` (the Job name contains it),
-  but unlike Run again it keeps the work branch: a run stopped by the limit has pushed nothing
-  (plain pushes only after a successful session, wavework only at its end). The summary of the
+  and keeps the work branch. A run stopped by the limit pushes its partial work there and the
+  resume continues on it ("Keep the work of a failed run"). The summary of the
   stopped run (the limit message) goes into the pause event, not into `tasks.summary`.
 - **The user's other tasks wait too.** The limit belongs to the user's plan, so the loop starts
   none of a user's `queued` tasks while one of their tasks is paused with a `resume_at` in the

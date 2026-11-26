@@ -187,6 +187,32 @@ def test_plan_limit_during_next_task(sandbox):
 
 
 @needs_image
+def test_plan_limit_keeps_pushed_waves_and_the_unfinished_one(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, nt="partial")
+    assert result["result"] == "plan_limit", proc.stdout
+    assert result["partial_branch"] == "claude/task-11111111"
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert git(*gd, "rev-parse", "claude/task-11111111") == result["commit"]
+    assert git(*gd, "log", "-1", "--format=%s", "claude/task-11111111").startswith("WIP (taskpod): ")
+    assert git(*gd, "log", "-1", "--format=%s", "claude/task-11111111~1") == "Wave 1 (e2e-x1.1)"
+    assert git(*gd, "show", "claude/task-11111111:wave2.txt") == "wave two, unfinished"
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "wavework"  # base branch untouched
+    assert "bd dolt push" not in bd_calls(sandbox)
+
+
+@needs_image
+def test_continued_run_builds_on_the_partial_work(sandbox):
+    install_wavework(sandbox)
+    _, first = run(sandbox, nt="partial")
+    proc, result = run(sandbox, extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "ok", proc.stdout
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert git(*gd, "rev-parse", "claude/task-11111111~1") == first["commit"]  # a fast-forward
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "wavework"
+
+
+@needs_image
 def test_closed_epic_without_commits_is_no_changes(sandbox):
     install_wavework(sandbox)
     _, result = run(sandbox, nt="nothing")

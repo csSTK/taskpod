@@ -161,6 +161,7 @@ class FakeGit:
         self.feedback_since: list[datetime | None] = []
         self.comments: list[tuple[int, str]] = []
         self.fail_comment = False
+        self.pushed_branches: set[str] = set()  # what branch_exists reports
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -210,3 +211,6 @@ class FakeGit:
             raise GitHostError("could not comment on pull request #1 (HTTP 403)")
         if not any(marker in b for n, b in self.comments if n == number):
             self.comments.append((number, body))
+
+    async def branch_exists(self, repo: str, branch: str) -> bool:
+        return branch in self.pushed_branches

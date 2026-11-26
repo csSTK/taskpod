@@ -225,10 +225,12 @@ async def start_after(request: Request, task_id: str, body: DependsBody):
 
 
 @router.post("/api/tasks/{task_id}/rerun")
-async def rerun_task(request: Request, task_id: str):
+async def rerun_task(request: Request, task_id: str, fresh: bool = False):
+    """Continues on the task's partial work when there is some; `?fresh=1` starts over."""
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        return service.task_json(await service.rerun_task(s, request.app.state.settings, user, task_id))
+        return service.task_json(await service.rerun_task(s, request.app.state.settings, user, task_id,
+                                                          fresh=fresh))
 
 
 @router.post("/api/tasks/{task_id}/revise")

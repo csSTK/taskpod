@@ -87,3 +87,7 @@ class GitHost(Protocol):
     async def delete_branch(self, repo: str, branch: str) -> bool:
         """Delete a remote branch. False when it was already gone."""
         ...
+
+    async def branch_exists(self, repo: str, branch: str) -> bool:
+        """Whether a remote branch exists (partial work of a pod that ended without a result)."""
+        ...

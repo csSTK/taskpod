@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from taskpod import revise
+from taskpod import partial, revise
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.auth import local, sessions
@@ -221,6 +221,7 @@ async def task_page(request: Request, task_id: str):
                       rerunnable=task.user_id == user.id and service.can_rerun(task),
                       revisable=task.user_id == user.id and service.can_revise(task),
                       revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
+                      partial_work=partial.links(task, request.app.state.settings.git_host),
                       steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
@@ -267,7 +268,8 @@ async def task_start_after(request: Request, task_id: str):
 async def task_rerun(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
-        await service.rerun_task(s, request.app.state.settings, user, task_id)
+        fresh = (await request.form()).get("fresh") == "1"
+        await service.rerun_task(s, request.app.state.settings, user, task_id, fresh=fresh)
     return back(f"/tasks/{task_id}")
 
 

@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import metrics, revise, scope, vault
+from taskpod import metrics, partial, revise, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
@@ -38,6 +38,7 @@ RESULT_FAILURES = {
     "token_rejected": FailureReason.TOKEN_REJECTED,
     "plan_limit": FailureReason.PLAN_LIMIT,
     "max_turns": FailureReason.MAX_TURNS,
+    "timeout": FailureReason.TIMEOUT,
     "push_failed": FailureReason.PUSH_FAILED,
     "pipeline_not_installed": FailureReason.PIPELINE_NOT_INSTALLED,
 }
@@ -60,6 +61,7 @@ class RunnerResult:
     commit: str | None = None
     summary: str | None = None
     resets_at: datetime | None = None  # plan_limit: when the limit resets, if Claude Code said
+    partial_branch: str | None = None  # a failed run pushed its partial work there (BUILD_SPEC 10.3)
 
 
 def parse_termination_message(message: str | None) -> RunnerResult | None:
@@ -76,8 +78,10 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
         resets_at = datetime.fromtimestamp(resets_at, timezone.utc) if isinstance(resets_at, (int, float)) else None
     except (OverflowError, OSError, ValueError):
         resets_at = None
+    partial_branch = data.get("partial_branch")
     return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"),
-                        resets_at=resets_at)
+                        resets_at=resets_at,
+                        partial_branch=partial_branch if isinstance(partial_branch, str) else None)
 
 
 def plan_limit_resume_at(resets_at: datetime | None, at: datetime, retry_seconds: int) -> datetime:
@@ -254,6 +258,15 @@ class Worker:
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "running", Redactor())
 
             if job.failed_reason == "DeadlineExceeded":
+                # The runner saves partial work on SIGTERM: read its result while the pod is there.
+                if pod is not None and pod.terminated and parse_termination_message(pod.termination_message):
+                    await self._handle_result(s, task, pod, timed_out=True)
+                    return
+                grace_ends = (task.started_at or now()) + timedelta(
+                    seconds=self.settings.timeout_for(task.pipeline) + jobs.TERMINATION_GRACE_SECONDS + 60)
+                if pod is not None and not pod.terminated and now() < grace_ends:
+                    return  # still within its termination grace period
+                await self._check_partial_branch(s, task)
                 timeout = self.settings.timeout_for(task.pipeline)
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
                                    f"The task ran longer than {timeout} seconds")
@@ -301,7 +314,9 @@ class Worker:
             return
 
         prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
-        if task.continue_branch:  # a revision: the request is the last part of the prompt
+        if partial.has_partial_work(task):  # continues on the partial work of an earlier run
+            prompt += partial.continue_note(task)
+        elif task.continue_branch:  # a revision: the request is the last part of the prompt
             prompt = revise.compose(prompt, await repo.latest_event(s, task.id, revise.STAGE))
         secret = jobs.task_secret(task, settings, claude_token=claude_token, git_token=git_token,
                                   prompt=prompt, minted_at=now().isoformat())
@@ -333,7 +348,7 @@ class Worker:
             if last is None or line.at > last:
                 await repo.add_event(s, task.id, STAGE_RUNNER, line.text, redactor, at=line.at)
 
-    async def _handle_result(self, s: AsyncSession, task: Task, pod) -> None:
+    async def _handle_result(self, s: AsyncSession, task: Task, pod, *, timed_out: bool = False) -> None:
         result = parse_termination_message(pod.termination_message)
         if result is None:
             job = await self.cluster.get_job(task.job_name)
@@ -341,13 +356,21 @@ class Worker:
                 # A pod killed by the deadline can terminate before the Job is marked
                 # DeadlineExceeded. Wait for the Job condition so a timeout is reported as one.
                 return
+            await self._check_partial_branch(s, task)
             reason = pod.terminated_reason or "no result"
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                f"The runner ended without a result ({reason}, exit code {pod.exit_code})")
             return
         task.summary = result.summary
         task.commit_sha = result.commit
-        if result.result == "ok":
+        if result.result != "ok" and partial.accept_partial_branch(task, result.partial_branch):
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"partial work saved on {task.work_branch} ({result.commit or 'no commit'})", Redactor())
+        if timed_out and result.result != "ok":
+            timeout = self.settings.timeout_for(task.pipeline)
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
+                               f"The task ran longer than {timeout} seconds")
+        elif result.result == "ok":
             task.status = TaskStatus.PUSHING
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
@@ -366,6 +389,10 @@ class Worker:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.PLAN_LIMIT,
                                f"{result.summary or 'The plan limit was reached.'} "
                                f"Gave up after {task.plan_limit_resumes} automatic resumes.")
+        elif result.result == "timeout":
+            timeout = self.settings.timeout_for(task.pipeline)
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
+                               f"The task reached its time limit of {timeout} seconds")
         elif result.result in RESULT_FAILURES:
             await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result], result.summary)
         else:
@@ -387,6 +414,19 @@ class Worker:
             f"paused: plan limit reached{detail}, resumes at {format_utc(task.resume_at)} ({source}); "
             f"automatic resume {task.plan_limit_resumes} of {self.settings.plan_limit_max_resumes}", Redactor())
         await self._finish(s, task, TaskStatus.WAITING, None, None)
+
+    async def _check_partial_branch(self, s: AsyncSession, task: Task) -> None:
+        """A pod that ended without a readable result may still have pushed partial work."""
+        if partial.has_partial_work(task) or task.pr_url:
+            return
+        try:
+            exists = await self.git.branch_exists(task.repo, task.work_branch)
+        except GitHostError as exc:
+            log.warning("checking the work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
+            return
+        if exists and partial.accept_partial_branch(task, task.work_branch):
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"partial work found on {task.work_branch}", Redactor())
 
     async def _read_questions(self, task_id: uuid.UUID, pod_name: str) -> str | None:
         for line in reversed(await self.cluster.pod_logs(pod_name)):

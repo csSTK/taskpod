@@ -46,6 +46,8 @@ run_wavework() {
     || finish clone_failed "" "local clone failed"
   cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
   base_sha="$(git rev-parse HEAD)"
+  BASE_SHA="$base_sha"
+  WAVEWORK_ORIGIN="$origin"  # save_partial also keeps waves already pushed there
 
   # 2. Preconditions, before any model call. Taskpod never runs `wavework init`.
   if [ ! -f .claude/wavework.json ] || [ ! -f .beads/config.yaml ]; then
@@ -116,19 +118,23 @@ answer instead of an option."
   # 4. next-task: implement the epic and push it to the local origin.
   step implement "Implement ${epic} with next-task (${orch_model})"
   log "running next-task ${epic} (model ${orch_model})"
+  SAVE_ENABLED=1
   run_claude "$WORKDIR/next-task.jsonl" "/next-task ${epic}" \
     --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
   classify "$WORKDIR/next-task.jsonl"
-  [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+  # A failure keeps the waves already pushed to the local origin and the working tree (BUILD_SPEC 10.3).
+  [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
 
   # 5. What reached the local origin? Only commits on top of the base count.
   new_sha="$(git -C "$origin" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"
   if [ "$new_sha" = "$base_sha" ]; then
     if [ "$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .status' 2>/dev/null)" = "closed" ]; then
       finish no_changes "" "$SUMMARY"
+    else
+      fail_with_partial error "next-task stopped before pushing. ${SUMMARY}"
     fi
-    finish error "" "next-task stopped before pushing. ${SUMMARY}"
   fi
+  SAVE_ENABLED=""
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
     finish error "" "the base branch was rewritten during the run"
   fi

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 from taskpod.config import Settings
@@ -17,6 +18,7 @@ CONTAINER = "runner"
 RUNNER_UID = 10001
 GIT_TOKEN_DIR = "/secrets/git"
 PROMPT_DIR = "/task"
+TERMINATION_GRACE_SECONDS = 20
 
 
 @dataclass(frozen=True)
@@ -121,17 +123,26 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
     extra = settings.sandbox_env_for(task.repo)
     if extra:
         plain["TASKPOD_EXTRA_ENV"] = ",".join(sorted(extra))
+    # Start from this branch instead of the base branch: a revision continues its PR, a failed or
+    # paused run continues on the partial work it pushed to its work branch.
     continue_branch = getattr(task, "continue_branch", None)
-    if continue_branch:  # start from this branch instead of the base branch (a revision continues its PR)
+    if continue_branch:
         plain["TASKPOD_CONTINUE_BRANCH"] = continue_branch
+    if task.pipeline != "scope":
+        # Partial work (BUILD_SPEC 10.3): the runner stops the agent shortly before the Job's
+        # deadline, so it can still push the agent's work.
+        plain["TASKPOD_DEADLINE"] = str(int(time.time()) + settings.timeout_for(task.pipeline))
+        if getattr(task, "pr_url", None):
+            # A revision works on an open PR's branch: unfinished WIP commits must not land there.
+            plain["TASKPOD_SAVE_PARTIAL"] = "0"
     env += [{"name": k, "value": v} for k, v in plain.items()]
     env += [{"name": k, "value": v} for k, v in extra.items()]
 
     pod_spec: dict = {
         "restartPolicy": "Never",
-        # A cancelled task's pod must be gone within 30 s (M2 test 6); bash as PID 1 ignores
-        # SIGTERM, so the grace period is what bounds it.
-        "terminationGracePeriodSeconds": 5,
+        # On SIGTERM the runner pushes partial work (one push of at most 10 s), then exits. A
+        # cancelled task's pod must still be gone within 30 s (M2 test 6), so the grace period stays short.
+        "terminationGracePeriodSeconds": TERMINATION_GRACE_SECONDS,
         "automountServiceAccountToken": False,
         "enableServiceLinks": False,
         "securityContext": {

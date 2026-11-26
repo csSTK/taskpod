@@ -1,12 +1,14 @@
 """Tests that need neither Postgres nor a cluster."""
 
 import base64
+import time
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 
 from conftest import CLAUDE_TOKEN, MASTER_KEY, make_settings
-from taskpod import vault
+from taskpod import partial, vault
 from taskpod.config import ConfigError, Settings
 from taskpod.db.models import Task
 from taskpod.db.repo import work_branch_for
@@ -126,7 +128,7 @@ def test_job_manifest_follows_spec():
     assert spec["ttlSecondsAfterFinished"] == 600
     pod = spec["template"]["spec"]
     assert pod["restartPolicy"] == "Never"
-    assert pod["terminationGracePeriodSeconds"] == 5
+    assert pod["terminationGracePeriodSeconds"] == 20  # room to push partial work on SIGTERM
     assert pod["automountServiceAccountToken"] is False
     assert pod["runtimeClassName"] == "gvisor"
     assert pod["securityContext"]["runAsNonRoot"] is True
@@ -154,6 +156,50 @@ def test_job_manifest_follows_spec():
     labels = m["metadata"]["labels"]
     assert labels["taskpod/task-id"] == "12345678-0000-0000-0000-000000000000"
     assert "taskpod/user-id" in labels
+
+
+def _env(manifest: dict) -> dict:
+    return {e["name"]: e.get("value") for e in manifest["spec"]["template"]["spec"]["containers"][0]["env"]}
+
+
+def test_job_manifest_deadline_and_partial_work():
+    before = int(time.time())
+    env = _env(jobs.job_manifest(_task(), make_settings(task_timeout_seconds=1800), runtime_class=None))
+    assert before + 1800 <= int(env["TASKPOD_DEADLINE"]) <= int(time.time()) + 1800
+    assert "TASKPOD_CONTINUE_BRANCH" not in env and "TASKPOD_SAVE_PARTIAL" not in env
+    # Continuing on partial work uses the same variable as a revision.
+    env = _env(jobs.job_manifest(_task(continue_branch="claude/task-12345678"), make_settings(), runtime_class=None))
+    assert env["TASKPOD_CONTINUE_BRANCH"] == "claude/task-12345678"
+    # A revision works on an open PR: the runner must not push WIP commits there.
+    env = _env(jobs.job_manifest(_task(continue_branch="claude/task-12345678", pr_url="https://github.com/a/b/pull/1"),
+                                 make_settings(), runtime_class=None))
+    assert env["TASKPOD_SAVE_PARTIAL"] == "0"
+
+
+def test_partial_work_is_only_the_tasks_own_branch():
+    task = _task()
+    assert not partial.accept_partial_branch(task, "main")
+    assert not partial.accept_partial_branch(task, None)
+    assert task.continue_branch is None
+    assert partial.accept_partial_branch(task, "claude/task-12345678")
+    assert task.continue_branch == "claude/task-12345678" and partial.has_partial_work(task)
+    # Not when deleted by the cleanup, and never on a task with a PR (there it means a revision).
+    assert not partial.has_partial_work(_task(continue_branch="claude/task-12345678",
+                                              branch_deleted_at=datetime.now(timezone.utc)))
+    assert not partial.has_partial_work(_task(continue_branch="claude/task-12345678", work_branch="claude/x-r2"))
+    with_pr = _task(pr_url="https://github.com/a/b/pull/1")
+    assert not partial.accept_partial_branch(with_pr, "claude/task-12345678")
+
+
+def test_termination_message_with_partial_branch():
+    r = parse_termination_message('{"result": "plan_limit", "commit": "abc", "partial_branch": "claude/x"}')
+    assert (r.result, r.commit, r.partial_branch) == ("plan_limit", "abc", "claude/x")
+    assert parse_termination_message('{"result": "max_turns", "partial_branch": 5}').partial_branch is None
+
+
+def test_continue_note_names_branch_and_base():
+    note = partial.continue_note(_task(base_branch="develop"))
+    assert "claude/task-12345678" in note and "develop...HEAD" in note and "WIP (taskpod)" in note
 
 
 def test_job_manifest_api_key_mode_sets_only_the_api_key():

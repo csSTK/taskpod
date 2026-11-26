@@ -132,26 +132,31 @@ async def answer_task(session: AsyncSession, task: Task, answers: str, redactor:
     await add_event(session, task.id, "answers", answers, redactor)
 
 
-async def rerun_task(session: AsyncSession, task: Task) -> None:
-    """Requeue a failed or cancelled task from scratch as its next attempt (BUILD_SPEC 9).
+async def rerun_task(session: AsyncSession, task: Task, *, keep_branch: bool = False) -> None:
+    """Requeue a failed or cancelled task as its next attempt (BUILD_SPEC 9).
 
-    It gets a new work branch: an earlier attempt may have pushed the old one, and the runner
-    never force-pushes.
+    From scratch it gets a new work branch: an earlier attempt may have pushed the old one, and the
+    runner never force-pushes. `keep_branch` continues on the work branch with the partial work an
+    earlier run pushed there (`continue_branch`, set by the worker).
     """
     task.attempt += 1
-    task.work_branch = f"{work_branch_for(task.id, task.ticket_key)}-r{task.attempt}"
+    if not keep_branch:
+        task.work_branch = f"{work_branch_for(task.id, task.ticket_key)}-r{task.attempt}"
+        task.continue_branch = None
     task.status = TaskStatus.QUEUED
     for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "branch_deleted_at",
                   "started_at", "finished_at", "resume_at"):
         setattr(task, field, None)
     task.plan_limit_resumes = 0
-    await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}", Redactor())
+    how = f", continuing on the partial work on {task.work_branch}" if keep_branch else ""
+    await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}{how}", Redactor())
 
 
 async def resume_task(session: AsyncSession, task: Task, why: str) -> None:
     """Queue a task paused by the plan limit again, as its next attempt (BUILD_SPEC 9).
 
-    Same work branch: a run that hit the plan limit pushed nothing.
+    Same work branch. If the run pushed partial work there, the worker set `continue_branch` to it,
+    so this attempt continues on it.
     """
     task.attempt += 1
     task.status = TaskStatus.QUEUED

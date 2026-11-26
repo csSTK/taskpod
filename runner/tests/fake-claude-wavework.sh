@@ -29,6 +29,10 @@ TASKPOD_QUESTIONS $q" ;;
       nothing) echo closed > /tmp/fake-epic-status; result "Nothing to change; epic closed." ;;
       stopped) result "Stopped: child e2e-x1.1 is blocked." ;;
       plan)    cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
+      # One wave pushed to the local origin, the next one half written, then the plan limit.
+      partial) echo "wave one" >> README.md && git add -A && git commit -qm "Wave 1 (e2e-x1.1)" \
+                 && git push -q origin HEAD:main && echo "wave two, unfinished" > wave2.txt
+               cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
     esac ;;
   *) result "unexpected prompt" true ;;
 esac

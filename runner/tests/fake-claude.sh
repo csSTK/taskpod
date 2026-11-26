@@ -23,6 +23,9 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   orphan)    echo "hello" >> README.md; sleep 600 & cat /fixtures/ok.jsonl ;;
   # Hangs without ever writing a result: only the Job deadline may stop that.
   silent)    echo "hello" >> README.md; head -n 1 /fixtures/ok.jsonl; sleep 8; cat /fixtures/ok.jsonl ;;
+  # Works on, and never finishes: only the time limit or SIGTERM ends it.
+  slow)      echo "half done" >> README.md; echo "new" > new-file.txt; head -n 1 /fixtures/ok.jsonl
+             touch /out/claude-started; sleep 600 ;;
   scope)     echo "stray edit" >> README.md
              jq -cn --arg r $'I read README.md.\nTASKPOD_SCOPE {"reply":"Which `README` section?","options":[{"label":"Top","recommended":true}],"draft":{"title":"Docs"}}' \
                '{type:"result",subtype:"success",is_error:false,num_turns:2,result:$r}' ;;

@@ -17,8 +17,15 @@
       {% if rerunnable %}
       <form method="post" action="/tasks/{{ task.id }}/rerun">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" id="rerun">Run again</button>
+        <button type="submit" id="rerun"{% if partial_work %} title="Continue on the partial work on {{ partial_work.branch }}"{% endif %}>{% if partial_work %}Continue{% else %}Run again{% endif %}</button>
       </form>
+      {% if partial_work %}
+      <form method="post" action="/tasks/{{ task.id }}/rerun">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="fresh" value="1">
+        <button type="submit" class="secondary" id="rerun-fresh" title="Run again on a new branch from {{ task.base_branch }}">Start fresh</button>
+      </form>
+      {% endif %}
       {% endif %}
       {% if cancellable %}
       <form method="post" action="/tasks/{{ task.id }}/cancel">
@@ -39,6 +46,11 @@
 <main class="run">
   {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
   {% if task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
+  {% if partial_work %}<p class="card" id="partial-work">The unfinished work of this run is saved on
+    <a href="{{ partial_work.tree }}"><code>{{ partial_work.branch }}</code></a>
+    (<a href="{{ partial_work.compare }}">compare with {{ task.base_branch }}</a>). No pull request was opened.
+    {% if task.status == "waiting" %}When the task resumes, it continues from there.{% endif %}
+    {% if rerunnable %}<strong>Continue</strong> runs again on this branch and picks up from there; <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}</p>{% endif %}
   {% if dependency %}{% set dep_link %}<a href="/tasks/{{ dependency.id }}">#{{ dependency.short_id }} {{ dependency.title }}</a>{% endset %}
   {% if task.status == "waiting" and task.depends_pending %}
   {% if dependency.status in ("failed", "cancelled") %}

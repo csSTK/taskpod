@@ -109,7 +109,9 @@ def git(*args, cwd=None):
 
 
 def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, secrets_writable=False,
-                   image=IMAGE, fake_claude="fake-claude.sh", fake_bd=None):
+                   image=IMAGE, fake_claude="fake-claude.sh", fake_bd=None, stop_when_started=False):
+    """Runs the image like a Job would. `stop_when_started`: once the fake claude runs, stop the
+    container as the kubelet stops a pod: SIGTERM, then SIGKILL after a 20 s grace period."""
     env = {
         "TASKPOD_TASK_ID": "11111111-2222-3333-4444-555555555555",
         "TASKPOD_REPO": "acme/shop",
@@ -144,11 +146,23 @@ def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, se
         args += ["-v", f"{HERE / fake_bd}:/fake/bd:ro"]
     for k, v in env.items():
         args += ["-e", f"{k}={v}"]
+    name = f"taskpod-test-{os.getpid()}-{time.monotonic_ns()}"
+    args[3:3] = ["--name", name]
     if command:
         args += ["--entrypoint", "bash", image, "-c", command]
     else:
         args.append(image)
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    if stop_when_started:
+        started = sandbox / "out" / "claude-started"
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as running:
+            deadline = time.monotonic() + 60
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.5)
+            subprocess.run(["docker", "stop", "-t", "20", name], capture_output=True, timeout=60)
+            stdout, stderr = running.communicate(timeout=60)
+        proc = subprocess.CompletedProcess(args, running.returncode, stdout, stderr)
+    else:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
     term = sandbox / "out" / "termination-log"
     result = json.loads(term.read_text()) if term.exists() else None
     return proc, result
@@ -317,11 +331,26 @@ def test_token_rejected(sandbox):
     assert all('"type":"assistant"' not in line for line in events)
 
 
+WORK = "claude/task-11111111"
+
+
+def remote_git(sandbox: Path, *args) -> str:
+    return git("--git-dir", str(sandbox / "remote" / "repo.git"), *args)
+
+
 @needs_image
-def test_max_turns_does_not_push(sandbox):
-    _, result = run_entrypoint(sandbox, "max_turns")
+def test_max_turns_pushes_partial_work_to_the_work_branch(sandbox):
+    proc, result = run_entrypoint(sandbox, "max_turns")
     assert result["result"] == "max_turns"
-    assert remote_branches(sandbox) == ["main"]
+    assert result["partial_branch"] == WORK
+    assert remote_branches(sandbox) == [WORK, "main"]
+    assert remote_git(sandbox, "rev-parse", WORK) == result["commit"]
+    message = remote_git(sandbox, "log", "-1", "--format=%B", WORK)
+    assert message.startswith("WIP (taskpod): Add hello to README")
+    assert "(max_turns)" in message and "Task: 11111111-2222-3333-4444-555555555555" in message
+    assert "half" in remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert remote_git(sandbox, "log", "-1", "--format=%s", "main") == "init"  # base branch untouched
+    assert f"partial work pushed to {WORK}" in proc.stdout
 
 
 @needs_image
@@ -330,6 +359,64 @@ def test_plan_limit(sandbox):
     assert result["result"] == "plan_limit"
     assert result["resets_at"] == 1795021200
     assert "plan limit resets at 2026-11-18 17:00 UTC" in proc.stdout
+    # Nothing was changed, so there is no partial work to push.
+    assert "partial_branch" not in result
+    assert remote_branches(sandbox) == ["main"]
+    assert "no new partial work to save" in proc.stdout
+
+
+@needs_image
+def test_time_limit_stops_the_agent_and_saves_its_work(sandbox):
+    # The runner stops the agent TASKPOD_SAVE_RESERVE_SECONDS (default 120) before the deadline:
+    # here 20 s after the start, so the fake agent has written its files by then.
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, "slow", extra_env={"TASKPOD_DEADLINE": str(int(time.time()) + 140)})
+    assert time.monotonic() - started < 60, proc.stdout
+    assert result["result"] == "timeout", proc.stdout + proc.stderr
+    assert result.get("partial_branch") == WORK, proc.stdout
+    assert remote_git(sandbox, "show", f"{WORK}:new-file.txt") == "new"
+    assert "time limit is near" in proc.stdout
+
+
+@needs_image
+def test_sigterm_saves_partial_work_within_the_grace_period(sandbox):
+    proc, result = run_entrypoint(sandbox, "slow", stop_when_started=True)
+    assert proc.returncode == 1, proc.stdout + proc.stderr  # finished itself, not killed (137)
+    assert result["result"] == "error" and "SIGTERM" in result["summary"]
+    assert result["partial_branch"] == WORK
+    assert remote_git(sandbox, "rev-parse", WORK) == result["commit"]
+    assert "half done" in remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert "(stopped)" in remote_git(sandbox, "log", "-1", "--format=%B", WORK)
+
+
+@needs_image
+def test_continued_run_builds_on_the_partial_work(sandbox):
+    # "Run again" (or the plan limit resume) continues on the work branch: TASKPOD_CONTINUE_BRANCH.
+    _, first = run_entrypoint(sandbox, "max_turns")
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_CONTINUE_BRANCH": WORK})
+    assert result["result"] == "ok", proc.stdout
+    assert remote_git(sandbox, "rev-parse", f"{WORK}~1") == first["commit"]  # a fast-forward on top
+    readme = remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert "half" in readme and "hello" in readme
+    assert "partial_branch" not in result
+
+
+@needs_image
+def test_no_partial_work_on_a_revision(sandbox):
+    # A revision works on an open PR's branch: no WIP commits there.
+    proc, result = run_entrypoint(sandbox, "max_turns", extra_env={"TASKPOD_SAVE_PARTIAL": "0"})
+    assert result["result"] == "max_turns" and "partial_branch" not in result
+    assert remote_branches(sandbox) == ["main"]
+    assert "not saving partial work" in proc.stdout
+
+
+@needs_image
+def test_continued_run_that_fails_again_adds_its_work_on_top(sandbox):
+    _, first = run_entrypoint(sandbox, "max_turns")
+    _, second = run_entrypoint(sandbox, "max_turns", extra_env={"TASKPOD_CONTINUE_BRANCH": WORK})
+    assert second["result"] == "max_turns" and second["partial_branch"] == WORK
+    assert remote_git(sandbox, "rev-parse", f"{WORK}~1") == first["commit"]
+    assert remote_git(sandbox, "rev-parse", WORK) == second["commit"]
 
 
 @needs_image
