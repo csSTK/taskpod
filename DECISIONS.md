@@ -3,6 +3,61 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Backend tests in the sandbox
+
+Projects whose backend tests start PostgreSQL through Testcontainers (a Spring Boot app with
+`@ServiceConnection`, a Python app with `testcontainers.postgres`) cannot run them in a sandbox:
+no Docker. The in-pod PostgreSQL ("Test database and time zones" below) was there, but nothing
+told the project's tests to use it, and the data could grow to 6.5 GB of a 10 GiB pod.
+
+Checked against the official docs (November 2026):
+
+- **Testcontainers Java has no "use an existing service" or "skip" setting.** Its configuration
+  (env `TESTCONTAINERS_*`, `~/.testcontainers.properties`) covers the Docker host, Ryuk, image
+  overrides and startup checks only; `DOCKER_HOST` still needs a Docker daemon. The `jdbc:tc:`
+  URL always starts a container (host and port are ignored). JUnit 5's
+  `@Testcontainers(disabledWithoutDocker = true)`: "Whether tests should be disabled (rather than
+  failing) when Docker is not available".
+- **Testcontainers Python**: same, only Docker socket, Ryuk and registry settings.
+- **Spring Boot**: `@ServiceConnection` connection details "take precedence over any
+  connection-related configuration properties", so `SPRING_DATASOURCE_URL` from the environment
+  (property source 5, above `application.properties`) cannot redirect a test that declares the
+  container; the container must not be declared. `@DynamicPropertySource` and
+  `@TestPropertySource` rank above environment variables.
+- **pytest-postgresql** has `postgresql_noproc` for an existing server (host, port, user,
+  password, dbname via fixture, flags or ini).
+
+Choices:
+
+- **No `TESTCONTAINERS_*` variables are exported**: none of them helps without Docker. The agent is
+  told there is no Docker and not to try, and to use the project's own external-database switch.
+- **Exported**: `TASKPOD_POSTGRES_URL` (unchanged), `TASKPOD_POSTGRES_JDBC_URL`
+  (`jdbc:postgresql://127.0.0.1:5432/postgres?user=taskpod`), `DATABASE_URL` (common convention)
+  and `PG*`. `DATABASE_URL` and `PG*` only when not already set, so `sandbox.env`/`repoEnv` win.
+  No `SPRING_DATASOURCE_*`: it would change every Spring app's tests, including ones that use
+  another database on purpose; a repo can set it through `sandbox.repoEnv`.
+- **`sandbox.env` and `sandbox.repoEnv`** (plain values, JSON to the orchestrator): a switch such
+  as `SPRING_PROFILES_ACTIVE=taskpod` per repository. Names Taskpod sets itself are rejected in
+  the chart (`checks.yaml`) and again in the orchestrator's config. `TASKPOD_EXTRA_ENV` lists the
+  added names, and the agent's instructions repeat them.
+- **The target repository decides**: Taskpod does not patch test setups. README "Tests with a
+  database" has the patterns. The agent may change the test setup only if the task asks for it,
+  otherwise it names the tests it could not run.
+- **Instructions**: one `SANDBOX_NOTE` built by the entrypoint after the database started (or
+  failed), used by the plain task prompt and wavework's `--append-system-prompt`.
+- **Disk**: on top of `fsync`, `synchronous_commit`, `full_page_writes` off (PostgreSQL
+  "Non-Durable Settings"): `wal_level=minimal` (needs `max_wal_senders=0`, else the server does
+  not start), `max_wal_size=256MB` and `min_wal_size=32MB` instead of 1 GB/80 MB. The docs
+  recommend a larger `max_wal_size` for speed; we trade some checkpoint I/O for disk, and it is a
+  soft limit. `temp_file_limit=2GB` per process cancels a runaway query instead of filling the
+  pod. Table data itself is not capped: tests that keep creating databases should drop them, and
+  the agent is told so.
+- **Maven and Gradle proxy**: neither reads `HTTPS_PROXY` (Maven's proxy guide documents only
+  `settings.xml`; Resolver's system-property mode is off by default and "not recommended"). The
+  entrypoint writes the egress proxy into `~/.m2/settings.xml` (an `http` and an `https` entry)
+  and `~/.gradle/gradle.properties` (`systemProp.http(s).proxyHost/Port`), unless the image has
+  them. `nonProxyHosts` keeps `localhost|127.0.0.1` direct.
+
 ## No background commands in a session
 
 A wavework task started its test suite in the background and ended its turn to wait. Claude Code

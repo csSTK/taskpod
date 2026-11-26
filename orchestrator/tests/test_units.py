@@ -172,6 +172,47 @@ def test_job_manifest_without_proxy_or_runtime_class():
     assert "HTTPS_PROXY" not in names
 
 
+def test_sandbox_env_from_chart_values():
+    s = Settings.from_env({
+        **REQUIRED_ENV,
+        "TASKPOD_SANDBOX_ENV": '{"TZ": "Europe/Berlin", "CI": true, "JOBS": 2}',
+        "TASKPOD_SANDBOX_REPO_ENV": '{"acme/shop": {"SPRING_PROFILES_ACTIVE": "taskpod", "TZ": "UTC"}}',
+    })
+    assert s.sandbox_env_for("acme/other") == {"TZ": "Europe/Berlin", "CI": "true", "JOBS": "2"}
+    assert s.sandbox_env_for("acme/shop") == {"TZ": "UTC", "CI": "true", "JOBS": "2",
+                                              "SPRING_PROFILES_ACTIVE": "taskpod"}
+
+
+@pytest.mark.parametrize("env", [
+    {"TASKPOD_SANDBOX_ENV": '{"TASKPOD_REPO": "x"}'},
+    {"TASKPOD_SANDBOX_ENV": '{"anthropic_api_key": "x"}'},
+    {"TASKPOD_SANDBOX_ENV": '{"CLAUDE_CODE_OAUTH_TOKEN": "x"}'},
+    {"TASKPOD_SANDBOX_ENV": '{"HTTPS_PROXY": "x"}'},
+    {"TASKPOD_SANDBOX_REPO_ENV": '{"acme/shop": {"NO_PROXY": "*"}}'},
+    {"TASKPOD_SANDBOX_ENV": '{"not-a-name": "x"}'},
+    {"TASKPOD_SANDBOX_ENV": '{"A": {"nested": 1}}'},
+    {"TASKPOD_SANDBOX_REPO_ENV": '{"acme/shop": ["A=1"]}'},
+])
+def test_sandbox_env_rejects_reserved_or_invalid_entries(env):
+    with pytest.raises(ConfigError, match="TASKPOD_SANDBOX_"):
+        Settings.from_env({**REQUIRED_ENV, **env})
+
+
+def test_job_manifest_adds_sandbox_env_last_and_names_it():
+    settings = make_settings(sandbox_env={"TZ": "Europe/Berlin"},
+                             sandbox_repo_env={"acme/shop": {"DATABASE_URL": "postgresql://x/app_test"},
+                                               "acme/other": {"NOPE": "1"}})
+    c = jobs.job_manifest(_task(), settings, runtime_class=None)["spec"]["template"]["spec"]["containers"][0]
+    names = [e["name"] for e in c["env"]]
+    assert names[-2:] == ["TZ", "DATABASE_URL"]
+    env = {e["name"]: e.get("value") for e in c["env"]}
+    assert env["DATABASE_URL"] == "postgresql://x/app_test"
+    assert env["TASKPOD_EXTRA_ENV"] == "DATABASE_URL,TZ"
+    assert "NOPE" not in env
+    plain = jobs.job_manifest(_task(), make_settings(), runtime_class=None)
+    assert "TASKPOD_EXTRA_ENV" not in {e["name"] for e in plain["spec"]["template"]["spec"]["containers"][0]["env"]}
+
+
 def test_task_secret():
     s = jobs.task_secret(_task(), make_settings(), claude_token="c", git_token="g", prompt="do it",
                          minted_at="2026-01-01T00:00:00+00:00")

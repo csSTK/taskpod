@@ -81,7 +81,9 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
     assert nt[nt.index("--model") + 1] == "opus"  # models.orchestration
     for call in (t2t, nt):
         assert call[call.index("--disallowedTools") + 1] == "AskUserQuestion"
-        assert "unattended run" in call[call.index("--append-system-prompt") + 1]
+        system = call[call.index("--append-system-prompt") + 1]
+        assert "unattended run" in system
+        assert "There is no Docker" in system and "$TASKPOD_POSTGRES_URL" in system
         assert "--bare" not in call
 
     calls = bd_calls(sandbox)

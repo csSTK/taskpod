@@ -87,6 +87,12 @@ spec:
             {{- with .Values.sandbox.resources }}
             - {name: TASKPOD_SANDBOX_RESOURCES, value: {{ toJson . | quote }}}
             {{- end }}
+            {{- with .Values.sandbox.env }}
+            - {name: TASKPOD_SANDBOX_ENV, value: {{ toJson . | quote }}}
+            {{- end }}
+            {{- with .Values.sandbox.repoEnv }}
+            - {name: TASKPOD_SANDBOX_REPO_ENV, value: {{ toJson . | quote }}}
+            {{- end }}
             - {name: TASKPOD_EGRESS_PROXY_URL, value: {{ include "taskpod.proxyUrl" . | quote }}}
             - {name: TASKPOD_EGRESS_PROXY_HOSTS, value: {{ include "taskpod.allowedHosts" . | replace "\n" "," | quote }}}
             - {name: TASKPOD_PUBLIC_URL, value: {{ if .Values.ingress.host }}{{ printf "%s://%s" (ternary "https" "http" (not (empty .Values.ingress.tls))) .Values.ingress.host | quote }}{{ else }}""{{ end }}}

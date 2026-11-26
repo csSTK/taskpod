@@ -115,7 +115,14 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
         "TASKPOD_GIT_AUTHOR_NAME": settings.git_author_name,
         "TASKPOD_GIT_AUTHOR_EMAIL": settings.git_author_email,
     }
+    # Extra env from the chart (sandbox.env, sandbox.repoEnv), e.g. a switch that points the
+    # project's tests at the sandbox's PostgreSQL. Config validation keeps it off the names set
+    # here. TASKPOD_EXTRA_ENV lists the names, so the runner can tell the agent about them.
+    extra = settings.sandbox_env_for(task.repo)
+    if extra:
+        plain["TASKPOD_EXTRA_ENV"] = ",".join(sorted(extra))
     env += [{"name": k, "value": v} for k, v in plain.items()]
+    env += [{"name": k, "value": v} for k, v in extra.items()]
 
     pod_spec: dict = {
         "restartPolicy": "Never",

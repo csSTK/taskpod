@@ -188,10 +188,66 @@ def test_throwaway_postgis_database_and_time_zones(sandbox):
     assert result["result"] == "ok", proc.stdout + proc.stderr
     assert "[taskpod] test database ready: postgresql://taskpod@127.0.0.1:5432/postgres" in proc.stdout
     assert (sandbox / "out" / "db").read_text().split()[-1].startswith("3.")  # PostGIS version
-    env = (sandbox / "out" / "claude-env").read_text()
-    assert "TASKPOD_POSTGRES_URL=postgresql://taskpod@127.0.0.1:5432/postgres" in env
+    env = dict(line.split("=", 1) for line in (sandbox / "out" / "claude-env").read_text().splitlines()
+               if "=" in line)
+    assert env["TASKPOD_POSTGRES_URL"] == "postgresql://taskpod@127.0.0.1:5432/postgres"
+    assert env["DATABASE_URL"] == "postgresql://taskpod@127.0.0.1:5432/postgres"
+    assert env["TASKPOD_POSTGRES_JDBC_URL"] == "jdbc:postgresql://127.0.0.1:5432/postgres?user=taskpod"
+    assert (env["PGHOST"], env["PGPORT"], env["PGUSER"], env["PGDATABASE"]) == (
+        "127.0.0.1", "5432", "taskpod", "postgres")
+    # Test settings: small WAL, no durability, a cap on temporary files (DECISIONS.md).
+    settings = dict(line.split("|") for line in (sandbox / "out" / "db-settings").read_text().split())
+    assert settings == {"fsync": "off", "full_page_writes": "off", "max_wal_senders": "0",
+                        "max_wal_size": "256MB", "synchronous_commit": "off",
+                        "temp_file_limit": "2GB", "wal_level": "minimal"}
+    # The agent is told how to reach it, and not to start Docker.
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "127.0.0.1:5432" in prompt and "$TASKPOD_POSTGRES_JDBC_URL" in prompt
+    assert "There is no Docker" in prompt and "Testcontainers" in prompt
     proc, _ = run_entrypoint(sandbox, "noop", command="TZ=Europe/Berlin date +%Z")
     assert proc.stdout.strip() in ("CET", "CEST")
+
+
+@needs_image
+def test_installation_env_wins_and_is_named_to_the_agent(sandbox):
+    # sandbox.env / sandbox.repoEnv arrive as plain pod env plus TASKPOD_EXTRA_ENV (orchestrator).
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={
+        "DATABASE_URL": "postgresql://taskpod@127.0.0.1:5432/app_test",
+        "SPRING_PROFILES_ACTIVE": "taskpod",
+        "TASKPOD_EXTRA_ENV": "DATABASE_URL,SPRING_PROFILES_ACTIVE",
+    })
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    env = (sandbox / "out" / "claude-env").read_text().splitlines()
+    assert "DATABASE_URL=postgresql://taskpod@127.0.0.1:5432/app_test" in env
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "for this repository, usually for its tests: DATABASE_URL, SPRING_PROFILES_ACTIVE." in prompt
+
+
+@needs_image
+def test_maven_and_gradle_get_the_egress_proxy(sandbox):
+    proc, result = run_entrypoint(
+        sandbox, "edit", extra_env={"HTTPS_PROXY": "http://taskpod-egress-proxy.ns.svc.cluster.local:3128"},
+        command="/entrypoint.sh; cat ~/.m2/settings.xml ~/.gradle/gradle.properties")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    out = proc.stdout
+    assert out.count("<host>taskpod-egress-proxy.ns.svc.cluster.local</host><port>3128</port>") == 2
+    assert "<protocol>https</protocol>" in out and "<nonProxyHosts>localhost|127.0.0.1</nonProxyHosts>" in out
+    assert "systemProp.https.proxyHost=taskpod-egress-proxy.ns.svc.cluster.local" in out
+    assert "systemProp.http.proxyPort=3128" in out
+
+
+@needs_image
+def test_without_postgres_the_agent_is_told_there_is_none(sandbox):
+    # A custom image without PostgreSQL: no database variables, and the note says so.
+    proc, result = run_entrypoint(
+        sandbox, "edit",
+        command="mkdir -p /tmp/nopg && export PATH=/fake:$PATH && "
+                "sed 's#/usr/lib/postgresql/16/bin#/tmp/nopg#' /entrypoint.sh > /tmp/e.sh && bash /tmp/e.sh")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    env = (sandbox / "out" / "claude-env").read_text()
+    assert "DATABASE_URL" not in env and "TASKPOD_POSTGRES_URL" not in env
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "There is no Docker" in prompt and "127.0.0.1:5432" not in prompt
 
 
 @needs_image

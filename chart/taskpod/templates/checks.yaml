@@ -13,6 +13,17 @@ message naming the check and the fix. Cluster checks only run against a live clu
 {{- $_ := required "auth.oidc.clientSecretRef is required with auth.mode=oidc" .Values.auth.oidc.clientSecretRef -}}
 {{- end -}}
 {{- if and (not .Values.postgres.bundled) (not .Values.postgres.externalUrlSecretRef) }}{{ fail "postgres.externalUrlSecretRef is required when postgres.bundled=false" }}{{ end -}}
+{{- /* Same rule as the orchestrator's config check (config.py), so a bad name fails here, not in a crash loop. */ -}}
+{{- $envSets := dict "sandbox.env" (.Values.sandbox.env | default dict) -}}
+{{- range $repo, $vars := (.Values.sandbox.repoEnv | default dict) }}{{ $_ := set $envSets (printf "sandbox.repoEnv[%s]" $repo) ($vars | default dict) }}{{ end -}}
+{{- range $where, $vars := $envSets -}}
+{{- range $name, $_ := $vars -}}
+{{- $upper := upper $name -}}
+{{- if or (hasPrefix "TASKPOD_" $upper) (hasPrefix "ANTHROPIC_" $upper) (hasPrefix "CLAUDE_CODE_" $upper) (has $upper (list "HTTPS_PROXY" "HTTP_PROXY" "NO_PROXY" "DISABLE_AUTOUPDATER" "ENABLE_CLAUDEAI_MCP_SERVERS" "HOME" "PATH")) -}}
+{{- fail (printf "%s: %s is set by Taskpod and cannot be overridden" $where $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 
 {{- if include "taskpod.live" . -}}
 {{- $ns := .Release.Namespace -}}

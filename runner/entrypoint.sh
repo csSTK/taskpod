@@ -164,7 +164,14 @@ git config --global credential."https://${TASKPOD_GIT_HOST}".helper \
   "!f() { test \"\$1\" = get || exit 0; echo username=x-access-token; printf 'password=%s\n' \"\$(cat '$GIT_TOKEN_FILE')\"; }; f"
 
 # Throwaway PostgreSQL 16 with PostGIS for the project's tests, on 127.0.0.1 only, gone with the
-# pod. Trust auth, no fsync. A custom image without it, or a failed start, only logs a warning.
+# pod. Trust auth. A custom image without it, or a failed start, only logs a warning.
+# Settings for tests, not durability (PostgreSQL docs "Non-Durable Settings"), and small WAL: the
+# data counts against the pod's ephemeral-storage limit (DECISIONS.md "Backend tests in the
+# sandbox"). wal_level=minimal needs max_wal_senders=0. temp_file_limit cancels a runaway query.
+# Variables set through sandbox.env / sandbox.repoEnv (e.g. DATABASE_URL) win over these defaults.
+# SANDBOX_NOTE tells the agent about the database; the pipelines put it into their instructions.
+SANDBOX_NOTE="There is no Docker in this sandbox and it cannot be installed or started, so \
+Testcontainers and docker compose do not work here; do not try."
 start_postgres() {
   local bin=/usr/lib/postgresql/16/bin data="$WORKDIR/postgres"
   [ -x "$bin/initdb" ] || return 0
@@ -172,14 +179,64 @@ start_postgres() {
   if "$bin/initdb" -D "$data/data" -U taskpod --auth=trust -E UTF8 --locale=C.UTF-8 > "$data/initdb.log" 2>&1 \
      && "$bin/pg_ctl" -D "$data/data" -l "$data/server.log" -w -t 60 start \
           -o "-c listen_addresses=127.0.0.1 -p 5432 -k $data -c fsync=off -c synchronous_commit=off \
-              -c full_page_writes=off -c dynamic_shared_memory_type=mmap" > /dev/null 2>&1; then
-    export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=taskpod PGDATABASE=postgres
+              -c full_page_writes=off -c dynamic_shared_memory_type=mmap \
+              -c wal_level=minimal -c max_wal_senders=0 -c max_wal_size=256MB -c min_wal_size=32MB \
+              -c temp_file_limit=2GB" > /dev/null 2>&1; then
     export TASKPOD_POSTGRES_URL="postgresql://taskpod@127.0.0.1:5432/postgres"
+    export TASKPOD_POSTGRES_JDBC_URL="jdbc:postgresql://127.0.0.1:5432/postgres?user=taskpod"
+    export PGHOST="${PGHOST:-127.0.0.1}" PGPORT="${PGPORT:-5432}" PGUSER="${PGUSER:-taskpod}" \
+      PGDATABASE="${PGDATABASE:-postgres}" DATABASE_URL="${DATABASE_URL:-$TASKPOD_POSTGRES_URL}"
     log "test database ready: $TASKPOD_POSTGRES_URL (PostgreSQL 16 with PostGIS)"
+    SANDBOX_NOTE="A throwaway PostgreSQL 16 server with PostGIS runs on 127.0.0.1:5432 (user \
+taskpod, no password needed, database postgres; you may create more databases). Its URL is in \
+\$TASKPOD_POSTGRES_URL (also \$DATABASE_URL unless set otherwise), the JDBC URL in \
+\$TASKPOD_POSTGRES_JDBC_URL, and PGHOST, PGPORT, PGUSER and PGDATABASE are set, so psql works \
+as is. Its data counts against this sandbox's disk limit: drop large databases you no longer \
+need. ${SANDBOX_NOTE} Run tests that would start a database container against this server \
+instead, through the project's own switch for an external database if it has one (look in its \
+README, test configuration and CI). If it has none, do not rework the project's test setup \
+unless the task asks for it; run what you can and name the tests you could not run in your \
+summary."
   else
     log "warning: the test database did not start; see $data"
     tail -n 5 "$data/initdb.log" "$data/server.log" 2>/dev/null | sed 's/^/[taskpod]   /' || true
+    SANDBOX_NOTE="${SANDBOX_NOTE} There is no test database in this sandbox either."
   fi
+}
+# Maven and Gradle do not read HTTPS_PROXY, so a Java build could not download dependencies through
+# the egress proxy. Write it into their user config, unless the image already has one. The proxy
+# needs no credentials. The test database on 127.0.0.1 stays direct.
+configure_jvm_proxy() {
+  local hostport host port
+  [ -n "${HTTPS_PROXY:-}" ] || return 0
+  hostport="${HTTPS_PROXY#*://}"
+  hostport="${hostport%%/*}"
+  host="${hostport%:*}"
+  port="${hostport##*:}"
+  [ "$host" != "$hostport" ] || port=80
+  if [ ! -e "$HOME/.m2/settings.xml" ]; then
+    mkdir -p "$HOME/.m2"
+    cat > "$HOME/.m2/settings.xml" <<EOF
+<settings>
+  <proxies>
+    <proxy><id>taskpod-https</id><active>true</active><protocol>https</protocol><host>${host}</host><port>${port}</port><nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>
+    <proxy><id>taskpod-http</id><active>true</active><protocol>http</protocol><host>${host}</host><port>${port}</port><nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>
+  </proxies>
+</settings>
+EOF
+  fi
+  if [ ! -e "$HOME/.gradle/gradle.properties" ]; then
+    mkdir -p "$HOME/.gradle"
+    printf 'systemProp.%s.proxyHost=%s\nsystemProp.%s.proxyPort=%s\nsystemProp.%s.nonProxyHosts=localhost|127.0.0.1\n' \
+      https "$host" https "$port" https http "$host" http "$port" http > "$HOME/.gradle/gradle.properties"
+  fi
+}
+
+# The extra variables an installation sets for this repository's tests (orchestrator, sandbox.env).
+sandbox_extra_env_note() {
+  [ -n "${TASKPOD_EXTRA_ENV:-}" ] || return 0
+  SANDBOX_NOTE="${SANDBOX_NOTE} The installation sets these environment variables for this \
+repository, usually for its tests: ${TASKPOD_EXTRA_ENV//,/, }."
 }
 # ---- scope pipeline: one agent turn of a scoping chat (BUILD_SPEC 15.1) ----
 # Read-only: the Git token can only read, the edit tools are disabled and nothing is pushed.
@@ -205,6 +262,8 @@ run_scope() {
 
 # Scoping is read-only and runs no tests, so it gets no database.
 [ "$PIPELINE" = scope ] || start_postgres
+sandbox_extra_env_note
+configure_jvm_proxy
 
 case "$PIPELINE" in
   plain) ;;
@@ -237,16 +296,13 @@ Rules:
 - Work only inside the current repository directory.
 - Do not run `git push`, do not create branches, and do not open pull requests. The change is
   committed and pushed for you after you finish.
-- If the project has tests, run the relevant ones and make them pass. A throwaway PostgreSQL 16
-  server with PostGIS runs on 127.0.0.1:5432 (user taskpod, no password, URL in
-  $TASKPOD_POSTGRES_URL). There is no Docker.
+- If the project has tests, run the relevant ones and make them pass.
 - For browser tests, download the browser of the project's Playwright version first, for example
   `npx playwright install chromium` (without --with-deps: the system libraries are installed).
 - Finish with a short summary of what you changed and why.
 
-The task:
-
 EOF
+  printf 'The sandbox: %s\n\nThe task:\n\n' "$SANDBOX_NOTE"
   cat "$PROMPT_FILE"
 )"
 

@@ -337,7 +337,7 @@ The loop must be idempotent and safe to restart: all state lives in Postgres and
 Base: `ubuntu:24.04`. Contents:
 
 - `git`, `ca-certificates`, `curl`, `jq`, `ripgrep`, build basics, `tzdata`.
-- PostgreSQL 16 with PostGIS, which the entrypoint starts as a throwaway test database on 127.0.0.1:5432 (`TASKPOD_POSTGRES_URL`). Optional for custom images.
+- PostgreSQL 16 with PostGIS, which the entrypoint starts as a throwaway test database on 127.0.0.1:5432 with test settings (no fsync, small WAL, a temporary file limit). It exports `TASKPOD_POSTGRES_URL`, `TASKPOD_POSTGRES_JDBC_URL`, and `DATABASE_URL` and `PG*` unless they are already set, and the agent's instructions name it and say there is no Docker. Optional for custom images.
 - Claude Code CLI, installed with the official native installer. Pin the version with a build argument and record it as an image label.
 - A non-root user `runner` (uid 10001) with home `/home/runner` and a writable `/work`.
 - `entrypoint.sh`.
@@ -365,6 +365,8 @@ Environment, from a per-task Secret with the same name as the Job that has an `o
 | `NO_PROXY` | `localhost,127.0.0.1,::1` |
 
 Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`.
+
+Extra plain environment from chart values `sandbox.env` (all repositories) and `sandbox.repoEnv` (`"owner/name": {...}`, wins over `env`), after the variables above, plus `TASKPOD_EXTRA_ENV` with their names. Names starting with `TASKPOD_`, `ANTHROPIC_` or `CLAUDE_CODE_`, the proxy variables, `DISABLE_AUTOUPDATER`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `HOME` and `PATH` are rejected at install and at orchestrator start.
 
 The prompt is mounted as a file at `/task/prompt.md` from the same Secret.
 
@@ -517,6 +519,7 @@ Standard Kubernetes NetworkPolicy filters by IP and port, not by host name. A ho
 - The egress proxy is a forward proxy (for example Squid or tinyproxy) that permits `CONNECT` only to hosts in `egress.allowedHosts`.
 - Default `egress.allowedHosts`: `api.anthropic.com`, `cdn.playwright.dev` and `playwright.download.prss.microsoft.com` (browser downloads), the configured Git host and its API host. Confirm the complete list of hosts Claude Code needs in subscription mode against its network documentation during M3, and add them.
 - Teams can add hosts (package registries) in chart values.
+- Maven and Gradle ignore `HTTPS_PROXY`; the entrypoint writes the proxy into `~/.m2/settings.xml` and `~/.gradle/gradle.properties` unless the image has them.
 
 If the cluster's network plugin does not enforce NetworkPolicy, the proxy is still configured through `HTTPS_PROXY`, but a pod could bypass it. Preflight detects this and the task page shows a warning.
 
@@ -595,6 +598,8 @@ sandbox:
   eventRetentionDays: 30
   needsInputDays: 14
   resources: {}
+  env: {}                # extra task pod env, all repositories
+  repoEnv: {}            # "owner/name": {NAME: value}
 
 egress:
   allowedHosts: [api.anthropic.com, platform.claude.com, cdn.playwright.dev, playwright.download.prss.microsoft.com]

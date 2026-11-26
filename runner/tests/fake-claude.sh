@@ -8,7 +8,11 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   commit)    echo "hello" >> README.md; git add -A; git commit -qm "agent commit"; cat /fixtures/ok.jsonl ;;
   noop)      cat /fixtures/ok.jsonl ;;
   db)        psql -v ON_ERROR_STOP=1 -Atc "CREATE EXTENSION postgis" -c "SELECT postgis_lib_version()" \
-               > /out/db 2>&1; echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
+               > /out/db 2>&1
+             psql -Atc "SELECT name || '|' || current_setting(name) FROM pg_settings WHERE name IN
+               ('fsync','full_page_writes','synchronous_commit','wal_level','max_wal_senders',
+                'max_wal_size','temp_file_limit')" > /out/db-settings 2>&1
+             echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
   bad_token) cat /fixtures/invalid_token.jsonl; exit 1 ;;
   max_turns) echo "half" >> README.md; cat /fixtures/max_turns.jsonl; exit 1 ;;
   plan)      cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
