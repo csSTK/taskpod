@@ -154,6 +154,8 @@ class FakeGit:
         self.fail_pr = False
         self.deleted_branches: list[str] = []
         self.existing_branches: set[str] | None = None  # None: every branch exists
+        self.merged: set[str] = set()  # PR URLs that count as merged
+        self.merge_checks: list[str] = []
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -173,6 +175,10 @@ class FakeGit:
         if pr.head not in self.prs:
             self.prs[pr.head] = (pr, f"https://github.com/{pr.repo}/pull/{len(self.prs) + 1}")
         return self.prs[pr.head][1]
+
+    async def pull_request_merged(self, repo: str, pr_url: str) -> bool:
+        self.merge_checks.append(pr_url)
+        return pr_url in self.merged
 
     async def delete_branch(self, repo: str, branch: str) -> bool:
         if self.existing_branches is not None and branch not in self.existing_branches:

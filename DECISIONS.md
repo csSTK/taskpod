@@ -3,6 +3,46 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Start after and overlap warnings
+
+Two tasks on the same repository ran at the same time, both changed the migrations and a shared
+function, and their PRs conflicted. A task can now wait for another one (BUILD_SPEC 7, 8, 9, 15).
+
+- **`waiting` plus a dependency, not a new status.** A task that starts after another one is
+  `waiting` with `depends_on` (the task) and `depends_pending` (`done` or `merged`). `waiting`
+  already uses no slot, and Start now and Cancel already work on it; a new status would have to be
+  added to every list of statuses for nothing. The worker only releases `waiting` tasks whose
+  `depends_pending` is set, so other `waiting` tasks (Save for later, and a later `resume_at`
+  for plan limits) are left alone. `depends_pending` is cleared when the task is released, started
+  by hand or run again; `depends_on` stays as a record ("Set to start after …").
+- **Own tasks on the same repository only.** Tasks are visible only to their submitter and admins,
+  so a dependency on someone else's task would show a task the user cannot open. There is no team
+  model yet; the overlap warning likewise lists only the user's own tasks. The base branch may
+  differ (it does count for the warning).
+- **Finished means `done` (PR opened) by default, or `merged`.** `merged` is what avoids the
+  conflict: the dependent run clones the base branch after the first change is in. The worker asks
+  the GitHub App (`GET /repos/{repo}/pulls/{n}`, token with `pull_requests: read`) at most every
+  60 s and only while some task waits for a merge, once per PR. Polling, since the cluster has no
+  inbound webhooks. A PR closed without merging is not detected: the task keeps waiting and the
+  user starts or cancels it.
+- **A failed or cancelled dependency** leaves the task `waiting` and the task page says it will
+  not start by itself. If the dependency is run again and opens a PR, the task is released after
+  all.
+- **Cycles** can only arise when a dependency is set on an existing task
+  (`POST /api/tasks/{id}/start-after`); the chain from the chosen task is walked and a cycle is
+  rejected with 422 `dependency_cycle`. A new task cannot be part of a cycle.
+- **Overlap warning without blocking.** `POST /api/tasks` returns `overlaps` (the user's other
+  unfinished tasks on the same repository and base branch). The task form lists them with a
+  one-click "Start after this" (it submits the form with the dependency); the browser filters the
+  list by the chosen repository and base branch. The task page of a `queued` or `waiting` task
+  without a dependency shows the same list with "Start after" buttons, which also covers API and
+  no-JS submissions. A queued task may be promoted before the user clicks; then only Cancel is left.
+- **Not built (follow-up):** basing the new run on the dependency's PR branch (a stacked PR).
+  The PR would target a `claude/…` branch, and a squash merge of the first PR leaves duplicate
+  commits in the second; "after merged" covers the conflict case without that.
+- **Migration `0004`.** Other branches in flight may also add a `0004`; whichever merges second
+  renumbers its revision and `down_revision`.
+
 ## No background commands in a session
 
 A wavework task started its test suite in the background and ended its turn to wait. Claude Code

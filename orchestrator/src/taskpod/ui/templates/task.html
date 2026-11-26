@@ -28,7 +28,7 @@
       {% endif %}
     </div>
     <p class="run-facts">
-      <span><strong class="s-text s-{{ task.status }}" id="task-status" data-status="{{ task.status }}">{{ m.STATUS_TEXT.get(task.status, task.status) }}</strong>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
+      <span><strong class="s-text s-{{ task.status }}" id="task-status" data-status="{{ task.status }}">{% if task.status == "waiting" and task.depends_pending %}Waiting for another task{% else %}{{ m.STATUS_TEXT.get(task.status, task.status) }}{% endif %}</strong>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
       <span>{{ task.base_branch }} → <code>{{ task.work_branch }}</code></span>
       <span>{{ task.pipeline }} pipeline</span>
       <span>{{ task.isolation or "not started" }}{% if task.isolation %} sandbox{% endif %}</span>
@@ -39,6 +39,36 @@
 <main class="run">
   {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
   {% if task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
+  {% if dependency %}{% set dep_link %}<a href="/tasks/{{ dependency.id }}">#{{ dependency.short_id }} {{ dependency.title }}</a>{% endset %}
+  {% if task.status == "waiting" and task.depends_pending %}
+  {% if dependency.status in ("failed", "cancelled") %}
+  <p class="card error-card" id="dependency">This task waits for {{ dep_link }}, which {{ dependency.status }}. It will not start by itself: start it now, cancel it, or run {{ dependency.title }} again.</p>
+  {% else %}
+  <p class="card" id="dependency">Waits for {{ dep_link }} ({{ m.STATUS_TEXT.get(dependency.status, dependency.status) }}{% if dependency.pr_url %}, <a href="{{ dependency.pr_url }}">PR {{ '#' ~ dependency.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}). It starts by itself once {{ start_when[task.depends_pending] }}.</p>
+  {% endif %}
+  {% else %}
+  <p class="muted" id="dependency">Set to start after {{ dep_link }}.</p>
+  {% endif %}{% endif %}
+  {% if dependents %}
+  <p class="muted" id="dependents">Waiting for this task: {% for t in dependents %}<a href="/tasks/{{ t.id }}">#{{ t.short_id }} {{ t.title }}</a>{{ ", " if not loop.last }}{% endfor %}.</p>
+  {% endif %}
+  {% if overlaps %}
+  <section class="banner warn" id="overlaps">
+    <p><strong>You have other unfinished tasks on {{ task.repo }} ({{ task.base_branch }}).</strong> Tasks that change the same code at the same time conflict. This task can start after one of them instead.</p>
+    <ul>
+      {% for t in overlaps %}
+      <li><a href="/tasks/{{ t.id }}">#{{ t.short_id }} {{ t.title }}</a> <span class="muted">· {{ m.STATUS_TEXT.get(t.status, t.status) }}</span>
+        <form method="post" action="/tasks/{{ task.id }}/start-after" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="task_id" value="{{ t.id }}">
+          <button type="submit" name="start_when" value="done" class="secondary small">Start after its PR is opened</button>
+          <button type="submit" name="start_when" value="merged" class="secondary small">…is merged</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
   {% if task.summary %}<section class="card"><h2>Summary</h2><div class="summary">{{ task.summary }}</div></section>{% endif %}
 {% if questions %}
 <section class="card questions" aria-labelledby="questions-title">

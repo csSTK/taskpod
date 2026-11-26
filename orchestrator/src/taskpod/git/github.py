@@ -90,6 +90,15 @@ class GitHubApp:
             raise GitHostError(f"could not open pull request (HTTP {resp.status_code}) {_message(resp)}".strip())
         return resp.json()["html_url"]
 
+    async def pull_request_merged(self, repo: str, pr_url: str) -> bool:
+        number = pr_url.rstrip("/").rsplit("/", 1)[-1]
+        if not number.isdigit():
+            raise GitHostError(f"not a pull request URL: {pr_url}")
+        token = await self._installation_token(repo, {"pull_requests": "read"})
+        resp = await self._request("GET", f"/repos/{repo}/pulls/{number}", token)
+        if resp.status_code != 200:
+            raise GitHostError(f"could not read pull request #{number} (HTTP {resp.status_code}) {_message(resp)}".strip())
+        return bool(resp.json().get("merged"))
 
     async def delete_branch(self, repo: str, branch: str) -> bool:
         if not branch.startswith("claude/"):

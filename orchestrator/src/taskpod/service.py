@@ -27,6 +27,11 @@ log = logging.getLogger("taskpod.service")
 TOKEN_LIFETIME = timedelta(days=365)
 EXPIRY_WARNING = timedelta(days=30)
 CANCELLABLE = (TaskStatus.WAITING, TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.NEEDS_INPUT)
+# Tasks that are not finished yet: a new task on the same repository and base branch overlaps them.
+OVERLAPPING = (TaskStatus.WAITING, TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.PUSHING,
+               TaskStatus.NEEDS_INPUT)
+# "Start after": when the task it waits for counts as finished.
+START_WHEN = {"done": "its pull request is opened", "merged": "its pull request is merged"}
 
 _TOKEN_SHAPES = {
     # `claude setup-token` output, and Anthropic API keys
@@ -88,6 +93,8 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
             for q in questions.parse_questions(task.questions)
         ],
         "summary": task.summary,
+        "depends_on": str(task.depends_on) if task.depends_on else None,
+        "depends_pending": task.depends_pending,
         "pr_url": task.pr_url,
         "commit_sha": task.commit_sha,
         "created_at": task.created_at.isoformat() if task.created_at else None,
@@ -132,7 +139,7 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
 
 async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, title: str,
                       prompt: str, ticket_key: str | None = None, base_branch: str | None = None,
-                      hold: bool = False) -> Task:
+                      hold: bool = False, start_after: str | None = None, start_when: str | None = None) -> Task:
     if user.accepted_notice_at is None:
         raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
     if not user.has_token:
@@ -146,12 +153,113 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
     base_branch = (base_branch or "main").strip()
     if not _BRANCH.match(base_branch) or ".." in base_branch:
         raise ServiceError(422, "invalid_task", "That is not a valid branch name.")
+    dependency = None
+    if (start_after or "").strip():
+        dependency = await _dependency(s, user, repo_name, start_after)
+        when = _start_when(start_when)
     task = await repo.create_task(
         s, user=user, repo=repo_name, title=title[:300], prompt=prompt, pipeline=settings.pipeline_for(repo_name),
-        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch, hold=hold,
+        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch, hold=hold or bool(dependency),
     )
+    if dependency:
+        await _wait_for(s, task, dependency, when)
     audit(log, "task_submitted", user_id=str(user.id), task_id=str(task.id), repo=repo_name, pipeline=task.pipeline)
     return task
+
+
+# Start after (dependencies) and overlap warnings
+
+def _start_when(value: str | None) -> str:
+    value = (value or "done").strip()
+    if value not in START_WHEN:
+        raise ServiceError(422, "invalid_dependency", "Start after must wait for `done` or `merged`.")
+    return value
+
+
+async def _dependency(s: AsyncSession, user: User, repo_name: str, dep_id: str, *,
+                      for_task: Task | None = None) -> Task:
+    """The task to start after: one of this user's own tasks on the same repository, not in a cycle."""
+    try:
+        did = uuid.UUID(str(dep_id).strip())
+    except ValueError:
+        raise ServiceError(422, "invalid_dependency", "Start after: no such task.") from None
+    dep = await s.get(Task, did)
+    if dep is None or dep.user_id != user.id:
+        raise ServiceError(422, "invalid_dependency", "Start after: pick one of your own tasks.")
+    if dep.repo != repo_name:
+        raise ServiceError(422, "invalid_dependency", f"Start after: pick a task on {repo_name}.")
+    if for_task is not None:
+        seen, cur = set(), dep
+        while cur is not None and cur.id not in seen:
+            if cur.id == for_task.id:
+                raise ServiceError(422, "dependency_cycle",
+                                   "Start after: that task already waits for this one.")
+            seen.add(cur.id)
+            cur = await s.get(Task, cur.depends_on) if cur.depends_on else None
+    return dep
+
+
+async def _wait_for(s: AsyncSession, task: Task, dep: Task, when: str) -> None:
+    task.depends_on = dep.id
+    task.depends_pending = when
+    task.status = TaskStatus.WAITING
+    await repo.add_event(s, task.id, "orchestrator",
+                         f"waits for task {dep.short_id} ({dep.title}) until {START_WHEN[when]}", Redactor())
+
+
+async def set_dependency(s: AsyncSession, settings: Settings, user: User, task_id: str,
+                         dep_id: str | None, when: str | None = None) -> Task:
+    """Makes a `waiting` or `queued` task wait for another task, or (`dep_id` None) stop waiting.
+
+    A task that stops waiting stays `waiting` until its submitter starts it.
+    """
+    task = await _own_task_to_run(s, settings, user, task_id)
+    if task.status not in (TaskStatus.WAITING, TaskStatus.QUEUED):
+        raise ServiceError(409, "not_waiting", f"A task that is {task.status} cannot wait for another task.")
+    if dep_id:
+        when = _start_when(when)
+        dep = await _dependency(s, user, task.repo, dep_id, for_task=task)
+        await _wait_for(s, task, dep, when)
+    elif task.depends_pending:
+        task.depends_pending = None
+        task.status = TaskStatus.WAITING
+        await repo.add_event(s, task.id, "orchestrator", "no longer waits for another task", Redactor())
+    audit(log, "task_dependency", user_id=str(user.id), task_id=str(task.id),
+          depends_on=str(task.depends_on) if task.depends_pending else None)
+    return task
+
+
+async def overlapping_tasks(s: AsyncSession, user: User, repo_name: str, base_branch: str, *,
+                            exclude: uuid.UUID | None = None) -> list[Task]:
+    """This user's unfinished tasks on the same repository and base branch, oldest first."""
+    query = (select(Task).where(Task.user_id == user.id, Task.repo == repo_name, Task.base_branch == base_branch,
+                                Task.status.in_(OVERLAPPING)).order_by(Task.created_at).limit(20))
+    if exclude is not None:
+        query = query.where(Task.id != exclude)
+    return list((await s.execute(query)).scalars())
+
+
+async def dependency_candidates(s: AsyncSession, user: User) -> list[Task]:
+    """Tasks the form offers for "Start after": unfinished ones and recent ones with a PR."""
+    rows = await s.execute(
+        select(Task).where(Task.user_id == user.id, Task.status.in_((*OVERLAPPING, TaskStatus.DONE)))
+        .order_by(Task.created_at.desc()).limit(50))
+    return list(rows.scalars())
+
+
+async def dependency_of(s: AsyncSession, task: Task) -> Task | None:
+    return await s.get(Task, task.depends_on) if task.depends_on else None
+
+
+async def dependents_of(s: AsyncSession, task: Task) -> list[Task]:
+    """Tasks that still wait for this one."""
+    rows = await s.execute(select(Task).where(Task.depends_on == task.id, Task.depends_pending.is_not(None),
+                                              Task.status == TaskStatus.WAITING).order_by(Task.created_at))
+    return list(rows.scalars())
+
+
+def overlap_json(task: Task) -> dict:
+    return {"id": str(task.id), "title": task.title, "status": task.status, "base_branch": task.base_branch}
 
 
 async def visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, limit: int = 200) -> list[Task]:
@@ -208,7 +316,9 @@ async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: s
     if task.status != TaskStatus.WAITING:
         raise ServiceError(409, "not_waiting", f"A task that is {task.status} cannot be started.")
     task.status = TaskStatus.QUEUED
-    await repo.add_event(s, task.id, "orchestrator", "started by its submitter", Redactor())
+    note = " without waiting for the task before it" if task.depends_pending else ""
+    task.depends_pending = None
+    await repo.add_event(s, task.id, "orchestrator", f"started by its submitter{note}", Redactor())
     audit(log, "task_started", user_id=str(user.id), task_id=str(task.id))
     return task
 
@@ -218,6 +328,7 @@ async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: s
     task = await _own_task_to_run(s, settings, user, task_id)
     if not can_rerun(task):
         raise ServiceError(409, "not_rerunnable", "Only a failed or cancelled task without a pull request can run again.")
+    task.depends_pending = None  # a task run again by hand no longer waits for another one
     await repo.rerun_task(s, task)
     audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt)
     return task
@@ -352,7 +463,8 @@ def scope_json(sc: ScopeSession, messages: list[ScopeMessage]) -> dict:
 
 async def task_from_scope(s: AsyncSession, settings: Settings, user: User, scope_id: str, *,
                           title: str | None = None, prompt: str | None = None,
-                          hold: bool = False) -> Task:
+                          hold: bool = False, start_after: str | None = None,
+                          start_when: str | None = None) -> Task:
     """Creates the task from the chat's draft (or the edited title and text) and links the two."""
     sc = await get_scope(s, user, scope_id, lock=True)
     if sc.task_id:
@@ -360,7 +472,8 @@ async def task_from_scope(s: AsyncSession, settings: Settings, user: User, scope
     draft = scope.load_draft(sc.draft)
     task = await create_task(s, settings, user, repo_name=sc.repo, base_branch=sc.base_branch,
                              title=title if title is not None else draft["title"],
-                             prompt=prompt if prompt is not None else draft["task_text"], hold=hold)
+                             prompt=prompt if prompt is not None else draft["task_text"], hold=hold,
+                             start_after=start_after, start_when=start_when)
     sc.task_id = task.id
     sc.status = ScopeStatus.CLOSED
     sc.updated_at = repo.now()

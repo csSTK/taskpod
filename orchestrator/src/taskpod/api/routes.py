@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -36,6 +36,13 @@ class TaskBody(Strict):
     ticket_key: str | None = Field(default=None, max_length=100)
     base_branch: str | None = Field(default=None, max_length=200)
     hold: bool = False
+    start_after: str | None = Field(default=None, max_length=64)  # task id; the new task waits for it
+    start_when: Literal["done", "merged"] = "done"
+
+
+class DependsBody(Strict):
+    task_id: str | None = Field(default=None, max_length=64)  # null: stop waiting
+    when: Literal["done", "merged"] = "done"
 
 
 class AnswerItem(Strict):
@@ -63,6 +70,8 @@ class ScopeTaskBody(Strict):
     title: str | None = Field(default=None, max_length=300)
     prompt: str | None = Field(default=None, max_length=100_000)
     hold: bool = False
+    start_after: str | None = Field(default=None, max_length=64)
+    start_when: Literal["done", "merged"] = "done"
 
 
 class LoginBody(Strict):
@@ -163,8 +172,15 @@ async def create_task(request: Request, body: TaskBody):
         user = await _user(request, s)
         task = await service.create_task(
             s, request.app.state.settings, user, repo_name=body.repo, title=body.title, prompt=body.prompt,
-            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold)
-        return service.task_json(task)
+            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold,
+            start_after=body.start_after, start_when=body.start_when)
+        return await _with_overlaps(s, user, task)
+
+
+async def _with_overlaps(s, user: User, task: Task) -> dict:
+    """The new task, plus the submitter's other unfinished tasks on the same repo and base branch."""
+    others = await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
+    return {**service.task_json(task), "overlaps": [service.overlap_json(t) for t in others]}
 
 
 @router.get("/api/tasks")
@@ -194,6 +210,14 @@ async def start_task(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         return service.task_json(await service.start_task(s, request.app.state.settings, user, task_id))
+
+
+@router.post("/api/tasks/{task_id}/start-after")
+async def start_after(request: Request, task_id: str, body: DependsBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.set_dependency(
+            s, request.app.state.settings, user, task_id, body.task_id, body.when))
 
 
 @router.post("/api/tasks/{task_id}/rerun")
@@ -250,8 +274,9 @@ async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         task = await service.task_from_scope(s, request.app.state.settings, user, scope_id,
-                                             title=body.title, prompt=body.prompt, hold=body.hold)
-        return service.task_json(task)
+                                             title=body.title, prompt=body.prompt, hold=body.hold,
+                                             start_after=body.start_after, start_when=body.start_when)
+        return await _with_overlaps(s, user, task)
 
 
 @router.get("/api/tasks/{task_id}/events")
