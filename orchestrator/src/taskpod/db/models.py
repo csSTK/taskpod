@@ -85,6 +85,11 @@ class Task(Base):
     commit_sha: Mapped[str | None] = mapped_column(Text)
     summary: Mapped[str | None] = mapped_column(Text)
     branch_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # "Start after": the task this one waits for, and while it still waits, for what (`done`: its PR
+    # is opened, `merged`: its PR is merged). `depends_pending` is cleared when the task is released
+    # or started by hand; `depends_on` stays as a record.
+    depends_on: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
+    depends_pending: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

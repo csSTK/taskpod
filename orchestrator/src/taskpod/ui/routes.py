@@ -152,7 +152,8 @@ async def tasks_page(request: Request, status: str = "all"):
         user = await page_user(request, s)
         tasks, filters = _filtered(await service.visible_tasks(s, user), status)
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
-                      repos=request.app.state.settings.allowed_repos)
+                      repos=request.app.state.settings.allowed_repos,
+                      candidates=await service.dependency_candidates(s, user))
 
 
 @router.post("/tasks")
@@ -166,7 +167,7 @@ async def tasks_submit(request: Request):
                     s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
                     title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
                     ticket_key=str(form.get("ticket_key", "")), base_branch=str(form.get("base_branch", "") or "main"),
-                    hold="hold" in form)
+                    hold="hold" in form, **_start_after(form))
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -176,7 +177,14 @@ async def tasks_submit(request: Request):
                 tasks, filters = _filtered(await service.visible_tasks(s2, user), "all")
                 return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter="all",
                               error=exc.message, form=dict(form),
-                              repos=request.app.state.settings.allowed_repos, status=exc.status)
+                              repos=request.app.state.settings.allowed_repos, status=exc.status,
+                              candidates=await service.dependency_candidates(s2, user))
+
+
+def _start_after(form) -> dict:
+    """"Start after" from a task form: the one-click overlap button wins over the select."""
+    return {"start_after": str(form.get("start_after_click") or form.get("start_after") or "") or None,
+            "start_when": str(form.get("start_when") or "done")}
 
 
 @router.get("/tasks/{task_id}")
@@ -187,7 +195,16 @@ async def task_page(request: Request, task_id: str):
         questions = None
         if task.status == TaskStatus.NEEDS_INPUT:
             questions = parse_questions(task.questions)
+        dependents = await service.dependents_of(s, task)
+        overlaps = []
+        if task.user_id == user.id and task.status in (TaskStatus.WAITING, TaskStatus.QUEUED) \
+                and not task.depends_pending:
+            waiting_for_this = {t.id for t in dependents}
+            overlaps = [t for t in await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
+                        if t.id not in waiting_for_this]
         return render(request, "task.html", user, task=task, questions=questions,
+                      dependency=await service.dependency_of(s, task), dependents=dependents, overlaps=overlaps,
+                      start_when=service.START_WHEN,
                       cancellable=task.status in service.CANCELLABLE,
                       startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
                       rerunnable=task.user_id == user.id and service.can_rerun(task),
@@ -220,6 +237,16 @@ async def task_start(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         await service.start_task(s, request.app.state.settings, user, task_id)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/start-after")
+async def task_start_after(request: Request, task_id: str):
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.set_dependency(s, request.app.state.settings, user, task_id,
+                                     str(form.get("task_id") or "") or None, str(form.get("start_when") or "done"))
     return back(f"/tasks/{task_id}")
 
 
@@ -284,7 +311,12 @@ async def scope_page(request: Request, scope_id: str):
         messages = await service.scope_messages(s, sc)
         draft = scope_mod.load_draft(sc.draft)
         last_agent = max((m.id for m in messages if m.role == "agent"), default=None)
+        overlaps, candidates = [], []
+        if not sc.task_id:
+            overlaps = await service.overlapping_tasks(s, user, sc.repo, sc.base_branch)
+            candidates = [t for t in await service.dependency_candidates(s, user) if t.repo == sc.repo]
         return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
+                      overlaps=overlaps, candidates=candidates,
                       readiness=scope_mod.readiness(draft), last_agent=last_agent,
                       busy=sc.status in ScopeStatus.BUSY, loads=json.loads)
 
@@ -314,7 +346,7 @@ async def scope_task(request: Request, scope_id: str):
         task = await service.task_from_scope(
             s, request.app.state.settings, user, scope_id,
             title=str(form["title"]) if "title" in form else None,
-            prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form)
+            prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form, **_start_after(form))
     return back(f"/tasks/{task.id}")
 
 

@@ -404,3 +404,27 @@
   form.querySelector("h3").tabIndex = -1;
   show(0);
 })();
+
+// New-task form: the overlap warning and the "Start after" list follow the chosen repository and
+// base branch. Without JS the warning lists every unfinished task and the server checks the choice.
+(function () {
+  const box = document.querySelector("[data-overlap][data-filter]");
+  const form = box ? box.closest("form") : null;
+  if (!form || !form.elements.repo || !form.elements.base_branch) return;
+  const repo = form.elements.repo, base = form.elements.base_branch;
+  function sync() {
+    let shown = 0;
+    box.querySelectorAll("li[data-repo]").forEach((li) => {
+      li.hidden = !(li.dataset.repo === repo.value && li.dataset.base === base.value.trim());
+      shown += li.hidden ? 0 : 1;
+    });
+    box.hidden = shown === 0;
+    form.querySelectorAll("select[name=start_after] option[data-repo]").forEach((o) => {
+      o.hidden = o.dataset.repo !== repo.value;
+      if (o.hidden && o.selected) o.parentNode.value = "";
+    });
+  }
+  repo.addEventListener("change", sync);
+  base.addEventListener("input", sync);
+  sync();
+})();

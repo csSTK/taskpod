@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from taskpod import metrics, scope, vault
 from taskpod.config import Settings
@@ -43,6 +44,7 @@ RESULT_FAILURES = {
 IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 QUESTIONS_MARKER = "TASKPOD_QUESTIONS "
 ISOLATION_TTL_SECONDS = 600
+MERGE_POLL_SECONDS = 60  # how often "start after ... is merged" asks the Git host (no webhooks)
 
 STAGE_RUNNER = "runner"
 STAGE_ORCHESTRATOR = "orchestrator"
@@ -94,6 +96,7 @@ class Worker:
         self.master_key = vault.load_master_key(settings.master_key)
         self._isolation_cache: tuple[float, list[tuple[str, str]]] | None = None
         self._last_housekeeping = 0.0
+        self._last_merge_poll = 0.0
 
     # Loop
 
@@ -107,6 +110,7 @@ class Worker:
             await asyncio.sleep(self.settings.reconcile_interval_seconds)
 
     async def tick(self) -> None:
+        await self.release_dependents()
         await self.promote_queued()
         async with self.sessions() as s:
             with_pod = await repo.tasks_in(s, TaskStatus.WITH_POD)
@@ -127,6 +131,49 @@ class Worker:
             await step(task_id)
         except Exception:
             log.exception("reconcile step failed", extra={"task_id": str(task_id), "step": step.__name__})
+
+    # Step 0: waiting -> queued, for tasks that start after another task (BUILD_SPEC 9). Only
+    # tasks with a pending dependency: other `waiting` tasks are left alone.
+
+    async def release_dependents(self, *, poll_merges: bool | None = None) -> None:
+        if poll_merges is None:
+            poll_merges = time.monotonic() - self._last_merge_poll >= MERGE_POLL_SECONDS
+        dep = aliased(Task)
+        async with self.sessions() as s:
+            rows = (await s.execute(
+                select(Task.id, Task.depends_pending, dep.repo, dep.pr_url)
+                .join(dep, dep.id == Task.depends_on)
+                .where(Task.status == TaskStatus.WAITING, Task.depends_pending.is_not(None),
+                       dep.status == TaskStatus.DONE))).all()
+        if poll_merges and any(pending == "merged" for _, pending, _, _ in rows):
+            self._last_merge_poll = time.monotonic()
+        merged: dict[str, bool] = {}
+        ready = []
+        for task_id, pending, repo_name, pr_url in rows:
+            if pending == "merged":
+                if not poll_merges or not pr_url:
+                    continue
+                if pr_url not in merged:
+                    try:
+                        merged[pr_url] = await self.git.pull_request_merged(repo_name, pr_url)
+                    except GitHostError as exc:
+                        log.warning("checking a pull request failed", extra={"pr_url": pr_url, "error": str(exc)})
+                        merged[pr_url] = False
+                if not merged[pr_url]:
+                    continue
+            ready.append(task_id)
+        for task_id in ready:
+            async with self.sessions() as s, s.begin():
+                task = (await s.execute(select(Task).where(Task.id == task_id)
+                                        .with_for_update(skip_locked=True))).scalar_one_or_none()
+                if task is None or task.status != TaskStatus.WAITING or not task.depends_pending:
+                    continue  # changed meanwhile (started by hand, cancelled, dependency removed)
+                what = "merged its pull request" if task.depends_pending == "merged" else "opened its pull request"
+                task.status = TaskStatus.QUEUED
+                task.depends_pending = None
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                     f"queued: task {task.depends_on.hex[:8]} {what}", Redactor())
+                audit(log, "task_released", task_id=str(task.id), depends_on=str(task.depends_on))
 
     # Step 1: queued -> starting
 

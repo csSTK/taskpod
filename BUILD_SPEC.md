@@ -217,6 +217,8 @@ Postgres. All timestamps are UTC.
 | `isolation` | text, null | `kata`, `gvisor`, `plain` |
 | `pr_url` | text, null | |
 | `commit_sha` | text, null | |
+| `depends_on` | uuid, null, fk tasks | "Start after": the task this one waits for (same user and repository). Kept after the task is released |
+| `depends_pending` | text, null | `done` or `merged` while the task still waits for `depends_on`; cleared when it is released, started by hand or run again |
 | `created_at`, `started_at`, `finished_at` | timestamptz | |
 
 ### `task_events`
@@ -252,7 +254,8 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/tasks` | List own tasks (admins: all, with `?all=1`) |
 | `GET /api/tasks/{id}` | Task detail |
 | `GET /api/tasks/{id}/events` | Server-sent events stream of log lines |
-| `POST /api/tasks/{id}/start` | Queue a `waiting` task (submitter only) |
+| `POST /api/tasks/{id}/start` | Queue a `waiting` task (submitter only), also one that waits for another task |
+| `POST /api/tasks/{id}/start-after` | Make a `waiting` or `queued` task wait for another task (submitter only). Body: `{"task_id": "...", "when": "done"\|"merged"}`; `task_id: null` stops waiting (the task stays `waiting`). 422 `invalid_dependency` or `dependency_cycle` |
 | `POST /api/tasks/{id}/rerun` | Queue a `failed` or `cancelled` task without a PR again from scratch (submitter only): next attempt, new work branch `…-r<attempt>`, earlier answers kept |
 | `POST /api/tasks/{id}/cancel` | Cancel a `waiting`, `queued`, `starting`, `running` or `needs_input` task |
 | `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": [{"id": "...", "choice": "<option label>", "note": "..."}]}`, one item per entry of the task's `question_items` (section 10.5), or plain text `{"answers": "..."}`. Requeues the task |
@@ -266,9 +269,14 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
   "title": "Fix date format in invoice PDF",
   "prompt": "Full ticket text or instructions",
   "ticket_key": "SHOP-142",
-  "base_branch": "main"
+  "base_branch": "main",
+  "hold": false,
+  "start_after": null,
+  "start_when": "done"
 }
 ```
+
+`hold` creates the task as `waiting`. `start_after` (a task id) creates it as `waiting` for that task until it is `done` (`start_when: "done"`, its PR is opened) or its PR is merged (`"merged"`). The task must be the user's own and on the same repository, otherwise 422 `invalid_dependency`. `POST /api/scopes/{id}/task` takes `hold`, `start_after` and `start_when` too.
 
 Rules for `POST /api/tasks`:
 
@@ -276,7 +284,7 @@ Rules for `POST /api/tasks`:
 - 409 with code `no_token` if the user has no token saved.
 - 403 with code `repo_not_allowed` if `repo` does not match `TASKPOD_ALLOWED_REPOS`.
 - The task's user is always the session user. There is no field to submit on behalf of someone else.
-- Returns 201 with the task; status is `queued`.
+- Returns 201 with the task; status is `queued` (`waiting` with `hold` or `start_after`). The response also holds `overlaps`: the user's other unfinished (`waiting` to `needs_input`) tasks on the same repository and base branch, as `{id, title, status, base_branch}`. They are a warning only.
 
 `PUT /api/me/token` never returns or logs the token. The token cannot be read back through any endpoint.
 
@@ -296,7 +304,7 @@ queued -> starting -> running -> pushing -> done
 
 | Status | Meaning |
 | --- | --- |
-| `waiting` | Saved for later (`hold`). Uses no slot; the submitter starts it, which moves it to `queued` |
+| `waiting` | Saved for later (`hold`), or waiting for another task (`depends_pending` set). Uses no slot; the submitter's Start now, or the loop once the other task is finished, moves it to `queued` |
 | `queued` | Accepted, waiting for a free slot for this user |
 | `starting` | Job and per-task Secret created, pod not yet running |
 | `running` | Runner is working |
@@ -310,6 +318,7 @@ queued -> starting -> running -> pushing -> done
 
 A reconcile loop (`worker.py`) runs every 5 seconds and on Job watch events:
 
+0. Release `waiting` tasks with `depends_pending` set whose `depends_on` task is `done` (for `merged`: and its PR is merged, asked from the Git host at most every 60 seconds) to `queued`, and clear `depends_pending`. A failed or cancelled dependency leaves the task `waiting`; the task page says so. Other `waiting` tasks are not touched by this step.
 1. For each user, promote `queued` tasks to `starting` while both limits hold: the user's active tasks in total stay at or below `TASKPOD_MAX_PARALLEL_PER_USER`, and the user's active `wavework` tasks stay at or below `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER`. Select rows with `SELECT ... FOR UPDATE SKIP LOCKED` so a later move to several replicas is safe.
 2. For `starting`: create the per-task Secret and the Job (section 10).
 3. For `starting` and `running`: read Job and Pod state; stream new pod log lines to `task_events`.
@@ -540,8 +549,8 @@ Server-rendered. Pages:
 
 1. **Login.**
 2. **Usage notice** (first login only): the text from section 2 and a confirm button.
-3. **Tasks**: form (repo dropdown from allowed repos, title, ticket key, prompt text area) and a table of the user's tasks with status and PR link.
-4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button.
+3. **Tasks**: form (repo dropdown from allowed repos, title, ticket key, prompt text area, "Start after" one of the user's tasks once its PR is opened or merged) and a table of the user's tasks with status and PR link; a task that waits for another shows "waits for #<short id>". When the user has unfinished tasks on the chosen repository and base branch, the form warns and offers "Start after this" for each with one click. It does not block submitting.
+4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button. The task it waits for (and whether that one failed), the tasks waiting for it, and for a `queued` or `waiting` task without a dependency the overlap warning with "Start after" buttons.
 5. **My token**: save or replace token, expiry date, delete. Short instructions: run `claude setup-token` on your own machine and paste the result.
 6. **Admin**: users, all tasks, preflight report.
 
@@ -549,7 +558,7 @@ There is no control to choose another user for a task.
 
 ### 15.1 Scoping chats
 
-A user can talk the next task through with an agent before the task exists (page **Scope**). The agent reads the repository and keeps a task draft up to date: title, scope, out of scope, decisions, open questions and the full task text. **Create task** turns the draft (optionally edited) into a normal task and closes the chat. The aim is a task text complete enough that the run does not stop with questions.
+A user can talk the next task through with an agent before the task exists (page **Scope**). The agent reads the repository and keeps a task draft up to date: title, scope, out of scope, decisions, open questions and the full task text. **Create task** turns the draft (optionally edited) into a normal task and closes the chat. It offers "Start after" and the overlap warning like the task form. The aim is a task text complete enough that the run does not stop with questions.
 
 - **One Job per agent turn.** Sending a message queues a turn. The worker runs it like a task with pipeline `scope`: Job `taskpod-scope-<id>-<turn>`, the submitter's Claude token, the plain runner image, the same isolation, egress proxy and Pod Security settings, `activeDeadlineSeconds` = `TASKPOD_SCOPE_TIMEOUT_SECONDS` (900) and `--max-turns` = `TASKPOD_SCOPE_MAX_TURNS` (40). The Job and its Secret are deleted when the turn ends.
 - **Read-only.** The Git token is an installation token with `contents: read` only. The runner clones the base branch, disables the edit tools (`Edit`, `Write`, `NotebookEdit`, `AskUserQuestion`) and never pushes.

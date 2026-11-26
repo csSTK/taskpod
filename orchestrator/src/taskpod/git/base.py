@@ -32,6 +32,10 @@ class GitHost(Protocol):
         """Open the PR, or return the existing one for the same head. Returns its URL."""
         ...
 
+    async def pull_request_merged(self, repo: str, pr_url: str) -> bool:
+        """Whether the pull request at `pr_url` is merged (polled; there are no webhooks)."""
+        ...
+
     async def delete_branch(self, repo: str, branch: str) -> bool:
         """Delete a remote branch. False when it was already gone."""
         ...

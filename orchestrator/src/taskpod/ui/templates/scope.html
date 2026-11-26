@@ -85,6 +85,7 @@
       {% elif draft.task_text and not busy %}
       <form method="post" action="/scope/{{ scope.id }}/task" class="inline">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% include "_start_after.html" %}
         <button type="submit" id="create-task">Create task</button>
         <button type="submit" name="hold" value="1" class="secondary">Save for later</button>
       </form>
@@ -94,6 +95,7 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <label>Title <input name="title" value="{{ draft.title }}" maxlength="300" required></label>
           <label>Task text <textarea name="prompt" rows="12" required>{{ draft.task_text }}</textarea></label>
+          {% with show_overlaps=false %}{% include "_start_after.html" %}{% endwith %}
           <button type="submit">Create task from this text</button>
           <button type="submit" name="hold" value="1" class="secondary">Save for later</button>
         </form>

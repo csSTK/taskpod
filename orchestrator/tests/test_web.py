@@ -417,9 +417,10 @@ async def test_task_list_filters(web, cluster, git):
     page = (await c.get("/")).text
     assert "All <span class=\"count\">2</span>" in page and "Failed or cancelled <span class=\"count\">1</span>" in page
     failed = (await c.get("/?status=failed")).text
-    assert "Fix date format" in failed and "Second task" not in failed
     assert 'hx-get="/?status=failed"' in failed  # the list keeps its filter while it refreshes
-    queued = (await c.get("/?status=active")).text
+    failed = failed.split('id="task-list"', 1)[1]  # the form above it offers tasks to start after
+    assert "Fix date format" in failed and "Second task" not in failed
+    queued = (await c.get("/?status=active")).text.split('id="task-list"', 1)[1]
     assert "Second task" in queued and "Fix date format" not in queued
     assert "Second task" in (await c.get("/?status=nonsense")).text  # unknown filter shows all
 

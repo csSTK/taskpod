@@ -240,3 +240,6 @@ button.choice.rec-choice { border: 2px solid var(--accent); }
 .readiness.ready { color: var(--ok); } .readiness.not-ready { color: var(--warn); }
 .edit-draft { width: 100%; } .edit-draft summary { cursor: pointer; color: var(--accent); }
 .edit-draft form { margin-top: 10px; }
+.overlap ul, #overlaps ul { margin: 6px 0 0; padding-left: 18px; } .overlap li, #overlaps li { margin: 4px 0; }
+.overlap[hidden] { display: none; }
+button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
