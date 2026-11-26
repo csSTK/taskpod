@@ -3,6 +3,358 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Robust starts: early sandbox death and the base branch check
+
+Scoping chat eeb0be32 failed because its sandbox container was killed with exit 143 milliseconds
+after it started (k3s with gVisor on some nodes), and its base branch was `Dev` where the
+repository has `dev`.
+
+- **What counts as an early death** (`early_death.py`): the container could not start at all
+  (terminated reason `ContainerCannotRun`, `StartError`, `RunContainerError`,
+  `CreateContainerError`), or, while the agent had not started (no runner step after `clone` in
+  the pod log) and the container ran at most 60 s (`ran_seconds`, from the container's
+  `startedAt`/`finishedAt`; unknown counts as early): no termination message and exit code 128,
+  137 or 143, or the runner's own SIGTERM result (`error` whose summary starts with "The runner
+  was stopped (SIGTERM)"; its handler exits 1, so the exit code cannot tell). A result with
+  `partial_branch` never counts. Any other ending is a real failure, handled as before. Matching
+  the SIGTERM summary text couples orchestrator and runner; both live in this repository and the
+  constant names the runner function. The runner is unchanged.
+- **Restart, not retry.** 2 restarts, 10 s then 30 s apart (constants, not settings: the cap only
+  guards against a node that keeps killing pods). A task keeps its status `starting` and its
+  slot, and keeps `attempt`: the Job name gets `-r<n>` (`jobs.sandbox_name` uses the stored
+  `tasks.job_name`), so the count needs no column and the task page shows no extra attempt. The
+  backoff is read from the time of the last "sandbox restarted" event. A chat turn goes back to
+  `queued` and gets a new Job name through `turn` (so `turn` counts sandbox starts, not only agent
+  answers); its restarts are the `restart` chat messages since the user's last message, so every
+  new message has a fresh budget. Neither needs a migration.
+- **Nothing to save.** An early death is by definition before the agent started, so the loop skips
+  the "does the work branch exist" lookup and the runner had nothing to push (its `SAVE_ENABLED`
+  is only set at the agent step).
+- **Base branch check** (`branches.py`): on `POST /api/tasks`, the task form, `POST /api/scopes`,
+  the Scope form and Create task. `GitHost.branch_exists` first (one exact lookup); only when it
+  says no, the branch list (`GitHost.list_branches`, `GET /repos/{repo}/branches`, paginated, at
+  most 10 pages of 100) for a case-insensitive match. 422 `unknown_branch` with `branch` and
+  `suggestion` in the JSON (`ServiceError.details`). A Git host error never blocks: it is logged
+  as a warning and the task is accepted. Rerun, Start now and revisions are not re-checked: their
+  branch was checked at submit time or the task already ran on it.
+- **One-click fix.** The forms resubmit with `base_branch_fix=<suggestion>`, which wins over the
+  text field (the same pattern as `start_after_click`). Create task on a chat with a wrong branch
+  re-renders the chat page with the error and a form carrying the same fields plus the fix; the
+  fix becomes the chat's base branch too. The API takes `base_branch` on `POST /api/scopes/{id}/task`.
+- **Branch suggestions.** `GET /api/repos/{owner}/{name}/branches` (allowed repositories only),
+  cached in memory per repository for 60 s; the forms fill a `<datalist>` from it with a few lines
+  of JS when the repository changes. A cache in memory is fine here: nothing depends on it for
+  correctness, and a miss only costs one more API call.
+## Usage figures per attempt
+
+Time, turns, tokens and the API-equivalent cost of every run, so `max_turns` (400) and the
+timeouts (wavework 6 h) can be tuned from data.
+
+- **Per attempt, in a new table** `task_attempts` (migration 0007), not columns on `tasks`: a task
+  has many attempts (answers, run again or continue, revise, plan limit resumes), and the tuning
+  questions are about single runs. A row is opened where `tasks.attempt` is set (`repo.py`), with
+  the trigger; the worker sets `started_at` (slot), `pod_started_at` (container start time from the
+  pod status, else when the worker saw it) and ends it once: from the runner's result, else in
+  `_finish` (reason: the failure reason or status), or on cancel. Later calls change nothing, so the
+  PR step after `ok` keeps `ok` as the end reason. Tasks running during the upgrade get a row with
+  trigger `unknown` when their attempt starts or ends.
+- **Field names verified in the CLI source** (Claude Code 2.1.332, the zod schema of the
+  `result` message; the runner pins 2.1.311, where `modelUsage` and `total_cost_usd` already
+  existed: the entrypoint's failure-sample filter strips `.modelUsage` from real results):
+  `num_turns`, `duration_ms`, `total_cost_usd` ("an estimate, not a billing statement"),
+  `usage` ("MAIN AGENT LOOP ONLY … Prefer modelUsage for token/cost accounting") and
+  `modelUsage` (per model `inputTokens`, `outputTokens`, `cacheReadInputTokens`,
+  `cacheCreationInputTokens`, `costUSD`; covers the main loop, Task sub-agents and internal
+  calls). So the runner sums `modelUsage` and takes `total_cost_usd`; `usage` is not used. A `-p`
+  run is one query, so the last result event of a session carries its totals. The kept captures in
+  `runner/tests/fixtures` had their usage removed, so `usage.from-source.jsonl` is built from that
+  schema, not captured.
+- **Sessions are summed per attempt** (wavework: text-to-task and next-task). `turns` is the sum;
+  `peak_turns` the most of one session, since `--max-turns` applies per session.
+- **Without a result event** (time limit, SIGTERM) the runner estimates from the assistant messages
+  (each `message.id` once, the last copy; sub-agent messages add tokens, only main-loop messages
+  count as turns), with no cost, and marks the figures `partial`. A pod that ends without any
+  termination message (killed, OOM) has no figures: the row's usage columns stay null and the page
+  says "unknown". A cancelled running attempt also stays unknown: the sweep deletes its pod
+  without reading a result.
+- **"API-equivalent cost"** everywhere, with a note that subscriptions are not billed per token.
+- **Run time** is pod start to end; the queue wait (queued to slot) is shown separately.
+- **Admin summary** covers attempts that got a slot and ended in the last 30 days, per pipeline,
+  computed in Python (nearest-rank percentiles). Hints: a limit hit by at least 10% of runs, or
+  headroom when at least 10 runs stayed under half of the limit.
+- **Metrics:** histograms and counters are observed when an attempt ends (in the process that ends
+  it), and `taskpod_attempts_last_30d` is read from Postgres at scrape time. `end_reason` labels
+  are limited to the known codes (`other` for anything else).
+## Wavework progress on the task page
+
+BUILD_SPEC 10.5 and 10.6: the task page of a wavework task shows waves, beads and sub-agents.
+
+- **Where the data comes from.** wavework's dashboard (which records waves explicitly through
+  `record.mjs`) is off in pods, so nothing states the waves. The runner reads them from what it
+  already has: the `next-task` session's stream-JSON and beads. `runner/waves.jq`, included by
+  `condense.jq` (now run with `-L <lib dir>`), prints `TASKPOD_WAVEWORK <json>` lines while
+  `TASKPOD_WAVE_EPIC` is set, which `wavework.sh` does for `next-task` only. Extraction in the
+  runner keeps the full stream out of the database; the stateful part (waves, states, durations)
+  is in the orchestrator (`taskpod/wavework.py`), so it can be re-derived from stored events and
+  tested without images. No table or migration: the lines are ordinary `task_events`.
+- **Verified formats** (Claude Code 2.1.332 on this machine, by reading the CLI bundle and real
+  wavework transcripts; a live headless session was not run for this):
+  - Sub-agents are `tool_use` blocks named `Agent` (older CLIs: `Task`) with `description`,
+    `subagent_type`, `prompt`; wavework's implementer prompt starts `Implement bead <id>`
+    (next-task-plan's hand-off template), reviewers get `Bead: <id>` and a "Review <id>" description.
+  - The result is a `tool_result` for that call id; the user message's `tool_use_result` carries
+    `status` (`completed`, `async_launched`), `agentId` and `totalDurationMs`, and the text ends with
+    `agentId: <id>`. That is how an agent result is recognised without state in jq.
+  - A background agent finishes with `{"type":"system","subtype":"task_notification","task_id",
+    "tool_use_id","status","summary",...}` (stream-JSON), interactively a `<task-notification>` user
+    message with `<tool-use-id>` and `<status>`; both are handled. The sandbox sets
+    `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so agents normally run in the foreground.
+  - Review rounds go back to the implementer with `SendMessage` `{"to": <agentId>}`.
+  - next-task commits each child as `<child title> (<child-id>)` (next-task step 6), closes with
+    `bd close <id> "<reason>"` and blocks with `bd update <id> --status blocked`.
+  - beads 1.3.4 (`taskpod-runner-wavework`): `bd list --parent <epic> --all --brief --limit 0 --json`
+    returns an array of `{id, title, status, dependencies: [{depends_on_id, type}]}`; `blocks`
+    dependencies order the waves. Without `--all` closed children are left out, without `--limit 0`
+    at most 50.
+- **Only the top-level session counts** (`parent_tool_use_id` null): a sub-agent's own `git commit`
+  or `bd` call is not progress. A `git commit` command counts as the commit when it is issued, not
+  when it succeeds (the jq filter has no state); a failing commit is retried by next-task anyway.
+- **Waves are inferred**, as next-task runs them: a new wave starts with an implementer for a bead
+  in no wave once every bead of the current wave is committed, blocked or failed. The total is an
+  estimate (`~N`): waves so far plus the longest blocking chain among beads not started. File-set
+  overlaps that push a bead to a later wave are not visible, so the estimate can be low.
+- **Live updates** use the existing SSE stream: a `waves` event with the panel's HTML (same Jinja
+  template as the page, so there is one renderer) after the lines that changed it and on status
+  changes. Running durations tick in the browser (`data-since`). The progress lines are hidden in
+  the step log; links in the panel open the step and scroll to the sub-agent's `tool: Agent …` line.
+- **Privacy.** The lines carry ids, titles (cut to 160 characters), descriptions and agent types,
+  never prompts or reports, and go through the same redaction as every log line.
+
+## Keep the work of a failed run
+
+A run that ended at the plan limit, the turn limit or the Job deadline, or whose pod was killed,
+lost everything the agent wrote. Now the runner saves it, and the next attempt continues on it.
+
+- **What is saved.** Any non-`ok` result after the agent started (plain: the `claude` step;
+  wavework: `next-task`, not `text-to-task`, which writes only beads) commits the working tree as
+  `WIP (taskpod): <title>` with the reason and the `Task:` trailer, `--no-verify` so a project's
+  commit hooks cannot reject unfinished code, and pushes it to `TASKPOD_WORK_BRANCH`. The target is
+  always `<sha>:refs/heads/$TASKPOD_WORK_BRANCH`, never forced; the runner refuses when the work
+  branch equals the base branch. For wavework the waves already pushed to the local origin are
+  merged in first, so finished and half-done waves both survive. Sub-agent worktrees are not saved.
+  No PR is opened. The termination message gets `partial_branch` and `commit`. The result is
+  written before the push, so a pod killed mid-push still reports its real result.
+- **Not for revisions.** A revision runs on an open PR's branch; WIP commits there could be merged
+  by accident. The orchestrator sets `TASKPOD_SAVE_PARTIAL=0` for tasks with a PR, and the runner
+  then saves nothing (as before).
+- **Timeout without depending on SIGTERM.** A pod killed by `activeDeadlineSeconds` is deleted;
+  its termination message is often gone before the loop reads it. So the orchestrator passes the
+  deadline as a Unix time (`TASKPOD_DEADLINE`, Job creation time + pipeline timeout) and the runner
+  stops the agent `TASKPOD_SAVE_RESERVE_SECONDS` (120) before it, saves the work and ends with the
+  new result code `timeout`. `activeDeadlineSeconds` stays the hard limit. Image pull time counts
+  against both, as before; clock skew between orchestrator and node shifts the soft deadline.
+- **SIGTERM** (deadline, cancel, node drain): bash as PID 1 now traps it. The handler runs within a
+  second (run_claude waits in 1 s steps), stops the session's process group, makes one push attempt
+  of at most 10 s, writes the result and exits. `terminationGracePeriodSeconds` went from 5 to 20,
+  which still keeps a cancelled task's pod gone within 30 s (M2 test 6). On DeadlineExceeded the
+  loop now waits for a still-terminating pod (at most timeout + grace + 60 s after the start) and
+  reads its result. Since the runner cannot tell a cancel from a deadline, a cancelled run's work
+  is pushed too; the orchestrator does not record it (the task is already `cancelled`), and the
+  branch cleanup removes it like any other work branch.
+- **When the result is lost anyway** (deadline with the pod already gone, a crash without a
+  termination message), the loop asks the Git host whether the work branch exists
+  (`GitHost.branch_exists`, `contents: read`) and records it as partial work if so.
+- **No new column.** The revise feature's `tasks.continue_branch` and runner variable
+  `TASKPOD_CONTINUE_BRANCH` already mean "the next attempt starts from this branch". A failed or
+  paused run that pushed partial work sets `continue_branch` to its own `work_branch` (any other
+  branch a runner reports is ignored). "Partial work" is: `continue_branch == work_branch`, no
+  PR (with a PR, `continue_branch` means a revision), branch not deleted by the cleanup.
+- **Next attempt.** The plan limit resume keeps the work branch and so continues on it by itself.
+  "Run again" continues by default (same work branch); "Start fresh" (`fresh=1`) takes the old
+  path with a new `…-r<n>` branch and clears `continue_branch`. The old branch is then no longer
+  recorded on the task, so the cleanup does not delete it; it stays on the remote until someone
+  deletes it (accepted: the user chose to leave it). A continued attempt's prompt gets an "Earlier
+  partial work" section; a revision's prompt is unchanged.
+- **Continuing** uses the revise mechanics: the runner clones the work branch and pushes on top.
+  A continued run that adds nothing ends `no_changes`, as a revision does, and the task keeps its
+  partial work for the next try. The branch is based on the base as it was in the first run; it is
+  not rebased.
+
+## Backend tests in the sandbox
+
+Projects whose backend tests start PostgreSQL through Testcontainers (a Spring Boot app with
+`@ServiceConnection`, a Python app with `testcontainers.postgres`) cannot run them in a sandbox:
+no Docker. The in-pod PostgreSQL ("Test database and time zones" below) was there, but nothing
+told the project's tests to use it, and the data could grow to 6.5 GB of a 10 GiB pod.
+
+Checked against the official docs (November 2026):
+
+- **Testcontainers Java has no "use an existing service" or "skip" setting.** Its configuration
+  (env `TESTCONTAINERS_*`, `~/.testcontainers.properties`) covers the Docker host, Ryuk, image
+  overrides and startup checks only; `DOCKER_HOST` still needs a Docker daemon. The `jdbc:tc:`
+  URL always starts a container (host and port are ignored). JUnit 5's
+  `@Testcontainers(disabledWithoutDocker = true)`: "Whether tests should be disabled (rather than
+  failing) when Docker is not available".
+- **Testcontainers Python**: same, only Docker socket, Ryuk and registry settings.
+- **Spring Boot**: `@ServiceConnection` connection details "take precedence over any
+  connection-related configuration properties", so `SPRING_DATASOURCE_URL` from the environment
+  (property source 5, above `application.properties`) cannot redirect a test that declares the
+  container; the container must not be declared. `@DynamicPropertySource` and
+  `@TestPropertySource` rank above environment variables.
+- **pytest-postgresql** has `postgresql_noproc` for an existing server (host, port, user,
+  password, dbname via fixture, flags or ini).
+
+Choices:
+
+- **No `TESTCONTAINERS_*` variables are exported**: none of them helps without Docker. The agent is
+  told there is no Docker and not to try, and to use the project's own external-database switch.
+- **Exported**: `TASKPOD_POSTGRES_URL` (unchanged), `TASKPOD_POSTGRES_JDBC_URL`
+  (`jdbc:postgresql://127.0.0.1:5432/postgres?user=taskpod`), `DATABASE_URL` (common convention)
+  and `PG*`. `DATABASE_URL` and `PG*` only when not already set, so `sandbox.env`/`repoEnv` win.
+  No `SPRING_DATASOURCE_*`: it would change every Spring app's tests, including ones that use
+  another database on purpose; a repo can set it through `sandbox.repoEnv`.
+- **`sandbox.env` and `sandbox.repoEnv`** (plain values, JSON to the orchestrator): a switch such
+  as `SPRING_PROFILES_ACTIVE=taskpod` per repository. Names Taskpod sets itself are rejected in
+  the chart (`checks.yaml`) and again in the orchestrator's config. `TASKPOD_EXTRA_ENV` lists the
+  added names, and the agent's instructions repeat them.
+- **The target repository decides**: Taskpod does not patch test setups. README "Tests with a
+  database" has the patterns. The agent may change the test setup only if the task asks for it,
+  otherwise it names the tests it could not run.
+- **Instructions**: one `SANDBOX_NOTE` built by the entrypoint after the database started (or
+  failed), used by the plain task prompt and wavework's `--append-system-prompt`.
+- **Disk**: on top of `fsync`, `synchronous_commit`, `full_page_writes` off (PostgreSQL
+  "Non-Durable Settings"): `wal_level=minimal` (needs `max_wal_senders=0`, else the server does
+  not start), `max_wal_size=256MB` and `min_wal_size=32MB` instead of 1 GB/80 MB. The docs
+  recommend a larger `max_wal_size` for speed; we trade some checkpoint I/O for disk, and it is a
+  soft limit. `temp_file_limit=2GB` per process cancels a runaway query instead of filling the
+  pod. Table data itself is not capped: tests that keep creating databases should drop them, and
+  the agent is told so.
+- **Maven and Gradle proxy**: neither reads `HTTPS_PROXY` (Maven's proxy guide documents only
+  `settings.xml`; Resolver's system-property mode is off by default and "not recommended"). The
+  entrypoint writes the egress proxy into `~/.m2/settings.xml` (an `http` and an `https` entry)
+  and `~/.gradle/gradle.properties` (`systemProp.http(s).proxyHost/Port`), unless the image has
+  them. `nonProxyHosts` keeps `localhost|127.0.0.1` direct.
+
+## Start after and overlap warnings
+
+Two tasks on the same repository ran at the same time, both changed the migrations and a shared
+function, and their PRs conflicted. A task can now wait for another one (BUILD_SPEC 7, 8, 9, 15).
+
+- **`waiting` plus a dependency, not a new status.** A task that starts after another one is
+  `waiting` with `depends_on` (the task) and `depends_pending` (`done` or `merged`). `waiting`
+  already uses no slot, and Start now and Cancel already work on it; a new status would have to be
+  added to every list of statuses for nothing. The worker only releases `waiting` tasks whose
+  `depends_pending` is set, so other `waiting` tasks (Save for later, and a later `resume_at`
+  for plan limits) are left alone. `depends_pending` is cleared when the task is released, started
+  by hand or run again; `depends_on` stays as a record ("Set to start after …").
+- **Own tasks on the same repository only.** Tasks are visible only to their submitter and admins,
+  so a dependency on someone else's task would show a task the user cannot open. There is no team
+  model yet; the overlap warning likewise lists only the user's own tasks. The base branch may
+  differ (it does count for the warning).
+- **Finished means `done` (PR opened) by default, or `merged`.** `merged` is what avoids the
+  conflict: the dependent run clones the base branch after the first change is in. The worker asks
+  the GitHub App (`GET /repos/{repo}/pulls/{n}`, token with `pull_requests: read`) at most every
+  60 s and only while some task waits for a merge, once per PR. Polling, since the cluster has no
+  inbound webhooks. A PR closed without merging is not detected: the task keeps waiting and the
+  user starts or cancels it.
+- **A failed or cancelled dependency** leaves the task `waiting` and the task page says it will
+  not start by itself. If the dependency is run again and opens a PR, the task is released after
+  all.
+- **Cycles** can only arise when a dependency is set on an existing task
+  (`POST /api/tasks/{id}/start-after`); the chain from the chosen task is walked and a cycle is
+  rejected with 422 `dependency_cycle`. A new task cannot be part of a cycle.
+- **Overlap warning without blocking.** `POST /api/tasks` returns `overlaps` (the user's other
+  unfinished tasks on the same repository and base branch). The task form lists them with a
+  one-click "Start after this" (it submits the form with the dependency); the browser filters the
+  list by the chosen repository and base branch. The task page of a `queued` or `waiting` task
+  without a dependency shows the same list with "Start after" buttons, which also covers API and
+  no-JS submissions. A queued task may be promoted before the user clicks; then only Cancel is left.
+- **Not built (follow-up):** basing the new run on the dependency's PR branch (a stacked PR).
+  The PR would target a `claude/…` branch, and a squash merge of the first PR leaves duplicate
+  commits in the second; "after merged" covers the conflict case without that.
+- **Migration `0004`.** Other branches in flight may also add a `0004`; whichever merges second
+  renumbers its revision and `down_revision`.
+
+## Resume after the plan limit
+
+A run that hit the plan limit used to fail with `plan_limit`, and the task had to be queued
+again by hand once the limit reset. Now it pauses and resumes on its own (BUILD_SPEC 9).
+
+- **Reset time from the CLI.** In Claude Code 2.1.332 the `rate_limit_event`'s
+  `rate_limit_info` has an optional `resetsAt` (unix seconds; the SDK schema says so, and its
+  `unifiedWindows.<window>.resetsAt` too). `runner/resets.jq` reads it from the last rejected
+  event, then from a rejected window, then from the older `usage limit reached|<epoch>` result
+  text, and the entrypoint puts it into the termination message as `resets_at`. Confirmed from
+  the CLI source, not from a real limit hit, like `plan_limit` itself; the `from-source` fixture
+  now carries a `resetsAt`. The text "resets 6pm" has no date or time zone and is not parsed.
+- **Resume time:** the reported reset plus one minute against clock skew. A reported reset in the
+  past means "now" (plus the minute); one more than 8 days away is not trusted. Without one,
+  `TASKPOD_PLAN_LIMIT_RETRY_SECONDS`, default 1 hour. A shorter delay than the 5-hour window,
+  because the window may have started long before the hit; a retry that hits the limit again
+  costs one pod start and a clone, since the CLI is refused at its first request.
+- **Cap:** `TASKPOD_PLAN_LIMIT_MAX_RESUMES`, default 6: with the 1-hour fallback that covers a
+  whole 5-hour window. When a task has been paused that often, the next `plan_limit` fails it as
+  before, with "Gave up after N automatic resumes." `0` turns the feature off. Run again resets
+  the count.
+- **`waiting` with `resume_at`, not a new status.** It behaves like a held task (no slot, Start
+  now, Cancel), so the status, filters and API stay as they are. New columns `tasks.resume_at`
+  and `tasks.plan_limit_resumes` (migration 0004). A held task (Save for later) has no
+  `resume_at` and is untouched by the loop.
+- **Next attempt, same work branch.** Resuming increments `attempt` (the Job name contains it),
+  and keeps the work branch. A run stopped by the limit pushes its partial work there and the
+  resume continues on it ("Keep the work of a failed run"). The summary of the
+  stopped run (the limit message) goes into the pause event, not into `tasks.summary`.
+- **The user's other tasks wait too.** The limit belongs to the user's plan, so the loop starts
+  none of a user's `queued` tasks while one of their tasks is paused with a `resume_at` in the
+  future. This is derived from the paused tasks, so there is no per-user state to keep in sync:
+  Start now or Cancel on the paused task lifts the hold at once. Tasks already running are left
+  alone; they pause on their own if they hit the limit. Scoping chats are not held back.
+- **Display:** "Paused: plan limit, resumes at HH:MM UTC" (with the date when it is more than
+  20 hours away) on the task page and list. Times are UTC like the rest of the UI. The live task
+  page reloads when the task enters or leaves `waiting`, so the header and buttons are
+  server-rendered; the log marks the stopped attempt as ended ("plan limit").
+## Revise from PR review
+
+- **A new attempt of the same task, not a new task.** A task is one PR: `work_branch` is unique
+  per task and the PR link, summary and log belong to it. A revision requeues the task as its next
+  attempt (like an answered question round) and keeps `pr_url`, so the task page shows every round
+  as an attempt. A new linked task would need a second row with the same work branch.
+- **`tasks.continue_branch`** (migration 0004) names the branch the next attempt starts from; the
+  Job passes it as `TASKPOD_CONTINUE_BRANCH`, and the runner clones it instead of the base branch
+  and pushes the work branch on top of it (a fast-forward, never forced). It is generic on purpose,
+  so other features that continue earlier work can set it. A revision sets it to `work_branch`.
+  For wavework, the local bare origin's base branch is pointed at the continued branch, so
+  wavework's own push to `origin/<baseBranch>` lands on top of it. The `claude/**` ruleset is
+  unaffected: the App only ever pushes the existing `claude/...` work branch.
+- **`tasks.revised_at`** is the cutoff for "already addressed": a revision sends only feedback
+  created after the previous revision request (GitHub's `created_at` against the orchestrator
+  clock). Feedback written while a revision runs goes into the next one. Edited old comments are
+  not sent again.
+- **Feedback is read at submit time** through the App with `pull_requests: read`, and the revision
+  request (feedback plus the submitter's text) is stored as a `revision` event: the prompt of the
+  attempt is built from it when the Job is created, as question rounds are. Pending and dismissed
+  reviews and approvals without text are left out; review comments whose `position` is null are
+  marked outdated. At most 10 pages of 100 per list, each item cut at 5,000 characters, all
+  feedback at 60,000.
+- **Only authors with write access** (`author_association` `OWNER`, `MEMBER`, `COLLABORATOR`)
+  are sent to the agent. On a public repository anyone can comment, and the run uses the
+  submitter's Claude seat and a push token: a stranger's comment must not steer it. Bots without
+  that association (for example review bots) are left out too; the submitter can paste their
+  points as instructions.
+- **Refusals:** merged (`pr_merged`) or closed (`pr_closed`) PR, a PR whose head is no longer the
+  work branch (or a fork's branch of the same name), and a request with neither new feedback nor
+  instructions (`nothing_to_revise`). Submitter only, as for Run again.
+- **Revisable states:** `done`, and `failed` or `cancelled` with a PR (a revision that failed).
+  Run again stays limited to tasks without a PR. A revision that changes nothing fails with
+  `no_changes`; the PR stays as it was.
+- **The PR comment** is posted with `pull_requests: write` (GitHub accepts either the issues or
+  the pull requests permission for issue comments on a PR; the App has no `issues` right). It
+  starts with `<!-- taskpod-revision task=<id> attempt=<n> -->`: the client checks for it before
+  posting, so a restart does not comment twice, and feedback reading skips it. If commenting
+  fails, the task fails with `pr_failed`; the commits are on the PR already.
+- **No GitHub trigger.** The cluster is LAN-only, so there is no webhook or `@taskpod` comment
+  command; only the button and `POST /api/tasks/{id}/revise`.
+
 ## No background commands in a session
 
 A wavework task started its test suite in the background and ended its turn to wait. Claude Code

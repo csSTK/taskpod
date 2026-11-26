@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
+from taskpod import usage
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.questions import format_round
 from taskpod.redact import Redactor
@@ -64,6 +65,7 @@ async def create_task(
     )
     session.add(task)
     await session.flush()
+    await usage.open_attempt(session, task, "submitted", now())
     return task
 
 
@@ -129,22 +131,87 @@ async def answer_task(session: AsyncSession, task: Task, answers: str, redactor:
     task.job_name = None
     task.failure_reason = None
     task.failure_detail = None
+    await usage.open_attempt(session, task, "answers", now())
     await add_event(session, task.id, "answers", answers, redactor)
 
 
-async def rerun_task(session: AsyncSession, task: Task) -> None:
-    """Requeue a failed or cancelled task from scratch as its next attempt (BUILD_SPEC 9).
+async def rerun_task(session: AsyncSession, task: Task, *, keep_branch: bool = False) -> None:
+    """Requeue a failed or cancelled task as its next attempt (BUILD_SPEC 9).
 
-    It gets a new work branch: an earlier attempt may have pushed the old one, and the runner
-    never force-pushes.
+    From scratch it gets a new work branch: an earlier attempt may have pushed the old one, and the
+    runner never force-pushes. `keep_branch` continues on the work branch with the partial work an
+    earlier run pushed there (`continue_branch`, set by the worker).
     """
     task.attempt += 1
-    task.work_branch = f"{work_branch_for(task.id, task.ticket_key)}-r{task.attempt}"
+    if not keep_branch:
+        task.work_branch = f"{work_branch_for(task.id, task.ticket_key)}-r{task.attempt}"
+        task.continue_branch = None
     task.status = TaskStatus.QUEUED
     for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "branch_deleted_at",
-                  "started_at", "finished_at"):
+                  "started_at", "finished_at", "resume_at"):
         setattr(task, field, None)
-    await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}", Redactor())
+    task.plan_limit_resumes = 0
+    await usage.open_attempt(session, task, "continue" if keep_branch else "run_again", now())
+    how = f", continuing on the partial work on {task.work_branch}" if keep_branch else ""
+    await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}{how}", Redactor())
+
+
+async def resume_task(session: AsyncSession, task: Task, why: str) -> None:
+    """Queue a task paused by the plan limit again, as its next attempt (BUILD_SPEC 9).
+
+    Same work branch. If the run pushed partial work there, the worker set `continue_branch` to it,
+    so this attempt continues on it.
+    """
+    task.attempt += 1
+    task.status = TaskStatus.QUEUED
+    task.resume_at = None
+    task.job_name = None
+    await usage.open_attempt(session, task, "plan_limit_resume", now())
+    await add_event(session, task.id, "orchestrator", f"{why}, queued as attempt {task.attempt}", Redactor())
+
+
+async def lock_due_resumes(session: AsyncSession, at: datetime) -> list[Task]:
+    """`waiting` tasks paused by the plan limit whose `resume_at` has passed."""
+    rows = await session.execute(
+        select(Task)
+        .where(Task.status == TaskStatus.WAITING, Task.resume_at.is_not(None), Task.resume_at <= at)
+        .order_by(Task.resume_at)
+        .with_for_update(skip_locked=True)
+    )
+    return list(rows.scalars())
+
+
+async def plan_limit_pauses(session: AsyncSession, at: datetime) -> dict[uuid.UUID, datetime]:
+    """Users with a task paused by the plan limit after `at`, and the latest `resume_at` of each."""
+    rows = await session.execute(
+        select(Task.user_id, func.max(Task.resume_at))
+        .where(Task.status == TaskStatus.WAITING, Task.resume_at > at)
+        .group_by(Task.user_id)
+    )
+    return dict(rows.all())
+
+
+async def revise_task(session: AsyncSession, task: Task, section: str, stage: str) -> None:
+    """Requeue a task with a PR as its next attempt, continuing the PR branch (BUILD_SPEC 9).
+
+    `section` is the revision part of the prompt; it is stored as an event of `stage`.
+    """
+    task.attempt += 1
+    task.continue_branch = task.work_branch
+    task.revised_at = now()
+    task.status = TaskStatus.QUEUED
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
+                  "finished_at"):
+        setattr(task, field, None)
+    await usage.open_attempt(session, task, "revise", now())
+    await add_event(session, task.id, stage, section, Redactor())
+    await add_event(session, task.id, "orchestrator", f"revision queued as attempt {task.attempt}", Redactor())
+
+
+async def latest_event(session: AsyncSession, task_id: uuid.UUID, stage: str) -> str | None:
+    return (await session.execute(
+        select(TaskEvent.line).where(TaskEvent.task_id == task_id, TaskEvent.stage == stage)
+        .order_by(TaskEvent.id.desc()).limit(1))).scalar_one_or_none()
 
 
 async def event_lines(session: AsyncSession, task_id: uuid.UUID) -> list[tuple[datetime, str, str]]:

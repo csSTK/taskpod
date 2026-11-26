@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 from taskpod.config import Settings
@@ -17,6 +18,7 @@ CONTAINER = "runner"
 RUNNER_UID = 10001
 GIT_TOKEN_DIR = "/secrets/git"
 PROMPT_DIR = "/task"
+TERMINATION_GRACE_SECONDS = 20
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,12 @@ def job_name(task: Task) -> str:
     # A scoping chat turn (BUILD_SPEC 15.1) runs through the same Job code with `pipeline` "scope".
     kind = "scope" if task.pipeline == "scope" else "task"
     return f"taskpod-{kind}-{task.short_id}-{task.attempt}"
+
+
+def sandbox_name(task: Task) -> str:
+    """The Job and Secret name: the task's stored `job_name` (a sandbox restarted after an early
+    death has a suffix, see early_death.py), else `job_name`."""
+    return getattr(task, "job_name", None) or job_name(task)
 
 
 def labels(task: Task) -> dict[str, str]:
@@ -58,7 +66,7 @@ def task_secret(task: Task, settings: Settings, *, claude_token: str, git_token:
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {
-            "name": job_name(task),
+            "name": sandbox_name(task),
             "namespace": settings.sandbox_namespace,
             "labels": labels(task),
             "annotations": {ANNOTATION_GIT_TOKEN_MINTED: minted_at},
@@ -84,7 +92,7 @@ def resources_from(settings: Settings) -> dict:
 
 
 def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -> dict:
-    name = job_name(task)
+    name = sandbox_name(task)
     image = settings.runner_image_wavework if task.pipeline == "wavework" else settings.runner_image
 
     # Exactly one credential: with both set, Claude Code prefers ANTHROPIC_API_KEY.
@@ -115,13 +123,32 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
         "TASKPOD_GIT_AUTHOR_NAME": settings.git_author_name,
         "TASKPOD_GIT_AUTHOR_EMAIL": settings.git_author_email,
     }
+    # Extra env from the chart (sandbox.env, sandbox.repoEnv), e.g. a switch that points the
+    # project's tests at the sandbox's PostgreSQL. Config validation keeps it off the names set
+    # here. TASKPOD_EXTRA_ENV lists the names, so the runner can tell the agent about them.
+    extra = settings.sandbox_env_for(task.repo)
+    if extra:
+        plain["TASKPOD_EXTRA_ENV"] = ",".join(sorted(extra))
+    # Start from this branch instead of the base branch: a revision continues its PR, a failed or
+    # paused run continues on the partial work it pushed to its work branch.
+    continue_branch = getattr(task, "continue_branch", None)
+    if continue_branch:
+        plain["TASKPOD_CONTINUE_BRANCH"] = continue_branch
+    if task.pipeline != "scope":
+        # Partial work (BUILD_SPEC 10.3): the runner stops the agent shortly before the Job's
+        # deadline, so it can still push the agent's work.
+        plain["TASKPOD_DEADLINE"] = str(int(time.time()) + settings.timeout_for(task.pipeline))
+        if getattr(task, "pr_url", None):
+            # A revision works on an open PR's branch: unfinished WIP commits must not land there.
+            plain["TASKPOD_SAVE_PARTIAL"] = "0"
     env += [{"name": k, "value": v} for k, v in plain.items()]
+    env += [{"name": k, "value": v} for k, v in extra.items()]
 
     pod_spec: dict = {
         "restartPolicy": "Never",
-        # A cancelled task's pod must be gone within 30 s (M2 test 6); bash as PID 1 ignores
-        # SIGTERM, so the grace period is what bounds it.
-        "terminationGracePeriodSeconds": 5,
+        # On SIGTERM the runner pushes partial work (one push of at most 10 s), then exits. A
+        # cancelled task's pod must still be gone within 30 s (M2 test 6), so the grace period stays short.
+        "terminationGracePeriodSeconds": TERMINATION_GRACE_SECONDS,
         "automountServiceAccountToken": False,
         "enableServiceLinks": False,
         "securityContext": {

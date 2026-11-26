@@ -1,0 +1,36 @@
+{# "Start after" for a new-task form (inside the <form>). Needs `candidates`; `overlaps` lists the
+   user's unfinished tasks on the same repository and base branch (on the task list the browser
+   filters them by the chosen repository, `overlap_filter`). `show_overlaps` false leaves the warning out. #}
+{% import "_macros.html" as m %}
+{% if overlaps and show_overlaps is not false %}
+<div class="wide overlap banner warn" data-overlap {% if overlap_filter %}data-filter{% endif %}>
+  <p><strong>You have unfinished tasks on this repository and base branch.</strong>
+    Tasks that change the same code at the same time conflict. You can start this one after one of them.</p>
+  <ul>
+    {% for t in overlaps %}
+    <li data-repo="{{ t.repo }}" data-base="{{ t.base_branch }}">
+      <a href="/tasks/{{ t.id }}">{% if t.ticket_key %}{{ t.ticket_key }}: {% endif %}{{ t.title }}</a>
+      <span class="muted">· #{{ t.short_id }} · {{ m.STATUS_TEXT.get(t.status, t.status) }}</span>
+      <button type="submit" name="start_after_click" value="{{ t.id }}" class="secondary small">Start after this</button>
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% if candidates %}
+<label>Start after
+  <select name="start_after">
+    <option value="">Right away</option>
+    {% for t in candidates %}
+    <option value="{{ t.id }}" data-repo="{{ t.repo }}" {% if form and form.start_after == t.id|string %}selected{% endif %}>#{{ t.short_id }} {{ t.title }} ({{ t.repo }} · {{ m.STATUS_TEXT.get(t.status, t.status) }})</option>
+    {% endfor %}
+  </select>
+</label>
+<label>…once
+  <select name="start_when">
+    {% for value, text in (("done", "its pull request is opened"), ("merged", "its pull request is merged")) %}
+    <option value="{{ value }}" {% if form and form.start_when == value %}selected{% endif %}>{{ text }}</option>
+    {% endfor %}
+  </select>
+</label>
+{% endif %}

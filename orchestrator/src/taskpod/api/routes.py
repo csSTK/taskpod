@@ -5,15 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import service
+from taskpod import branches, service, usage, wavework
 from taskpod.auth import local, sessions
+from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.service import ServiceError
 
@@ -36,6 +37,13 @@ class TaskBody(Strict):
     ticket_key: str | None = Field(default=None, max_length=100)
     base_branch: str | None = Field(default=None, max_length=200)
     hold: bool = False
+    start_after: str | None = Field(default=None, max_length=64)  # task id; the new task waits for it
+    start_when: Literal["done", "merged"] = "done"
+
+
+class DependsBody(Strict):
+    task_id: str | None = Field(default=None, max_length=64)  # null: stop waiting
+    when: Literal["done", "merged"] = "done"
 
 
 class AnswerItem(Strict):
@@ -47,6 +55,10 @@ class AnswerItem(Strict):
 class AnswerBody(Strict):
     # Plain text, or one item per question of `question_items` (BUILD_SPEC 10.5).
     answers: Annotated[str, Field(max_length=50_000)] | Annotated[list[AnswerItem], Field(max_length=20)]
+
+
+class ReviseBody(Strict):
+    instructions: str = Field(default="", max_length=20_000)
 
 
 class ScopeBody(Strict):
@@ -63,6 +75,9 @@ class ScopeTaskBody(Strict):
     title: str | None = Field(default=None, max_length=300)
     prompt: str | None = Field(default=None, max_length=100_000)
     hold: bool = False
+    start_after: str | None = Field(default=None, max_length=64)
+    start_when: Literal["done", "merged"] = "done"
+    base_branch: str | None = Field(default=None, max_length=200)  # replaces the chat's base branch
 
 
 class LoginBody(Strict):
@@ -163,8 +178,28 @@ async def create_task(request: Request, body: TaskBody):
         user = await _user(request, s)
         task = await service.create_task(
             s, request.app.state.settings, user, repo_name=body.repo, title=body.title, prompt=body.prompt,
-            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold)
-        return service.task_json(task)
+            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold,
+            start_after=body.start_after, start_when=body.start_when, git=request.app.state.git)
+        return await _with_overlaps(s, user, task)
+
+
+async def _with_overlaps(s, user: User, task: Task) -> dict:
+    """The new task, plus the submitter's other unfinished tasks on the same repo and base branch."""
+    others = await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
+    return {**service.task_json(task), "overlaps": [service.overlap_json(t) for t in others]}
+
+
+@router.get("/api/repos/{owner}/{name}/branches")
+async def repo_branches(request: Request, owner: str, name: str):
+    """Branch names of an allowed repository, for the base branch field. Briefly cached. An
+    empty list with `available: false` when the Git host cannot be reached."""
+    async with _db(request) as s:
+        await _user(request, s)
+    repo_name = f"{owner}/{name}"
+    if not request.app.state.settings.repo_allowed(repo_name):
+        raise ServiceError(403, "repo_not_allowed", f"{repo_name} is not an allowed repository.")
+    names = await branches.list_branches(request.app.state.git, repo_name)
+    return {"repo": repo_name, "branches": names or [], "available": names is not None}
 
 
 @router.get("/api/tasks")
@@ -172,14 +207,18 @@ async def list_tasks(request: Request, all: int = 0):
     async with _db(request) as s:
         user = await _user(request, s)
         tasks = await service.visible_tasks(s, user, all_users=bool(all))
-        return {"tasks": [service.task_json(t, with_prompt=False) for t in tasks]}
+        figures = await usage.list_figures(s, [t.id for t in tasks])
+        # The list carries the totals only (null before a run); GET /api/tasks/{id} has every attempt.
+        return {"tasks": [service.task_json(t, with_prompt=False, usage_data={"totals": figures.get(t.id)})
+                          for t in tasks]}
 
 
 @router.get("/api/tasks/{task_id}")
 async def get_task(request: Request, task_id: str):
     async with _db(request) as s:
         user = await _user(request, s)
-        return service.task_json(await service.get_task(s, user, task_id))
+        task = await service.get_task(s, user, task_id)
+        return service.task_json(task, usage_data=await usage.task_usage(s, task, repo.now()))
 
 
 @router.post("/api/tasks/{task_id}/cancel")
@@ -196,11 +235,30 @@ async def start_task(request: Request, task_id: str):
         return service.task_json(await service.start_task(s, request.app.state.settings, user, task_id))
 
 
-@router.post("/api/tasks/{task_id}/rerun")
-async def rerun_task(request: Request, task_id: str):
+@router.post("/api/tasks/{task_id}/start-after")
+async def start_after(request: Request, task_id: str, body: DependsBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        return service.task_json(await service.rerun_task(s, request.app.state.settings, user, task_id))
+        return service.task_json(await service.set_dependency(
+            s, request.app.state.settings, user, task_id, body.task_id, body.when))
+
+
+@router.post("/api/tasks/{task_id}/rerun")
+async def rerun_task(request: Request, task_id: str, fresh: bool = False):
+    """Continues on the task's partial work when there is some; `?fresh=1` starts over."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.rerun_task(s, request.app.state.settings, user, task_id,
+                                                          fresh=fresh))
+
+
+@router.post("/api/tasks/{task_id}/revise")
+async def revise_task(request: Request, task_id: str, body: ReviseBody | None = None):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.revise_task(
+            s, request.app.state.settings, request.app.state.git, user, task_id,
+            body.instructions if body else ""))
 
 
 @router.post("/api/tasks/{task_id}/answer")
@@ -225,7 +283,8 @@ async def create_scope(request: Request, body: ScopeBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         sc = await service.create_scope(s, request.app.state.settings, user, repo_name=body.repo,
-                                        message=body.message, base_branch=body.base_branch)
+                                        message=body.message, base_branch=body.base_branch,
+                                        git=request.app.state.git)
         return service.scope_json(sc, await service.scope_messages(s, sc))
 
 
@@ -250,8 +309,10 @@ async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         task = await service.task_from_scope(s, request.app.state.settings, user, scope_id,
-                                             title=body.title, prompt=body.prompt, hold=body.hold)
-        return service.task_json(task)
+                                             title=body.title, prompt=body.prompt, hold=body.hold,
+                                             start_after=body.start_after, start_when=body.start_when,
+                                             base_branch=body.base_branch, git=request.app.state.git)
+        return await _with_overlaps(s, user, task)
 
 
 @router.get("/api/tasks/{task_id}/events")
@@ -276,10 +337,16 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
                 select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.id > last_id)
                 .order_by(TaskEvent.id).limit(500))).scalars().all()
             task = await s.get(Task, task_id)
+            waves = None
+            if task.pipeline == "wavework" and (task.status != last_status
+                                                or any(wavework.is_progress_event(e.stage, e.line) for e in rows)):
+                waves = wavework.render(await wavework.load(s, task))
         for e in rows:
             last_id = e.id
             data = json.dumps({"id": e.id, "at": e.at.isoformat(), "stage": e.stage, "line": e.line})
             yield f"id: {e.id}\nevent: line\ndata: {data}\n\n"
+        if waves is not None:  # after the lines, so the page knows the log rows it links to
+            yield f"event: waves\ndata: {json.dumps({'html': waves})}\n\n"
         if task.status != last_status:
             last_status = task.status
             yield f"event: status\ndata: {json.dumps(service.task_json(task, with_prompt=False))}\n\n"

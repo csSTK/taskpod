@@ -94,6 +94,7 @@
     x.className = "x " + e.stage;
     x.textContent = text;
     row.append(n, t, x);
+    if (e.id) row.id = "ev-" + e.id;
     const atBottom = step.log.scrollTop + step.log.clientHeight >= step.log.scrollHeight - 20;
     step.log.append(row);
     if (search.value) filterRow(row, search.value.toLowerCase());
@@ -109,6 +110,17 @@
       // Answers arrive after an attempt ended with questions; they belong to that attempt.
       attempt.answered = true;
       addLine(current(attempt), e, "Your answers were sent; the task runs again.");
+      return;
+    }
+    if (e.stage === "revision") {
+      // A revision request comes after a finished attempt; the next attempt carries it out.
+      addLine(current(attempt), e, "Revision requested from the pull request's review; the task runs again.");
+      return;
+    }
+    if (e.stage === "runner" && e.line.startsWith("TASKPOD_WAVEWORK ")) {
+      // wavework progress (BUILD_SPEC 10.6): data for the wave view, not a log line. Its links
+      // point at the log line it belongs to.
+      waveAnchor(attempt, e);
       return;
     }
     const marker = /^TASKPOD_STEP (\S+) ?(.*)$/.exec(e.line);
@@ -131,6 +143,71 @@
     }
     const text = (e.stage === "runner" ? "" : "[" + e.stage + "] ") + e.line;
     addLine(current(attempt), e, text);
+    if (e.stage === "orchestrator" && e.line.startsWith("paused: plan limit")) {
+      // This attempt ended on the plan limit; the task resumes as the next attempt.
+      const step = current(attempt);
+      if (step.status === "running") { step.status = "failed"; step.end = e.at; }
+      attempt.status = "failed";
+      attempt.paused = true;
+    }
+  }
+
+  // Wave view: each progress line's id maps to a row of the log. A sub-agent's line follows the
+  // "tool: Agent <description>" row of its call; anything else maps to the row before it.
+  const anchors = new Map();
+  function waveAnchor(attempt, e) {
+    const step = current(attempt);
+    const rows = step.log.children;
+    let row = rows[rows.length - 1] || null;
+    try {
+      const data = JSON.parse(e.line.slice("TASKPOD_WAVEWORK ".length));
+      if (data.k === "agent" && data.desc) {
+        for (let i = rows.length - 1; i >= Math.max(0, rows.length - 20); i--) {
+          const text = rows[i].querySelector(".x").textContent;
+          if (text.startsWith("tool: Agent " + data.desc) || text.startsWith("tool: Task " + data.desc)) { row = rows[i]; break; }
+        }
+      }
+    } catch (err) { /* keep the previous row */ }
+    anchors.set(String(e.id), { attempt, step, row });
+  }
+  const wavesEl = document.getElementById("waves");
+  const waveOpen = new Map();  // waves you opened or closed yourself, kept across updates
+  function setWaves(html) {
+    if (!wavesEl) return;
+    wavesEl.innerHTML = html;
+    wavesEl.hidden = !html.trim();
+    wavesEl.querySelectorAll("details[data-wave]").forEach((d) => {
+      if (waveOpen.has(d.dataset.wave)) d.open = waveOpen.get(d.dataset.wave);
+    });
+    tickWaves();
+  }
+  function tickWaves() {
+    if (!wavesEl) return;
+    const now = Date.now();
+    wavesEl.querySelectorAll("[data-since]").forEach((el) => { el.textContent = duration(now - Date.parse(el.dataset.since)); });
+  }
+  function reveal(id) {
+    const a = anchors.get(id);
+    if (!a) return false;
+    shown = a.attempt === attempts[attempts.length - 1] ? null : a.attempt;
+    render();
+    a.step.toggled = true;
+    setOpen(a.step, true);
+    const target = a.row || a.step.head;
+    target.scrollIntoView({ block: "center" });
+    target.classList.add("hl");
+    setTimeout(() => target.classList.remove("hl"), 2000);
+    return true;
+  }
+  if (wavesEl) {
+    wavesEl.addEventListener("click", (ev) => {
+      const summary = ev.target.closest("summary");
+      if (summary && summary.parentElement.dataset.wave) {
+        waveOpen.set(summary.parentElement.dataset.wave, !summary.parentElement.open);
+      }
+      const link = ev.target.closest("a[data-ev]");
+      if (link && reveal(link.dataset.ev)) ev.preventDefault();
+    });
   }
 
   // The task's status decides how the latest attempt's open step ends.
@@ -214,7 +291,7 @@
       label.textContent = "Attempt " + a.n;
       const note = document.createElement("span");
       note.className = "muted";
-      note.textContent = a.status === "needs_input" ? (a.answered ? "answered" : "questions") : (STATUS_TEXT[a.status] || "");
+      note.textContent = a.paused ? "plan limit" : a.status === "needs_input" ? (a.answered ? "answered" : "questions") : (STATUS_TEXT[a.status] || "");
       b.append(icon(kind), label, note);
       b.addEventListener("click", () => {
         shown = a === attempts[attempts.length - 1] ? null : a;
@@ -273,8 +350,15 @@
 
   const source = new EventSource("/api/tasks/" + taskId + "/events");
   source.addEventListener("line", (msg) => { onLine(JSON.parse(msg.data)); schedule(); });
+  source.addEventListener("waves", (msg) => { setWaves(JSON.parse(msg.data).html); });
   source.addEventListener("status", (msg) => {
     const t = JSON.parse(msg.data);
+    // Paused for the plan limit, or resumed: the header text and buttons are server-rendered.
+    const badge = document.getElementById("task-status");
+    if (live && badge && (t.status === "waiting") !== (badge.dataset.status === "waiting")) {
+      window.location.reload();
+      return;
+    }
     taskStatus = t.status;
     updateHeader(t.status);
     schedule();
@@ -284,7 +368,7 @@
     // Summary, PR link and questions are server-rendered: reload once the run settles.
     if (live) window.location.reload();
   });
-  setInterval(() => { if (!TERMINAL.includes(taskStatus) && taskStatus !== "needs_input") render(); }, 1000);
+  setInterval(() => { if (!TERMINAL.includes(taskStatus) && taskStatus !== "needs_input") { render(); tickWaves(); } }, 1000);
 })();
 
 // Planning questions: one question at a time, then a review step. Without JS the form shows
@@ -403,4 +487,53 @@
   next.hidden = false;
   form.querySelector("h3").tabIndex = -1;
   show(0);
+})();
+
+// New-task form: the overlap warning and the "Start after" list follow the chosen repository and
+// base branch. Without JS the warning lists every unfinished task and the server checks the choice.
+(function () {
+  const box = document.querySelector("[data-overlap][data-filter]");
+  const form = box ? box.closest("form") : null;
+  if (!form || !form.elements.repo || !form.elements.base_branch) return;
+  const repo = form.elements.repo, base = form.elements.base_branch;
+  function sync() {
+    let shown = 0;
+    box.querySelectorAll("li[data-repo]").forEach((li) => {
+      li.hidden = !(li.dataset.repo === repo.value && li.dataset.base === base.value.trim());
+      shown += li.hidden ? 0 : 1;
+    });
+    box.hidden = shown === 0;
+    form.querySelectorAll("select[name=start_after] option[data-repo]").forEach((o) => {
+      o.hidden = o.dataset.repo !== repo.value;
+      if (o.hidden && o.selected) o.parentNode.value = "";
+    });
+  }
+  repo.addEventListener("change", sync);
+  base.addEventListener("input", sync);
+  sync();
+})();
+
+// Base branch fields: suggest the repository's branches (GET /api/repos/{repo}/branches, cached
+// by the server). Without JS, or when the Git host cannot be reached, the field is plain text and
+// the server still checks the branch on submit.
+(function () {
+  document.querySelectorAll("input[data-branches]").forEach((input) => {
+    const list = document.getElementById(input.dataset.branches);
+    const repo = input.form && input.form.elements.repo;
+    if (!list || !repo) return;
+    const cache = {};
+    function fill(names) {
+      list.replaceChildren(...names.map((n) => { const o = document.createElement("option"); o.value = n; return o; }));
+    }
+    function load() {
+      const name = repo.value;
+      if (cache[name]) { fill(cache[name]); return; }
+      fetch("/api/repos/" + name.split("/").map(encodeURIComponent).join("/") + "/branches", { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.json() : { branches: [] }))
+        .then((data) => { cache[name] = data.branches || []; if (repo.value === name) fill(cache[name]); })
+        .catch(() => {});
+    }
+    repo.addEventListener("change", load);
+    load();
+  });
 })();

@@ -19,27 +19,77 @@ PIPELINE="${TASKPOD_PIPELINE:-plain}"
 MAX_TURNS="${TASKPOD_MAX_TURNS:-80}"
 CLAUDE_EXIT_GRACE="${TASKPOD_CLAUDE_EXIT_GRACE:-60}"  # seconds of quiet after the result event
 MAX_MESSAGE_BYTES=4000  # Kubernetes keeps at most 4096 bytes
+# Partial work (BUILD_SPEC 10.3): stop the agent this many seconds before TASKPOD_DEADLINE (the end
+# of the Job's activeDeadlineSeconds, as a Unix time), so its work can still be committed and pushed.
+SAVE_RESERVE="${TASKPOD_SAVE_RESERVE_SECONDS:-120}"
+SOFT_DEADLINE=""
+if [[ "${TASKPOD_DEADLINE:-}" =~ ^[0-9]+$ ]]; then SOFT_DEADLINE=$((TASKPOD_DEADLINE - SAVE_RESERVE)); fi
+TERM_PUSH_TIMEOUT="${TASKPOD_TERM_PUSH_TIMEOUT:-10}"  # must fit in the pod's termination grace period
+SAVE_ENABLED=""    # set while an agent may have changed the working tree
+BASE_SHA=""        # the commit the work started from (base branch, or TASKPOD_CONTINUE_BRANCH)
+PARTIAL_BRANCH=""  # set once partial work is on the remote work branch
+PARTIAL_COMMIT=""
+CLAUDE_PID=""
+CLAUDE_LOG_RUNNING=""  # stream-json log of the session in progress, for its usage on SIGTERM
+USAGE_PARTS=""         # usage.jq output of each finished session, one per line
+TIMED_OUT=""
 
+RESETS_AT=""  # plan_limit: when the limit resets (epoch seconds), set by classify
 log() { echo "[taskpod] $*"; }
 # step <id> <title>: starts a step on the task page (BUILD_SPEC 10.6). The orchestrator stores the
 # line like any other; the page groups the log lines after it under this step.
 step() { echo "TASKPOD_STEP $1 $2"; }
 
-# Writes the termination message and exits. Truncates the summary by bytes until it fits.
-finish() {
-  trap - ERR
-  local result="$1" commit="${2:-}" summary="${3:-}" limit=2000 message clipped
+# add_usage <log file>: adds the usage figures of one Claude Code session (usage.jq).
+add_usage() {
+  local part
+  part="$(grep -F -e '"type":"result"' -e '"type":"assistant"' "$1" 2>/dev/null \
+    | jq -nR -c -f "$LIB_DIR/usage.jq" 2>/dev/null || true)"
+  [ -z "$part" ] || USAGE_PARTS="${USAGE_PARTS}${part}"$'\n'
+}
+
+# sum_usage: the usage of all sessions of this attempt as one compact object (BUILD_SPEC 10.3),
+# or nothing before the first session. `partial` when a session's figures are estimated.
+sum_usage() {
+  [ -n "$USAGE_PARTS" ] || return 0
+  printf '%s' "$USAGE_PARTS" | jq -s -c '
+    def total(f): map(f // 0) | add;
+    {sessions: total(.sessions), turns: total(.turns), peak_turns: (map(.peak_turns // 0) | max),
+     input_tokens: total(.input_tokens), output_tokens: total(.output_tokens),
+     cache_read_tokens: total(.cache_read_tokens), cache_creation_tokens: total(.cache_creation_tokens),
+     cost_usd: (map(.cost_usd | numbers) | if length > 0 then add * 10000 | round / 10000 else null end),
+     models: ([.[].models[]?] | unique | .[:4]), claude_ms: total(.claude_ms)}
+    + (if any(.[]; .partial == true or .cost_usd == null) then {partial: true} else {} end)' 2>/dev/null || true
+}
+
+# write_result <result> [commit] [summary]: writes the termination message. Truncates the summary
+# by bytes until it fits. A plan_limit result carries `resets_at` when Claude Code reported it, a
+# failed run that pushed partial work carries `partial_branch`, and once a session ran, `usage`
+# holds the attempt's turns, tokens and API-equivalent cost (BUILD_SPEC 10.3).
+write_result() {
+  local result="$1" commit="${2:-}" summary="${3:-}" limit=2000 message clipped usage
+  usage="$(sum_usage)"
   while :; do
     # iconv -c drops a multi-byte character cut in half by head -c.
     clipped="$(printf '%s' "$summary" | head -c "$limit" | iconv -f UTF-8 -t UTF-8 -c || true)"
-    message="$(jq -cn --arg r "$result" --arg c "$commit" --arg s "$clipped" \
-      '{result: $r} + (if $c != "" then {commit: $c} else {} end) + (if $s != "" then {summary: $s} else {} end)')"
+    message="$(jq -cn --arg r "$result" --arg c "$commit" --arg s "$clipped" --arg ra "$RESETS_AT" \
+      --arg p "$PARTIAL_BRANCH" --arg u "$usage" \
+      '{result: $r} + (if $c != "" then {commit: $c} else {} end) + (if $s != "" then {summary: $s} else {} end)
+       + (if $r == "plan_limit" and ($ra | test("^[0-9]+$")) then {resets_at: ($ra | tonumber)} else {} end)
+       + (if $p != "" then {partial_branch: $p} else {} end)
+       + (if $u != "" then {usage: ($u | fromjson)} else {} end)')"
     [ "$(printf '%s' "$message" | wc -c)" -le "$MAX_MESSAGE_BYTES" ] && break
     limit=$((limit / 2))
   done
   printf '%s' "$message" > "$TERMINATION_LOG"
-  log "result: $result"
-  [ "$result" = "ok" ] && exit 0 || exit 1
+}
+
+# Writes the termination message and exits.
+finish() {
+  trap - ERR
+  write_result "$@"
+  log "result: $1"
+  [ "$1" = "ok" ] && exit 0 || exit 1
 }
 
 # retry <command...>: up to 3 attempts, 5 and 10 seconds apart. For network steps (clone, push,
@@ -47,7 +97,7 @@ finish() {
 retry() {
   local attempt=1
   until "$@"; do
-    [ "$attempt" -ge 3 ] && return 1
+    [ "$attempt" -ge "${RETRY_ATTEMPTS:-3}" ] && return 1
     log "attempt ${attempt} failed, retrying in $((attempt * 5))s: $1 ${2:-}"
     sleep $((attempt * 5))
     attempt=$((attempt + 1))
@@ -90,10 +140,17 @@ run_claude() {
     "$@" \
     < /dev/null > "$logfile" 2> "$logfile.stderr" &
   pid=$!
-  tail -n +1 -f --pid="$pid" "$logfile" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" &
+  CLAUDE_PID=$pid
+  CLAUDE_LOG_RUNNING="$logfile"
+  tail -n +1 -f --pid="$pid" "$logfile" | jq -R -r --unbuffered -L "$LIB_DIR" -f "$LIB_DIR/condense.jq" &
   follower=$!
 
   while kill -0 "$pid" 2>/dev/null; do
+    if [ -z "$result_seen" ] && [ -n "$SOFT_DEADLINE" ] && [ "$(date +%s)" -ge "$SOFT_DEADLINE" ]; then
+      log "the task's time limit is near; stopping claude to save its work"
+      TIMED_OUT=1
+      break
+    fi
     size="$(stat -c %s "$logfile" 2>/dev/null || echo 0)"
     if [ "$size" != "$last_size" ]; then
       last_size="$size"
@@ -114,18 +171,129 @@ run_claude() {
   kill -KILL -- "-$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   wait "$follower" 2>/dev/null || true
+  CLAUDE_PID=""
+  CLAUDE_LOG_RUNNING=""
+  add_usage "$logfile"
   return 0
 }
+
+# stop_claude: on SIGTERM, ends a session that is still running (its whole process group).
+stop_claude() {
+  [ -n "$CLAUDE_PID" ] || return 0
+  kill -TERM -- "-$CLAUDE_PID" 2>/dev/null || true
+  for _ in 1 2 3; do
+    kill -0 -- "-$CLAUDE_PID" 2>/dev/null || return 0
+    sleep 1
+  done
+  kill -KILL -- "-$CLAUDE_PID" 2>/dev/null || true
+  sleep 0.2
+}
+
+# save_partial <reason> [push timeout]: after a failed or stopped run, commits whatever is in the
+# working tree as a clearly labelled WIP commit and pushes it to TASKPOD_WORK_BRANCH, and to no
+# other branch. Opens no pull request. Sets PARTIAL_BRANCH and PARTIAL_COMMIT once the remote
+# work branch holds the work. Best effort: never fails the runner. Runs at most once.
+save_partial() {
+  local reason="$1" push_timeout="${2:-120}" head origin_head
+  [ -n "$SAVE_ENABLED" ] || return 0
+  SAVE_ENABLED=""
+  if [ "${TASKPOD_SAVE_PARTIAL:-1}" = 0 ]; then
+    log "not saving partial work (a revision: the work branch is an open pull request)"
+    return 0
+  fi
+  cd "$REPO_DIR" 2>/dev/null || return 0
+  if [ "$TASKPOD_WORK_BRANCH" = "$TASKPOD_BASE_BRANCH" ]; then
+    log "warning: not saving partial work: the work branch is the base branch"
+    return 0
+  fi
+  git add -A > /dev/null 2>&1 || true
+  if ! git diff --cached --quiet 2>/dev/null; then
+    # --no-verify: a project's commit hooks must not reject unfinished work.
+    if ! git commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
+         -m "Unfinished work, saved automatically after the run stopped (${reason}). No pull request was opened." \
+         -m "Task: ${TASKPOD_TASK_ID}" > /dev/null 2>&1; then
+      log "warning: the partial work could not be committed"
+      return 0
+    fi
+  fi
+  head="$(git rev-parse HEAD 2>/dev/null)" || return 0
+  if [ -n "${WAVEWORK_ORIGIN:-}" ]; then
+    # wavework pushes finished waves to its local origin; keep those too.
+    git fetch --quiet origin > /dev/null 2>&1 || true
+    origin_head="$(git rev-parse -q --verify "refs/remotes/origin/${TASKPOD_BASE_BRANCH}" 2>/dev/null || true)"
+    if [ -n "$origin_head" ] && ! git merge-base --is-ancestor "$origin_head" "$head" 2>/dev/null; then
+      if git merge-base --is-ancestor "$head" "$origin_head" 2>/dev/null; then
+        head="$origin_head"
+      elif git merge --quiet --no-edit --no-verify "$origin_head" > /dev/null 2>&1; then
+        head="$(git rev-parse HEAD)"
+      else
+        git merge --abort > /dev/null 2>&1 || true
+        log "warning: the pushed waves and the working tree diverged; saving the working tree only"
+      fi
+    fi
+  fi
+  if [ "$head" = "$BASE_SHA" ]; then
+    log "no new partial work to save"  # a continued run's earlier work stays on its branch
+    return 0
+  fi
+  log "saving partial work: pushing ${head} to ${TASKPOD_WORK_BRANCH} (no pull request)"
+  if retry timeout "$push_timeout" git push --quiet "$REMOTE_URL" "${head}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+    PARTIAL_BRANCH="$TASKPOD_WORK_BRANCH"
+    PARTIAL_COMMIT="$head"
+    log "partial work pushed to ${TASKPOD_WORK_BRANCH} (${head})"
+  else
+    log "warning: pushing the partial work failed"
+  fi
+}
+
+# fail_with_partial <result> <summary>: saves partial work, then finishes with the result. The
+# result is written first, so it survives even if the pod is killed during the push.
+fail_with_partial() {
+  write_result "$1" "" "$2"
+  trap '' TERM  # a SIGTERM now must not interrupt the save; the kubelet's SIGKILL still ends it
+  save_partial "$1"
+  finish "$1" "$PARTIAL_COMMIT" "$2"
+}
+
+# SIGTERM: the Job deadline, a cancel or a node drain deletes the pod. bash runs this handler as
+# soon as the current foreground command ends (run_claude waits in 1-second steps). Within the
+# termination grace period: stop claude, save partial work with one short push attempt, finish.
+on_term() {
+  trap '' TERM
+  local code=error summary="The runner was stopped (SIGTERM) before it finished"
+  if [ -n "$SOFT_DEADLINE" ] && [ "$(date +%s)" -ge $((TASKPOD_DEADLINE - 30)) ]; then
+    code=timeout
+    summary="The task reached its time limit"
+  fi
+  log "received SIGTERM; stopping"
+  # The session in progress has no result event yet: its figures are estimated (usage.jq).
+  [ -z "$CLAUDE_LOG_RUNNING" ] || add_usage "$CLAUDE_LOG_RUNNING"
+  CLAUDE_LOG_RUNNING=""
+  write_result "$code" "" "$summary"
+  stop_claude
+  RETRY_ATTEMPTS=1 save_partial "stopped" "$TERM_PUSH_TIMEOUT"
+  finish "$code" "$PARTIAL_COMMIT" "$summary"
+}
+trap on_term TERM
 
 # classify <log file>: sets CODE and SUMMARY from the session's final events (result.jq).
 # On any result other than ok, writes the final result / limit / retry events (no message
 # content) to stdout, so every failure leaves a real sample (DECISIONS.md: plan_limit).
 classify() {
   local logfile="$1" out
+  if [ -n "$TIMED_OUT" ]; then
+    CODE=timeout
+    SUMMARY="Stopped at the task's time limit before Claude Code finished"
+    return 0
+  fi
   out="$(jq -nR -r -f "$LIB_DIR/result.jq" < "$logfile" 2>/dev/null || true)"
   CODE="$(printf '%s\n' "$out" | head -n 1)"
   SUMMARY="$(printf '%s\n' "$out" | tail -n +2)"
   CODE="${CODE:-error}"
+  if [ "$CODE" = "plan_limit" ]; then
+    RESETS_AT="$(jq -nR -f "$LIB_DIR/resets.jq" < "$logfile" 2>/dev/null | head -n 1 || true)"
+    [ -z "$RESETS_AT" ] || log "plan limit resets at $(date -u -d "@$RESETS_AT" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$RESETS_AT")"
+  fi
   if [ "$CODE" != "ok" ]; then
     jq -R -c 'fromjson? | select(.type == "result" or .type == "rate_limit_event"
                or (.type == "system" and .subtype == "api_retry"))
@@ -164,7 +332,14 @@ git config --global credential."https://${TASKPOD_GIT_HOST}".helper \
   "!f() { test \"\$1\" = get || exit 0; echo username=x-access-token; printf 'password=%s\n' \"\$(cat '$GIT_TOKEN_FILE')\"; }; f"
 
 # Throwaway PostgreSQL 16 with PostGIS for the project's tests, on 127.0.0.1 only, gone with the
-# pod. Trust auth, no fsync. A custom image without it, or a failed start, only logs a warning.
+# pod. Trust auth. A custom image without it, or a failed start, only logs a warning.
+# Settings for tests, not durability (PostgreSQL docs "Non-Durable Settings"), and small WAL: the
+# data counts against the pod's ephemeral-storage limit (DECISIONS.md "Backend tests in the
+# sandbox"). wal_level=minimal needs max_wal_senders=0. temp_file_limit cancels a runaway query.
+# Variables set through sandbox.env / sandbox.repoEnv (e.g. DATABASE_URL) win over these defaults.
+# SANDBOX_NOTE tells the agent about the database; the pipelines put it into their instructions.
+SANDBOX_NOTE="There is no Docker in this sandbox and it cannot be installed or started, so \
+Testcontainers and docker compose do not work here; do not try."
 start_postgres() {
   local bin=/usr/lib/postgresql/16/bin data="$WORKDIR/postgres"
   [ -x "$bin/initdb" ] || return 0
@@ -172,14 +347,64 @@ start_postgres() {
   if "$bin/initdb" -D "$data/data" -U taskpod --auth=trust -E UTF8 --locale=C.UTF-8 > "$data/initdb.log" 2>&1 \
      && "$bin/pg_ctl" -D "$data/data" -l "$data/server.log" -w -t 60 start \
           -o "-c listen_addresses=127.0.0.1 -p 5432 -k $data -c fsync=off -c synchronous_commit=off \
-              -c full_page_writes=off -c dynamic_shared_memory_type=mmap" > /dev/null 2>&1; then
-    export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=taskpod PGDATABASE=postgres
+              -c full_page_writes=off -c dynamic_shared_memory_type=mmap \
+              -c wal_level=minimal -c max_wal_senders=0 -c max_wal_size=256MB -c min_wal_size=32MB \
+              -c temp_file_limit=2GB" > /dev/null 2>&1; then
     export TASKPOD_POSTGRES_URL="postgresql://taskpod@127.0.0.1:5432/postgres"
+    export TASKPOD_POSTGRES_JDBC_URL="jdbc:postgresql://127.0.0.1:5432/postgres?user=taskpod"
+    export PGHOST="${PGHOST:-127.0.0.1}" PGPORT="${PGPORT:-5432}" PGUSER="${PGUSER:-taskpod}" \
+      PGDATABASE="${PGDATABASE:-postgres}" DATABASE_URL="${DATABASE_URL:-$TASKPOD_POSTGRES_URL}"
     log "test database ready: $TASKPOD_POSTGRES_URL (PostgreSQL 16 with PostGIS)"
+    SANDBOX_NOTE="A throwaway PostgreSQL 16 server with PostGIS runs on 127.0.0.1:5432 (user \
+taskpod, no password needed, database postgres; you may create more databases). Its URL is in \
+\$TASKPOD_POSTGRES_URL (also \$DATABASE_URL unless set otherwise), the JDBC URL in \
+\$TASKPOD_POSTGRES_JDBC_URL, and PGHOST, PGPORT, PGUSER and PGDATABASE are set, so psql works \
+as is. Its data counts against this sandbox's disk limit: drop large databases you no longer \
+need. ${SANDBOX_NOTE} Run tests that would start a database container against this server \
+instead, through the project's own switch for an external database if it has one (look in its \
+README, test configuration and CI). If it has none, do not rework the project's test setup \
+unless the task asks for it; run what you can and name the tests you could not run in your \
+summary."
   else
     log "warning: the test database did not start; see $data"
     tail -n 5 "$data/initdb.log" "$data/server.log" 2>/dev/null | sed 's/^/[taskpod]   /' || true
+    SANDBOX_NOTE="${SANDBOX_NOTE} There is no test database in this sandbox either."
   fi
+}
+# Maven and Gradle do not read HTTPS_PROXY, so a Java build could not download dependencies through
+# the egress proxy. Write it into their user config, unless the image already has one. The proxy
+# needs no credentials. The test database on 127.0.0.1 stays direct.
+configure_jvm_proxy() {
+  local hostport host port
+  [ -n "${HTTPS_PROXY:-}" ] || return 0
+  hostport="${HTTPS_PROXY#*://}"
+  hostport="${hostport%%/*}"
+  host="${hostport%:*}"
+  port="${hostport##*:}"
+  [ "$host" != "$hostport" ] || port=80
+  if [ ! -e "$HOME/.m2/settings.xml" ]; then
+    mkdir -p "$HOME/.m2"
+    cat > "$HOME/.m2/settings.xml" <<EOF
+<settings>
+  <proxies>
+    <proxy><id>taskpod-https</id><active>true</active><protocol>https</protocol><host>${host}</host><port>${port}</port><nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>
+    <proxy><id>taskpod-http</id><active>true</active><protocol>http</protocol><host>${host}</host><port>${port}</port><nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>
+  </proxies>
+</settings>
+EOF
+  fi
+  if [ ! -e "$HOME/.gradle/gradle.properties" ]; then
+    mkdir -p "$HOME/.gradle"
+    printf 'systemProp.%s.proxyHost=%s\nsystemProp.%s.proxyPort=%s\nsystemProp.%s.nonProxyHosts=localhost|127.0.0.1\n' \
+      https "$host" https "$port" https http "$host" http "$port" http > "$HOME/.gradle/gradle.properties"
+  fi
+}
+
+# The extra variables an installation sets for this repository's tests (orchestrator, sandbox.env).
+sandbox_extra_env_note() {
+  [ -n "${TASKPOD_EXTRA_ENV:-}" ] || return 0
+  SANDBOX_NOTE="${SANDBOX_NOTE} The installation sets these environment variables for this \
+repository, usually for its tests: ${TASKPOD_EXTRA_ENV//,/, }."
 }
 # ---- scope pipeline: one agent turn of a scoping chat (BUILD_SPEC 15.1) ----
 # Read-only: the Git token can only read, the edit tools are disabled and nothing is pushed.
@@ -203,8 +428,13 @@ run_scope() {
   finish ok "" "$SUMMARY"
 }
 
+# Where the work starts. Commits on top of it are pushed as TASKPOD_WORK_BRANCH, never force-pushed.
+START_BRANCH="${TASKPOD_CONTINUE_BRANCH:-$TASKPOD_BASE_BRANCH}"
+
 # Scoping is read-only and runs no tests, so it gets no database.
 [ "$PIPELINE" = scope ] || start_postgres
+sandbox_extra_env_note
+configure_jvm_proxy
 
 case "$PIPELINE" in
   plain) ;;
@@ -219,14 +449,15 @@ esac
 
 # ---- plain pipeline ----
 
-# 2. Clone and create the work branch.
-step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
-log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
-if ! retry clone_into "$REPO_DIR" --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
-  finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
+# 2. Clone and create the work branch: from the base branch, or from TASKPOD_CONTINUE_BRANCH
+#    when this attempt continues earlier work (a revision continues its pull request's branch).
+step clone "Clone ${TASKPOD_REPO} (${START_BRANCH})"
+log "cloning ${TASKPOD_REPO} (${START_BRANCH})"
+if ! retry clone_into "$REPO_DIR" --branch "$START_BRANCH" "$REMOTE_URL"; then
+  finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${START_BRANCH} failed"
 fi
 cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
-git checkout --quiet -b "$TASKPOD_WORK_BRANCH"
+git checkout --quiet -B "$TASKPOD_WORK_BRANCH"
 BASE_SHA="$(git rev-parse HEAD)"
 
 # 3. Run Claude Code headless. Fixed instructions wrap the task text.
@@ -237,25 +468,25 @@ Rules:
 - Work only inside the current repository directory.
 - Do not run `git push`, do not create branches, and do not open pull requests. The change is
   committed and pushed for you after you finish.
-- If the project has tests, run the relevant ones and make them pass. A throwaway PostgreSQL 16
-  server with PostGIS runs on 127.0.0.1:5432 (user taskpod, no password, URL in
-  $TASKPOD_POSTGRES_URL). There is no Docker.
+- If the project has tests, run the relevant ones and make them pass.
 - For browser tests, download the browser of the project's Playwright version first, for example
   `npx playwright install chromium` (without --with-deps: the system libraries are installed).
 - Finish with a short summary of what you changed and why.
 
-The task:
-
 EOF
+  printf 'The sandbox: %s\n\nThe task:\n\n' "$SANDBOX_NOTE"
   cat "$PROMPT_FILE"
 )"
 
 step claude "Run Claude Code"
 log "running claude (max turns ${MAX_TURNS})"
 CLAUDE_LOG="$WORKDIR/claude.jsonl"
+SAVE_ENABLED=1
 run_claude "$CLAUDE_LOG" "$TASK_PROMPT"
 classify "$CLAUDE_LOG"
-[ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+# Any failure from here on keeps the agent's work on the work branch (plan_limit, max_turns, timeout).
+[ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
+SAVE_ENABLED=""
 
 step push "Commit and push ${TASKPOD_WORK_BRANCH}"
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.

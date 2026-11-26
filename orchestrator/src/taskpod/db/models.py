@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -15,7 +15,7 @@ class Base(DeclarativeBase):
 
 
 class TaskStatus:
-    WAITING = "waiting"  # held by its submitter until they start it
+    WAITING = "waiting"  # held until its submitter starts it, or paused until `resume_at` (plan limit)
     QUEUED = "queued"
     STARTING = "starting"
     RUNNING = "running"
@@ -85,6 +85,18 @@ class Task(Base):
     commit_sha: Mapped[str | None] = mapped_column(Text)
     summary: Mapped[str | None] = mapped_column(Text)
     branch_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # "Start after": the task this one waits for, and while it still waits, for what (`done`: its PR
+    # is opened, `merged`: its PR is merged). `depends_pending` is cleared when the task is released
+    # or started by hand; `depends_on` stays as a record.
+    depends_on: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
+    depends_pending: Mapped[str | None] = mapped_column(Text)
+    # Plan limit (BUILD_SPEC 9): a `waiting` task with `resume_at` is queued again at that time.
+    resume_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    plan_limit_resumes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Branch the next attempt starts from instead of base_branch (a revision continues its PR branch).
+    continue_branch: Mapped[str | None] = mapped_column(Text)
+    # When the submitter last asked for a revision: review feedback older than this was already sent.
+    revised_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -102,6 +114,37 @@ class TaskEvent(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     stage: Mapped[str] = mapped_column(Text)
     line: Mapped[str] = mapped_column(Text)
+
+
+class TaskAttempt(Base):
+    """One run of a task (BUILD_SPEC 7): when it waited, ran and ended, and what it used.
+
+    The usage figures come from the runner's termination message; they are null when the pod
+    ended without one, and `usage_partial` when the runner had to estimate them.
+    """
+    __tablename__ = "task_attempts"
+    __table_args__ = (UniqueConstraint("task_id", "attempt"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    attempt: Mapped[int] = mapped_column(Integer)
+    trigger: Mapped[str] = mapped_column(Text)  # see taskpod.usage.TRIGGERS
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # got a slot, Job created
+    pod_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    end_reason: Mapped[str | None] = mapped_column(Text)  # runner result code, or what ended it
+    max_turns: Mapped[int | None] = mapped_column(Integer)
+    sessions: Mapped[int | None] = mapped_column(Integer)
+    turns: Mapped[int | None] = mapped_column(Integer)
+    peak_turns: Mapped[int | None] = mapped_column(Integer)  # most turns of one session
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    cache_read_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    cache_creation_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    cost_usd: Mapped[float | None] = mapped_column(Float)  # API-equivalent estimate, not a bill
+    models: Mapped[str | None] = mapped_column(Text)  # comma-separated
+    usage_partial: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 class ScopeStatus:
@@ -141,7 +184,7 @@ class ScopeMessage(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     session_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("scope_sessions.id", ondelete="CASCADE"), index=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    role: Mapped[str] = mapped_column(Text)  # user, agent, error
+    role: Mapped[str] = mapped_column(Text)  # user, agent, error, restart (early sandbox death)
     text: Mapped[str] = mapped_column(Text)
     options: Mapped[str | None] = mapped_column(Text)  # JSON list of {label, recommended}
     tools: Mapped[str | None] = mapped_column(Text)  # JSON list of the agent's tool lines this turn

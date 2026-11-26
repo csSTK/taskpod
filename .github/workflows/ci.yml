@@ -105,3 +105,11 @@ jobs:
             echo "modelAuth=bedrock must be rejected"; exit 1
           fi
           grep -q "not implemented in v1" /tmp/err
+          # Extra task pod env reaches the orchestrator as JSON; Taskpod's own names are rejected.
+          helm template taskpod chart/taskpod -n taskpod-system -f /tmp/values.yaml \
+            --set-json 'sandbox.repoEnv={"owner/repo":{"SPRING_PROFILES_ACTIVE":"taskpod"}}' \
+            | grep -qF '{name: TASKPOD_SANDBOX_REPO_ENV, value: "{\"owner/repo\":{\"SPRING_PROFILES_ACTIVE\":\"taskpod\"}}"}'
+          if helm template taskpod chart/taskpod -f /tmp/values.yaml --set sandbox.env.TASKPOD_REPO=x 2>/tmp/err; then
+            echo "sandbox.env.TASKPOD_REPO must be rejected"; exit 1
+          fi
+          grep -q "cannot be overridden" /tmp/err

@@ -16,13 +16,14 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
-from taskpod import metrics, scope, vault
+from taskpod import early_death, metrics, partial, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
                                 User)
-from taskpod.git.base import GitHost, GitHostError, PullRequestSpec
+from taskpod.git.base import GitHost, GitHostError, PullRequestSpec, pr_number
 from taskpod.k8s import jobs
 from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
 from taskpod.logs import audit
@@ -37,12 +38,18 @@ RESULT_FAILURES = {
     "token_rejected": FailureReason.TOKEN_REJECTED,
     "plan_limit": FailureReason.PLAN_LIMIT,
     "max_turns": FailureReason.MAX_TURNS,
+    "timeout": FailureReason.TIMEOUT,
     "push_failed": FailureReason.PUSH_FAILED,
     "pipeline_not_installed": FailureReason.PIPELINE_NOT_INSTALLED,
 }
 IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 QUESTIONS_MARKER = "TASKPOD_QUESTIONS "
 ISOLATION_TTL_SECONDS = 600
+MERGE_POLL_SECONDS = 60  # how often "start after ... is merged" asks the Git host (no webhooks)
+# Resume this long after the reset time the runner reported, against clock skew.
+PLAN_LIMIT_MARGIN = timedelta(seconds=60)
+# A reported reset further away than this is not trusted (the weekly limit resets within 7 days).
+PLAN_LIMIT_MAX_WAIT = timedelta(days=8)
 
 STAGE_RUNNER = "runner"
 STAGE_ORCHESTRATOR = "orchestrator"
@@ -53,6 +60,9 @@ class RunnerResult:
     result: str
     commit: str | None = None
     summary: str | None = None
+    resets_at: datetime | None = None  # plan_limit: when the limit resets, if Claude Code said
+    partial_branch: str | None = None  # a failed run pushed its partial work there (BUILD_SPEC 10.3)
+    usage: usage.Usage | None = None  # turns, tokens and API-equivalent cost of the attempt
 
 
 def parse_termination_message(message: str | None) -> RunnerResult | None:
@@ -64,7 +74,27 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("result"), str):
         return None
-    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"))
+    resets_at = data.get("resets_at")
+    try:
+        resets_at = datetime.fromtimestamp(resets_at, timezone.utc) if isinstance(resets_at, (int, float)) else None
+    except (OverflowError, OSError, ValueError):
+        resets_at = None
+    partial_branch = data.get("partial_branch")
+    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"),
+                        resets_at=resets_at,
+                        partial_branch=partial_branch if isinstance(partial_branch, str) else None,
+                        usage=usage.parse_usage(data.get("usage")))
+
+
+def plan_limit_resume_at(resets_at: datetime | None, at: datetime, retry_seconds: int) -> datetime:
+    """When to queue a task again after the plan limit: the reported reset, else a fixed delay."""
+    if resets_at is not None and resets_at <= at + PLAN_LIMIT_MAX_WAIT:
+        return max(resets_at, at) + PLAN_LIMIT_MARGIN
+    return at + timedelta(seconds=retry_seconds)
+
+
+def format_utc(at: datetime) -> str:
+    return at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def pr_title(task: Task) -> str:
@@ -85,6 +115,12 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _restarts(job_name: str | None, base: str) -> int:
+    """How often the sandbox of this attempt was restarted: the `-r<n>` suffix of its job name."""
+    suffix = (job_name or "").removeprefix(base + "-r")
+    return int(suffix) if job_name and job_name != suffix and suffix.isdigit() else 0
+
+
 class Worker:
     def __init__(self, settings: Settings, sessions: async_sessionmaker[AsyncSession], cluster, git: GitHost):
         self.settings = settings
@@ -94,6 +130,7 @@ class Worker:
         self.master_key = vault.load_master_key(settings.master_key)
         self._isolation_cache: tuple[float, list[tuple[str, str]]] | None = None
         self._last_housekeeping = 0.0
+        self._last_merge_poll = 0.0
 
     # Loop
 
@@ -107,6 +144,8 @@ class Worker:
             await asyncio.sleep(self.settings.reconcile_interval_seconds)
 
     async def tick(self) -> None:
+        await self.release_dependents()
+        await self.resume_after_plan_limit()
         await self.promote_queued()
         async with self.sessions() as s:
             with_pod = await repo.tasks_in(s, TaskStatus.WITH_POD)
@@ -128,12 +167,67 @@ class Worker:
         except Exception:
             log.exception("reconcile step failed", extra={"task_id": str(task_id), "step": step.__name__})
 
+    # Step 0: waiting -> queued, for tasks that start after another task (BUILD_SPEC 9). Only
+    # tasks with a pending dependency: other `waiting` tasks are left alone.
+
+    async def release_dependents(self, *, poll_merges: bool | None = None) -> None:
+        if poll_merges is None:
+            poll_merges = time.monotonic() - self._last_merge_poll >= MERGE_POLL_SECONDS
+        dep = aliased(Task)
+        async with self.sessions() as s:
+            rows = (await s.execute(
+                select(Task.id, Task.depends_pending, dep.repo, dep.pr_url)
+                .join(dep, dep.id == Task.depends_on)
+                .where(Task.status == TaskStatus.WAITING, Task.depends_pending.is_not(None),
+                       dep.status == TaskStatus.DONE))).all()
+        if poll_merges and any(pending == "merged" for _, pending, _, _ in rows):
+            self._last_merge_poll = time.monotonic()
+        merged: dict[str, bool] = {}
+        ready = []
+        for task_id, pending, repo_name, pr_url in rows:
+            if pending == "merged":
+                if not poll_merges or not pr_url:
+                    continue
+                if pr_url not in merged:
+                    try:
+                        merged[pr_url] = await self.git.pull_request_merged(repo_name, pr_url)
+                    except GitHostError as exc:
+                        log.warning("checking a pull request failed", extra={"pr_url": pr_url, "error": str(exc)})
+                        merged[pr_url] = False
+                if not merged[pr_url]:
+                    continue
+            ready.append(task_id)
+        for task_id in ready:
+            async with self.sessions() as s, s.begin():
+                task = (await s.execute(select(Task).where(Task.id == task_id)
+                                        .with_for_update(skip_locked=True))).scalar_one_or_none()
+                if task is None or task.status != TaskStatus.WAITING or not task.depends_pending:
+                    continue  # changed meanwhile (started by hand, cancelled, dependency removed)
+                what = "merged its pull request" if task.depends_pending == "merged" else "opened its pull request"
+                task.status = TaskStatus.QUEUED
+                task.depends_pending = None
+                await usage.mark_queued(s, task, now())
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                     f"queued: task {task.depends_on.hex[:8]} {what}", Redactor())
+                audit(log, "task_released", task_id=str(task.id), depends_on=str(task.depends_on))
+
     # Step 1: queued -> starting
+
+    async def resume_after_plan_limit(self) -> None:
+        """waiting -> queued for tasks paused by the plan limit whose `resume_at` has passed."""
+        async with self.sessions() as s, s.begin():
+            for task in await repo.lock_due_resumes(s, now()):
+                await repo.resume_task(s, task, "plan limit reset")
+                audit(log, "task_resumed", task_id=str(task.id), user_id=str(task.user_id), attempt=task.attempt)
 
     async def promote_queued(self) -> None:
         async with self.sessions() as s:
             user_ids = await repo.users_with_queued_tasks(s)
+            # The plan limit is per user: while one task waits for it, the others would hit it too.
+            paused = await repo.plan_limit_pauses(s, now())
         for user_id in user_ids:
+            if user_id in paused:
+                continue
             async with self.sessions() as s, s.begin():
                 total, wavework = await repo.active_counts(s, user_id)
                 for task in await repo.lock_queued_for_user(s, user_id):
@@ -144,6 +238,7 @@ class Worker:
                     task.status = TaskStatus.STARTING
                     task.job_name = jobs.job_name(task)
                     task.started_at = task.started_at or now()
+                    await usage.start_attempt(s, task, now(), self.settings.max_turns)
                     total += 1
                     wavework += task.pipeline == "wavework"
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
@@ -159,7 +254,8 @@ class Worker:
             job = await self.cluster.get_job(task.job_name)
             if job is None:
                 if task.status == TaskStatus.STARTING:
-                    await self._create_job(s, task)
+                    if not await self._restart_backoff(s, task):
+                        await self._create_job(s, task)
                 else:
                     await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                        "The Job disappeared while the task was running")
@@ -170,9 +266,19 @@ class Worker:
                 await self._stream_logs(s, task, pod.name)
                 if task.status == TaskStatus.STARTING and pod.started:
                     task.status = TaskStatus.RUNNING
+                    await usage.pod_started(s, task, pod.started_at or now())
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "running", Redactor())
 
             if job.failed_reason == "DeadlineExceeded":
+                # The runner saves partial work on SIGTERM: read its result while the pod is there.
+                if pod is not None and pod.terminated and parse_termination_message(pod.termination_message):
+                    await self._handle_result(s, task, pod, timed_out=True)
+                    return
+                grace_ends = (task.started_at or now()) + timedelta(
+                    seconds=self.settings.timeout_for(task.pipeline) + jobs.TERMINATION_GRACE_SECONDS + 60)
+                if pod is not None and not pod.terminated and now() < grace_ends:
+                    return  # still within its termination grace period
+                await self._check_partial_branch(s, task)
                 timeout = self.settings.timeout_for(task.pipeline)
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
                                    f"The task ran longer than {timeout} seconds")
@@ -220,6 +326,10 @@ class Worker:
             return
 
         prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
+        if partial.has_partial_work(task):  # continues on the partial work of an earlier run
+            prompt += partial.continue_note(task)
+        elif task.continue_branch:  # a revision: the request is the last part of the prompt
+            prompt = revise.compose(prompt, await repo.latest_event(s, task.id, revise.STAGE))
         secret = jobs.task_secret(task, settings, claude_token=claude_token, git_token=git_token,
                                   prompt=prompt, minted_at=now().isoformat())
         manifest = jobs.job_manifest(task, settings, runtime_class=isolation.runtime_class)
@@ -250,7 +360,7 @@ class Worker:
             if last is None or line.at > last:
                 await repo.add_event(s, task.id, STAGE_RUNNER, line.text, redactor, at=line.at)
 
-    async def _handle_result(self, s: AsyncSession, task: Task, pod) -> None:
+    async def _handle_result(self, s: AsyncSession, task: Task, pod, *, timed_out: bool = False) -> None:
         result = parse_termination_message(pod.termination_message)
         if result is None:
             job = await self.cluster.get_job(task.job_name)
@@ -258,30 +368,126 @@ class Worker:
                 # A pod killed by the deadline can terminate before the Job is marked
                 # DeadlineExceeded. Wait for the Job condition so a timeout is reported as one.
                 return
+            if await self._restart_early_death(s, task, pod, None):
+                return
+            await self._check_partial_branch(s, task)
             reason = pod.terminated_reason or "no result"
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                f"The runner ended without a result ({reason}, exit code {pod.exit_code})")
             return
+        if not timed_out and await self._restart_early_death(s, task, pod, result):
+            return
         task.summary = result.summary
         task.commit_sha = result.commit
-        if result.result == "ok":
+        await usage.end_attempt(s, task, "timeout" if timed_out and result.result != "ok" else result.result,
+                                pod.finished_at or now(), result.usage, pod_started_at=pod.started_at)
+        if result.result != "ok" and partial.accept_partial_branch(task, result.partial_branch):
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"partial work saved on {task.work_branch} ({result.commit or 'no commit'})", Redactor())
+        if timed_out and result.result != "ok":
+            timeout = self.settings.timeout_for(task.pipeline)
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
+                               f"The task ran longer than {timeout} seconds")
+        elif result.result == "ok":
             task.status = TaskStatus.PUSHING
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
             # The task page shows the rest as its own step (BUILD_SPEC 10.6).
-            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "TASKPOD_STEP pr Open pull request",
-                                 Redactor())
+            step = "Update pull request" if task.pr_url else "Open pull request"
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"TASKPOD_STEP pr {step}", Redactor())
             await self._delete_sandbox(task)
         elif result.result == "needs_input":
             questions = await self._read_questions(task.id, pod.name)
             task.questions = questions
             await repo.add_event(s, task.id, "questions", questions or "", Redactor())
             await self._finish(s, task, TaskStatus.NEEDS_INPUT, None, None)
+        elif result.result == "plan_limit" and task.plan_limit_resumes < self.settings.plan_limit_max_resumes:
+            await self._pause_for_plan_limit(s, task, result)
+        elif result.result == "plan_limit" and task.plan_limit_resumes:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.PLAN_LIMIT,
+                               f"{result.summary or 'The plan limit was reached.'} "
+                               f"Gave up after {task.plan_limit_resumes} automatic resumes.")
+        elif result.result == "timeout":
+            timeout = self.settings.timeout_for(task.pipeline)
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
+                               f"The task reached its time limit of {timeout} seconds")
         elif result.result in RESULT_FAILURES:
             await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result], result.summary)
         else:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                result.summary or f"The runner reported {result.result!r}")
+
+    # Early sandbox death (BUILD_SPEC 9): a pod killed right after it started, before the agent
+    # did anything, gets a new pod for the same attempt. The restart count is the job name's
+    # suffix (`…-r<n>`), so the attempt number and the task page's attempts stay as they were.
+
+    async def _early_death(self, pod, result: RunnerResult | None) -> str | None:
+        if result is not None and result.result != "error" and pod.terminated_reason not in early_death.START_FAILURES:
+            return None  # a real result: no need to read the log
+        lines = [line.text for line in await self.cluster.pod_logs(pod.name)]
+        return early_death.early_death(pod, result and result.result, result and result.summary,
+                                       result and result.partial_branch, lines)
+
+    async def _restart_early_death(self, s: AsyncSession, task: Task, pod, result: RunnerResult | None) -> bool:
+        why = await self._early_death(pod, result)
+        if why is None:
+            return False
+        base = jobs.job_name(task)
+        done = _restarts(task.job_name, base)
+        if done >= early_death.MAX_RESTARTS:
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"the sandbox died at start again ({why}); no restart after {done}", Redactor())
+            return False
+        await self._delete_sandbox(task)
+        n = done + 1
+        task.job_name = f"{base}-r{n}"
+        task.status = TaskStatus.STARTING
+        await repo.add_event(
+            s, task.id, STAGE_ORCHESTRATOR,
+            f"{early_death.RESTART_EVENT}: {why}. Nothing to save, the agent had not started. "
+            f"New pod in {early_death.backoff(n)} s (restart {n} of {early_death.MAX_RESTARTS})", Redactor())
+        audit(log, "sandbox_restarted", task_id=str(task.id), user_id=str(task.user_id), restart=n,
+              exit_code=pod.exit_code, reason=pod.terminated_reason)
+        return True
+
+    async def _restart_backoff(self, s: AsyncSession, task: Task) -> bool:
+        """Whether a restarted sandbox still waits for its backoff."""
+        n = _restarts(task.job_name, jobs.job_name(task))
+        if not n:
+            return False
+        at = await s.scalar(select(TaskEvent.at).where(
+            TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR,
+            TaskEvent.line.startswith(early_death.RESTART_EVENT)).order_by(TaskEvent.id.desc()).limit(1))
+        return at is not None and now() < at + timedelta(seconds=early_death.backoff(n))
+
+    async def _pause_for_plan_limit(self, s: AsyncSession, task: Task, result: RunnerResult) -> None:
+        """running -> waiting until the plan limit resets; the worker queues it again then."""
+        at, retry = now(), self.settings.plan_limit_retry_seconds
+        task.resume_at = plan_limit_resume_at(result.resets_at, at, retry)
+        task.plan_limit_resumes += 1
+        task.summary = None
+        source = ("no reset time reported, retry delay" if task.resume_at == at + timedelta(seconds=retry)
+                  else "reported reset")
+        message = (result.summary or "").strip()[:300]
+        detail = f" ({message})" if message else ""
+        await repo.add_event(
+            s, task.id, STAGE_ORCHESTRATOR,
+            f"paused: plan limit reached{detail}, resumes at {format_utc(task.resume_at)} ({source}); "
+            f"automatic resume {task.plan_limit_resumes} of {self.settings.plan_limit_max_resumes}", Redactor())
+        await self._finish(s, task, TaskStatus.WAITING, None, None)
+
+    async def _check_partial_branch(self, s: AsyncSession, task: Task) -> None:
+        """A pod that ended without a readable result may still have pushed partial work."""
+        if partial.has_partial_work(task) or task.pr_url:
+            return
+        try:
+            exists = await self.git.branch_exists(task.repo, task.work_branch)
+        except GitHostError as exc:
+            log.warning("checking the work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
+            return
+        if exists and partial.accept_partial_branch(task, task.work_branch):
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"partial work found on {task.work_branch}", Redactor())
 
     async def _read_questions(self, task_id: uuid.UUID, pod_name: str) -> str | None:
         for line in reversed(await self.cluster.pod_logs(pod_name)):
@@ -313,6 +519,9 @@ class Worker:
             if task is None or task.status != TaskStatus.PUSHING:
                 return
             user = await s.get(User, task.user_id)
+            if task.pr_url:
+                await self._update_pull_request(s, task, user)
+                return
             spec = PullRequestSpec(repo=task.repo, title=pr_title(task), body=pr_body(task, user),
                                    base=task.base_branch, head=task.work_branch)
             try:
@@ -322,6 +531,21 @@ class Worker:
                 return
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url}", Redactor())
             await self._finish(s, task, TaskStatus.DONE, None, None)
+
+    async def _update_pull_request(self, s: AsyncSession, task: Task, user: User) -> None:
+        """A revision: its commits are on the PR's branch already; say what changed on the PR."""
+        number = pr_number(task.pr_url)
+        try:
+            if number is None:
+                raise GitHostError(f"{task.pr_url} is not a pull request URL")
+            await self.git.comment_on_pull_request(task.repo, number, revise.comment_body(task, user),
+                                                   revise.comment_marker(task))
+        except GitHostError as exc:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.PR_FAILED,
+                               f"The commits are on the pull request, but commenting failed: {exc}")
+            return
+        await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url} updated", Redactor())
+        await self._finish(s, task, TaskStatus.DONE, None, None)
 
     # Scoping chats (BUILD_SPEC 15.1): each agent turn is one short Job.
 
@@ -338,6 +562,8 @@ class Worker:
             if sc is None or sc.status not in ScopeStatus.BUSY:
                 return
             if sc.status == ScopeStatus.QUEUED:
+                if await self._scope_restart_backoff(s, sc):
+                    return
                 running = await s.scalar(select(func.count()).select_from(ScopeSession).where(
                     ScopeSession.user_id == sc.user_id, ScopeSession.status == ScopeStatus.RUNNING))
                 if running < self.settings.scope_max_parallel_per_user:
@@ -402,6 +628,9 @@ class Worker:
             job = await self.cluster.get_job(sc.job_name)
             if job is not None and not job.failed_reason and not job.succeeded:
                 return  # wait for the Job condition, as for tasks
+        if await self._restart_scope(s, sc, pod, result):
+            return
+        if result is None:
             await self._end_scope_turn(s, sc, error=(
                 f"The agent's sandbox ended without a result ({pod.terminated_reason or 'no result'}, "
                 f"exit code {pod.exit_code})."))
@@ -424,6 +653,43 @@ class Worker:
             sc.draft = redact(json.dumps(turn.draft, ensure_ascii=False))
         await self._end_scope_turn(s, sc)
 
+    async def _scope_restarts(self, s: AsyncSession, sc: ScopeSession) -> list[datetime]:
+        """When the sandbox of the current turn was restarted (chat messages since the user's last)."""
+        rows = (await s.execute(select(ScopeMessage.role, ScopeMessage.at).where(ScopeMessage.session_id == sc.id)
+                                .order_by(ScopeMessage.id.desc()).limit(20))).all()
+        restarts = []
+        for role, at in rows:
+            if role == "user":
+                break
+            if role == "restart":
+                restarts.append(at)
+        return restarts
+
+    async def _restart_scope(self, s: AsyncSession, sc: ScopeSession, pod, result: RunnerResult | None) -> bool:
+        """Early sandbox death of a chat turn: start the same turn again in a new pod."""
+        why = await self._early_death(pod, result)
+        if why is None:
+            return False
+        done = len(await self._scope_restarts(s, sc))
+        if done >= early_death.MAX_RESTARTS:
+            return False
+        n = done + 1
+        if sc.job_name:
+            await self.cluster.delete_job(sc.job_name)
+            await self.cluster.delete_secret(sc.job_name)
+        s.add(ScopeMessage(session_id=sc.id, role="restart", at=now(), text=(
+            f"Sandbox restarted: {why}. Starting a new one in {early_death.backoff(n)} s "
+            f"(restart {n} of {early_death.MAX_RESTARTS}).")))
+        sc.status = ScopeStatus.QUEUED
+        sc.updated_at = now()
+        audit(log, "scope_sandbox_restarted", scope_id=str(sc.id), user_id=str(sc.user_id), restart=n,
+              exit_code=pod.exit_code, reason=pod.terminated_reason)
+        return True
+
+    async def _scope_restart_backoff(self, s: AsyncSession, sc: ScopeSession) -> bool:
+        restarts = await self._scope_restarts(s, sc)
+        return bool(restarts) and now() < restarts[0] + timedelta(seconds=early_death.backoff(len(restarts)))
+
     async def _end_scope_turn(self, s: AsyncSession, sc: ScopeSession, *, error: str | None = None) -> None:
         if error:
             s.add(ScopeMessage(session_id=sc.id, role="error", text=Redactor()(error)[:4000]))
@@ -444,6 +710,8 @@ class Worker:
         if status in TaskStatus.TERMINAL:
             task.finished_at = now()
             metrics.observe_finished(task)
+        # Ends the attempt unless its result already did (then the reason is the runner's code).
+        await usage.end_attempt(s, task, reason or status, now())
         line = status if reason is None else f"{status}: {reason}"
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, line, Redactor())
         audit(log, "task_" + status, task_id=str(task.id), user_id=str(task.user_id), reason=reason)

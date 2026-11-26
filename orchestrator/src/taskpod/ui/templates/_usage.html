@@ -1,0 +1,33 @@
+{# Time and usage of a task's attempts (taskpod.usage, BUILD_SPEC 15). `usage`: task_usage(). #}
+{% if usage and usage.attempts %}{% set t = usage.totals %}
+<section class="card usage" id="usage" aria-labelledby="usage-title">
+  <h2 id="usage-title">Time and usage</h2>
+  <dl class="usage-totals">
+    <div><dt>Run time</dt><dd id="usage-run">{{ t.run_seconds|duration }}</dd></div>
+    <div><dt>Queue wait</dt><dd>{{ t.queue_seconds|duration }}</dd></div>
+    <div><dt>Turns</dt><dd id="usage-turns">{{ t.turns if t.turns is not none else "–" }}</dd></div>
+    <div><dt>Tokens</dt><dd title="input {{ t.input_tokens|tokens }} · output {{ t.output_tokens|tokens }} · cache read {{ t.cache_read_tokens|tokens }} · cache write {{ t.cache_creation_tokens|tokens }}">{{ t.tokens|tokens }}</dd></div>
+    <div><dt>API-equivalent cost</dt><dd id="usage-cost">{{ t.api_equivalent_cost_usd|cost }}</dd></div>
+  </dl>
+  <div class="table-scroll">
+  <table class="usage-table">
+    <thead><tr><th>#</th><th>Started by</th><th>Queue</th><th>Run time</th><th>Turns</th><th>Tokens</th><th>Cost</th><th>Ended</th></tr></thead>
+    <tbody>
+    {% for a in usage.attempts %}
+    <tr{% if a.models %} title="{{ a.models|join(', ') }}"{% endif %}>
+      <td>{{ a.attempt }}</td>
+      <td>{{ TRIGGERS.get(a.trigger, a.trigger) }}</td>
+      <td>{{ a.queue_seconds|duration }}</td>
+      <td>{{ a.run_seconds|duration }}{% if not a.ended_at and a.started_at %} <span class="muted">so far</span>{% endif %}</td>
+      <td>{% if a.turns is not none %}{{ a.turns }}{% if a.max_turns %}<span class="muted"> / {{ a.max_turns }}</span>{% endif %}{% if a.sessions and a.sessions > 1 %} <span class="muted" title="{{ a.sessions }} Claude Code sessions; most turns in one: {{ a.peak_turns }}">({{ a.sessions }} sessions)</span>{% endif %}{% elif a.ended_at and a.started_at %}<span class="muted">unknown</span>{% else %}–{% endif %}</td>
+      <td title="input {{ a.input_tokens|tokens }} · output {{ a.output_tokens|tokens }} · cache read {{ a.cache_read_tokens|tokens }} · cache write {{ a.cache_creation_tokens|tokens }}">{% if a.usage_known %}{{ ((a.input_tokens or 0) + (a.output_tokens or 0) + (a.cache_read_tokens or 0) + (a.cache_creation_tokens or 0))|tokens }}{% else %}–{% endif %}</td>
+      <td>{{ a.api_equivalent_cost_usd|cost }}{% if a.usage_known and a.usage_partial %}<span class="muted" title="Estimated: the run stopped before Claude Code reported its totals">*</span>{% endif %}</td>
+      <td>{% if a.end_reason %}<span class="end-{{ a.end_reason }}">{{ END_REASONS.get(a.end_reason, a.end_reason) }}</span>{% elif a.started_at %}Running{% else %}Not started{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="muted small">Cost is Claude Code's API-equivalent estimate at list prices, not a bill: a subscription is not charged per token.{% if not t.complete %} Figures marked * are estimated; “unknown” means the run ended without reporting them.{% endif %}</p>
+</section>
+{% endif %}

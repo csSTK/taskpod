@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from taskpod import partial, revise, usage, wavework
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.auth import local, sessions
@@ -21,6 +23,22 @@ from taskpod.service import ServiceError
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 templates.env.filters["draft"] = scope_mod.load_draft
+
+
+def _resume_time(at: datetime) -> str:
+    """`HH:MM UTC`, with the date when it is not within the next day."""
+    at = at.astimezone(timezone.utc)
+    return at.strftime("%H:%M UTC" if at - repo.now() < timedelta(hours=20) else "%Y-%m-%d %H:%M UTC")
+
+
+templates.env.filters["resume_time"] = _resume_time
+templates.env.filters["duration"] = usage.format_duration
+templates.env.filters["tokens"] = usage.format_tokens
+templates.env.filters["cost"] = usage.format_cost
+templates.env.globals["TRIGGERS"] = usage.TRIGGERS
+templates.env.globals["END_REASONS"] = usage.END_REASONS
+templates.env.filters["wave_duration"] = wavework.duration
+templates.env.filters["wave_headline"] = wavework.headline
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
                 "Install gVisor or Kata Containers for stronger isolation.")
 
@@ -152,7 +170,9 @@ async def tasks_page(request: Request, status: str = "all"):
         user = await page_user(request, s)
         tasks, filters = _filtered(await service.visible_tasks(s, user), status)
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
-                      repos=request.app.state.settings.allowed_repos)
+                      task_usage=await usage.list_figures(s, [t.id for t in tasks]),
+                      repos=request.app.state.settings.allowed_repos,
+                      candidates=await service.dependency_candidates(s, user))
 
 
 @router.post("/tasks")
@@ -165,8 +185,8 @@ async def tasks_submit(request: Request):
                 task = await service.create_task(
                     s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
                     title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
-                    ticket_key=str(form.get("ticket_key", "")), base_branch=str(form.get("base_branch", "") or "main"),
-                    hold="hold" in form)
+                    ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
+                    hold="hold" in form, git=request.app.state.git, **_start_after(form))
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -175,8 +195,26 @@ async def tasks_submit(request: Request):
                 user = await page_user(request, s2)
                 tasks, filters = _filtered(await service.visible_tasks(s2, user), "all")
                 return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter="all",
-                              error=exc.message, form=dict(form),
-                              repos=request.app.state.settings.allowed_repos, status=exc.status)
+                              error=exc.message, form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
+                              repos=request.app.state.settings.allowed_repos, status=exc.status,
+                              candidates=await service.dependency_candidates(s2, user))
+
+
+def _base_branch(form) -> str:
+    """The base branch from a form: the one-click "Use `dev`" fix wins over the text field."""
+    return str(form.get("base_branch_fix") or form.get("base_branch") or "main")
+
+
+def _form_after_error(form) -> dict:
+    data = dict(form)
+    data["base_branch"] = _base_branch(form)
+    return data
+
+
+def _start_after(form) -> dict:
+    """"Start after" from a task form: the one-click overlap button wins over the select."""
+    return {"start_after": str(form.get("start_after_click") or form.get("start_after") or "") or None,
+            "start_when": str(form.get("start_when") or "done")}
 
 
 @router.get("/tasks/{task_id}")
@@ -187,11 +225,25 @@ async def task_page(request: Request, task_id: str):
         questions = None
         if task.status == TaskStatus.NEEDS_INPUT:
             questions = parse_questions(task.questions)
+        dependents = await service.dependents_of(s, task)
+        overlaps = []
+        if task.user_id == user.id and task.status in (TaskStatus.WAITING, TaskStatus.QUEUED) \
+                and not task.depends_pending:
+            waiting_for_this = {t.id for t in dependents}
+            overlaps = [t for t in await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
+                        if t.id not in waiting_for_this]
         return render(request, "task.html", user, task=task, questions=questions,
+                      dependency=await service.dependency_of(s, task), dependents=dependents, overlaps=overlaps,
+                      start_when=service.START_WHEN,
                       cancellable=task.status in service.CANCELLABLE,
                       startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
                       rerunnable=task.user_id == user.id and service.can_rerun(task),
+                      revisable=task.user_id == user.id and service.can_revise(task),
+                      revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
+                      partial_work=partial.links(task, request.app.state.settings.git_host),
+                      usage=await usage.task_usage(s, task, repo.now()),
                       steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
+                      waves=await wavework.load(s, task),
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
 
@@ -223,11 +275,32 @@ async def task_start(request: Request, task_id: str):
     return back(f"/tasks/{task_id}")
 
 
+@router.post("/tasks/{task_id}/start-after")
+async def task_start_after(request: Request, task_id: str):
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.set_dependency(s, request.app.state.settings, user, task_id,
+                                     str(form.get("task_id") or "") or None, str(form.get("start_when") or "done"))
+    return back(f"/tasks/{task_id}")
+
+
 @router.post("/tasks/{task_id}/rerun")
 async def task_rerun(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
-        await service.rerun_task(s, request.app.state.settings, user, task_id)
+        fresh = (await request.form()).get("fresh") == "1"
+        await service.rerun_task(s, request.app.state.settings, user, task_id, fresh=fresh)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/revise")
+async def task_revise(request: Request, task_id: str):
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.revise_task(s, request.app.state.settings, request.app.state.git, user, task_id,
+                                  str(form.get("instructions", "")))
     return back(f"/tasks/{task_id}")
 
 
@@ -264,7 +337,7 @@ async def scope_create(request: Request):
                 user = await page_user(request, s)
                 sc = await service.create_scope(s, request.app.state.settings, user,
                                                 repo_name=str(form.get("repo", "")), message=str(form.get("message", "")),
-                                                base_branch=str(form.get("base_branch", "") or "main"))
+                                                base_branch=_base_branch(form), git=request.app.state.git)
             return back(f"/scope/{sc.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -272,7 +345,8 @@ async def scope_create(request: Request):
             async with _db(request) as s2:
                 user = await page_user(request, s2)
                 return render(request, "scopes.html", user, scopes=await service.list_scopes(s2, user),
-                              repos=request.app.state.settings.allowed_repos, error=exc.message, form=dict(form),
+                              repos=request.app.state.settings.allowed_repos, error=exc.message,
+                              form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
                               status=exc.status)
 
 
@@ -280,13 +354,23 @@ async def scope_create(request: Request):
 async def scope_page(request: Request, scope_id: str):
     async with _db(request) as s:
         user = await page_user(request, s)
-        sc = await service.get_scope(s, user, scope_id)
-        messages = await service.scope_messages(s, sc)
-        draft = scope_mod.load_draft(sc.draft)
-        last_agent = max((m.id for m in messages if m.role == "agent"), default=None)
-        return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
-                      readiness=scope_mod.readiness(draft), last_agent=last_agent,
-                      busy=sc.status in ScopeStatus.BUSY, loads=json.loads)
+        return await _render_scope(request, s, user, scope_id)
+
+
+async def _render_scope(request: Request, s, user: User, scope_id: str, *, status: int = 200, **extra) -> HTMLResponse:
+    """The chat page; `extra`: a failed Create task's `task_error`, `suggestion` and `task_form`."""
+    sc = await service.get_scope(s, user, scope_id)
+    messages = await service.scope_messages(s, sc)
+    draft = scope_mod.load_draft(sc.draft)
+    last_agent = max((m.id for m in messages if m.role == "agent"), default=None)
+    overlaps, candidates = [], []
+    if not sc.task_id:
+        overlaps = await service.overlapping_tasks(s, user, sc.repo, sc.base_branch)
+        candidates = [t for t in await service.dependency_candidates(s, user) if t.repo == sc.repo]
+    return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
+                  overlaps=overlaps, candidates=candidates,
+                  readiness=scope_mod.readiness(draft), last_agent=last_agent,
+                  busy=sc.status in ScopeStatus.BUSY, loads=json.loads, status=status, **extra)
 
 
 @router.post("/scope/{scope_id}/messages")
@@ -309,13 +393,24 @@ async def scope_close(request: Request, scope_id: str):
 @router.post("/scope/{scope_id}/task")
 async def scope_task(request: Request, scope_id: str):
     form = await request.form()
-    async with _db(request) as s, s.begin():
-        user = await page_user(request, s)
-        task = await service.task_from_scope(
-            s, request.app.state.settings, user, scope_id,
-            title=str(form["title"]) if "title" in form else None,
-            prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form)
-    return back(f"/tasks/{task.id}")
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                task = await service.task_from_scope(
+                    s, request.app.state.settings, user, scope_id,
+                    title=str(form["title"]) if "title" in form else None,
+                    prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form,
+                    base_branch=str(form.get("base_branch_fix") or "") or None, git=request.app.state.git,
+                    **_start_after(form))
+            return back(f"/tasks/{task.id}")
+        except ServiceError as exc:
+            if exc.status not in (409, 422) or exc.code == "scope_used":
+                raise
+            async with _db(request) as s2:
+                user = await page_user(request, s2)
+                return await _render_scope(request, s2, user, scope_id, status=exc.status, task_error=exc.message,
+                                           suggestion=exc.details.get("suggestion"), task_form=dict(form))
 
 
 # Token
@@ -360,8 +455,10 @@ async def token_delete(request: Request):
 async def admin_page(request: Request):
     async with _db(request) as s:
         user = await page_user(request, s, admin=True)
-        return render(request, "admin.html", user, users=await service.list_users(s),
-                      tasks=await service.visible_tasks(s, user, all_users=True),
+        tasks = await service.visible_tasks(s, user, all_users=True)
+        return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
+                      task_usage=await usage.list_figures(s, [t.id for t in tasks]),
+                      usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
                       preflight=await request.app.state.preflight_report())
 
 
@@ -379,8 +476,10 @@ async def admin_create_user(request: Request):
         except local.AccountError as exc:
             async with _db(request) as s2:
                 user = await page_user(request, s2, admin=True)
-                return render(request, "admin.html", user, users=await service.list_users(s2),
-                              tasks=await service.visible_tasks(s2, user, all_users=True),
+                tasks = await service.visible_tasks(s2, user, all_users=True)
+                return render(request, "admin.html", user, users=await service.list_users(s2), tasks=tasks,
+                              task_usage=await usage.list_figures(s2, [t.id for t in tasks]),
+                              usage_summary=await usage.summary(s2, repo.now(), request.app.state.settings),
                               preflight=await request.app.state.preflight_report(), error=str(exc), status=422)
     return back("/admin")
 

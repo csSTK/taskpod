@@ -83,9 +83,17 @@ spec:
             - {name: TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER, value: {{ .Values.sandbox.waveworkMaxParallelPerUser | quote }}}
             - {name: TASKPOD_BRANCH_RETENTION_DAYS, value: {{ .Values.sandbox.branchRetentionDays | quote }}}
             - {name: TASKPOD_NEEDS_INPUT_DAYS, value: {{ .Values.sandbox.needsInputDays | quote }}}
+            - {name: TASKPOD_PLAN_LIMIT_RETRY_SECONDS, value: {{ .Values.sandbox.planLimitRetrySeconds | quote }}}
+            - {name: TASKPOD_PLAN_LIMIT_MAX_RESUMES, value: {{ .Values.sandbox.planLimitMaxResumes | quote }}}
             - {name: TASKPOD_EVENT_RETENTION_DAYS, value: {{ .Values.sandbox.eventRetentionDays | quote }}}
             {{- with .Values.sandbox.resources }}
             - {name: TASKPOD_SANDBOX_RESOURCES, value: {{ toJson . | quote }}}
+            {{- end }}
+            {{- with .Values.sandbox.env }}
+            - {name: TASKPOD_SANDBOX_ENV, value: {{ toJson . | quote }}}
+            {{- end }}
+            {{- with .Values.sandbox.repoEnv }}
+            - {name: TASKPOD_SANDBOX_REPO_ENV, value: {{ toJson . | quote }}}
             {{- end }}
             - {name: TASKPOD_EGRESS_PROXY_URL, value: {{ include "taskpod.proxyUrl" . | quote }}}
             - {name: TASKPOD_EGRESS_PROXY_HOSTS, value: {{ include "taskpod.allowedHosts" . | replace "\n" "," | quote }}}

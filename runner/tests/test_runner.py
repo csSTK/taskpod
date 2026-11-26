@@ -49,6 +49,30 @@ def test_plan_limit_from_cli_source():
     assert map_result("plan_limit.from-source.jsonl")[0] == "plan_limit"
 
 
+def resets_at(lines: str) -> str:
+    return subprocess.run(["jq", "-nR", "-f", str(RUNNER / "resets.jq")], input=lines,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_plan_limit_reset_time_from_rate_limit_event():
+    assert resets_at((FIXTURES / "plan_limit.from-source.jsonl").read_text()) == "1795021200"
+
+
+def test_plan_limit_reset_time_from_rejected_window_or_old_text():
+    windows = {"five_hour": {"utilization": 1.0, "resetsAt": 1795021200, "status": "rejected"},
+               "seven_day": {"utilization": 0.3, "resetsAt": 1795500000, "status": "allowed"}}
+    event = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "unifiedWindows": windows}}
+    assert resets_at(json.dumps(event) + "\n") == "1795021200"
+    old = {"type": "result", "is_error": True, "result": "Claude AI usage limit reached|1795021200"}
+    assert resets_at(json.dumps(old) + "\n") == "1795021200"
+
+
+def test_no_reset_time_without_a_rejected_limit():
+    assert resets_at((FIXTURES / "ok.jsonl").read_text()) == ""
+    text_only = {"type": "result", "is_error": True, "result": "You've hit your usage limit · resets 6pm"}
+    assert resets_at("not json\n" + json.dumps(text_only) + "\n") == ""
+
+
 def test_transient_capacity_429_is_not_plan_limit():
     assert map_result("capacity_429.from-source.jsonl")[0] == "error"
 
@@ -69,6 +93,41 @@ def test_condense_produces_readable_lines():
     assert "claude: finished (success" in out
 
 
+def usage(lines: str) -> dict:
+    return json.loads(subprocess.run(["jq", "-nR", "-c", "-f", str(RUNNER / "usage.jq")], input=lines,
+                                     capture_output=True, text=True, check=True).stdout)
+
+
+def test_usage_from_the_result_event():
+    # modelUsage covers the main loop and sub-agents; the result's own `usage` (main loop only) is not used.
+    assert usage((FIXTURES / "usage.from-source.jsonl").read_text()) == {
+        "sessions": 1, "turns": 3, "peak_turns": 3, "input_tokens": 18, "output_tokens": 210,
+        "cache_read_tokens": 48000, "cache_creation_tokens": 6200, "cost_usd": 1.23456789,
+        "models": ["claude-opus-4-6", "claude-haiku-4-5"], "claude_ms": 93000}
+
+
+def test_usage_without_a_result_is_estimated_from_the_messages():
+    # A session stopped before its result: each message id counts once (the last copy), sub-agent
+    # calls add tokens but no turns, there is no cost.
+    lines = [line for line in (FIXTURES / "usage.from-source.jsonl").read_text().splitlines()
+             if '"type":"result"' not in line]
+    assert usage("\n".join(lines) + "\nnot json\n") == {
+        "sessions": 1, "turns": 2, "peak_turns": 2, "input_tokens": 18, "output_tokens": 210,
+        "cache_read_tokens": 48000, "cache_creation_tokens": 6200, "cost_usd": None,
+        "models": ["claude-haiku-4-5", "claude-opus-4-6"], "claude_ms": 0, "partial": True}
+
+
+def test_usage_of_a_real_capture_without_model_usage():
+    # The kept captures had their usage figures removed (DECISIONS.md); the turns and cost of the
+    # result event still count, the tokens come from the messages.
+    u = usage((FIXTURES / "ok.jsonl").read_text())
+    assert (u["turns"], u["cost_usd"], u["partial"]) == (2, 0.0025126700000000003, True)
+    assert u["output_tokens"] == 19 and u["models"] == ["claude-haiku-5-5"]
+    assert usage("") == {"sessions": 1, "turns": 0, "peak_turns": 0, "input_tokens": 0, "output_tokens": 0,
+                         "cache_read_tokens": 0, "cache_creation_tokens": 0, "cost_usd": None,
+                         "models": [], "claude_ms": 0, "partial": True}
+
+
 # Entrypoint in the image
 
 def _docker_ok() -> bool:
@@ -85,7 +144,9 @@ def git(*args, cwd=None):
 
 
 def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, secrets_writable=False,
-                   image=IMAGE, fake_claude="fake-claude.sh", fake_bd=None):
+                   image=IMAGE, fake_claude="fake-claude.sh", fake_bd=None, stop_when_started=False):
+    """Runs the image like a Job would. `stop_when_started`: once the fake claude runs, stop the
+    container as the kubelet stops a pod: SIGTERM, then SIGKILL after a 20 s grace period."""
     env = {
         "TASKPOD_TASK_ID": "11111111-2222-3333-4444-555555555555",
         "TASKPOD_REPO": "acme/shop",
@@ -120,11 +181,23 @@ def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, se
         args += ["-v", f"{HERE / fake_bd}:/fake/bd:ro"]
     for k, v in env.items():
         args += ["-e", f"{k}={v}"]
+    name = f"taskpod-test-{os.getpid()}-{time.monotonic_ns()}"
+    args[3:3] = ["--name", name]
     if command:
         args += ["--entrypoint", "bash", image, "-c", command]
     else:
         args.append(image)
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    if stop_when_started:
+        started = sandbox / "out" / "claude-started"
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as running:
+            deadline = time.monotonic() + 60
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.5)
+            subprocess.run(["docker", "stop", "-t", "20", name], capture_output=True, timeout=60)
+            stdout, stderr = running.communicate(timeout=60)
+        proc = subprocess.CompletedProcess(args, running.returncode, stdout, stderr)
+    else:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
     term = sandbox / "out" / "termination-log"
     result = json.loads(term.read_text()) if term.exists() else None
     return proc, result
@@ -161,6 +234,16 @@ def test_change_is_committed_and_pushed_to_work_branch_only(sandbox):
 
 
 @needs_image
+def test_termination_message_carries_the_usage(sandbox):
+    proc, result = run_entrypoint(sandbox, "usage")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert result["usage"] == {
+        "sessions": 1, "turns": 3, "peak_turns": 3, "input_tokens": 18, "output_tokens": 210,
+        "cache_read_tokens": 48000, "cache_creation_tokens": 6200, "cost_usd": 1.2346,
+        "models": ["claude-haiku-4-5", "claude-opus-4-6"], "claude_ms": 93000}
+
+
+@needs_image
 def test_scope_turn_reads_and_answers_but_never_pushes(sandbox):
     proc, result = run_entrypoint(sandbox, "scope", extra_env={"TASKPOD_PIPELINE": "scope"})
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -188,10 +271,66 @@ def test_throwaway_postgis_database_and_time_zones(sandbox):
     assert result["result"] == "ok", proc.stdout + proc.stderr
     assert "[taskpod] test database ready: postgresql://taskpod@127.0.0.1:5432/postgres" in proc.stdout
     assert (sandbox / "out" / "db").read_text().split()[-1].startswith("3.")  # PostGIS version
-    env = (sandbox / "out" / "claude-env").read_text()
-    assert "TASKPOD_POSTGRES_URL=postgresql://taskpod@127.0.0.1:5432/postgres" in env
+    env = dict(line.split("=", 1) for line in (sandbox / "out" / "claude-env").read_text().splitlines()
+               if "=" in line)
+    assert env["TASKPOD_POSTGRES_URL"] == "postgresql://taskpod@127.0.0.1:5432/postgres"
+    assert env["DATABASE_URL"] == "postgresql://taskpod@127.0.0.1:5432/postgres"
+    assert env["TASKPOD_POSTGRES_JDBC_URL"] == "jdbc:postgresql://127.0.0.1:5432/postgres?user=taskpod"
+    assert (env["PGHOST"], env["PGPORT"], env["PGUSER"], env["PGDATABASE"]) == (
+        "127.0.0.1", "5432", "taskpod", "postgres")
+    # Test settings: small WAL, no durability, a cap on temporary files (DECISIONS.md).
+    settings = dict(line.split("|") for line in (sandbox / "out" / "db-settings").read_text().split())
+    assert settings == {"fsync": "off", "full_page_writes": "off", "max_wal_senders": "0",
+                        "max_wal_size": "256MB", "synchronous_commit": "off",
+                        "temp_file_limit": "2GB", "wal_level": "minimal"}
+    # The agent is told how to reach it, and not to start Docker.
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "127.0.0.1:5432" in prompt and "$TASKPOD_POSTGRES_JDBC_URL" in prompt
+    assert "There is no Docker" in prompt and "Testcontainers" in prompt
     proc, _ = run_entrypoint(sandbox, "noop", command="TZ=Europe/Berlin date +%Z")
     assert proc.stdout.strip() in ("CET", "CEST")
+
+
+@needs_image
+def test_installation_env_wins_and_is_named_to_the_agent(sandbox):
+    # sandbox.env / sandbox.repoEnv arrive as plain pod env plus TASKPOD_EXTRA_ENV (orchestrator).
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={
+        "DATABASE_URL": "postgresql://taskpod@127.0.0.1:5432/app_test",
+        "SPRING_PROFILES_ACTIVE": "taskpod",
+        "TASKPOD_EXTRA_ENV": "DATABASE_URL,SPRING_PROFILES_ACTIVE",
+    })
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    env = (sandbox / "out" / "claude-env").read_text().splitlines()
+    assert "DATABASE_URL=postgresql://taskpod@127.0.0.1:5432/app_test" in env
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "for this repository, usually for its tests: DATABASE_URL, SPRING_PROFILES_ACTIVE." in prompt
+
+
+@needs_image
+def test_maven_and_gradle_get_the_egress_proxy(sandbox):
+    proc, result = run_entrypoint(
+        sandbox, "edit", extra_env={"HTTPS_PROXY": "http://taskpod-egress-proxy.ns.svc.cluster.local:3128"},
+        command="/entrypoint.sh; cat ~/.m2/settings.xml ~/.gradle/gradle.properties")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    out = proc.stdout
+    assert out.count("<host>taskpod-egress-proxy.ns.svc.cluster.local</host><port>3128</port>") == 2
+    assert "<protocol>https</protocol>" in out and "<nonProxyHosts>localhost|127.0.0.1</nonProxyHosts>" in out
+    assert "systemProp.https.proxyHost=taskpod-egress-proxy.ns.svc.cluster.local" in out
+    assert "systemProp.http.proxyPort=3128" in out
+
+
+@needs_image
+def test_without_postgres_the_agent_is_told_there_is_none(sandbox):
+    # A custom image without PostgreSQL: no database variables, and the note says so.
+    proc, result = run_entrypoint(
+        sandbox, "edit",
+        command="mkdir -p /tmp/nopg && export PATH=/fake:$PATH && "
+                "sed 's#/usr/lib/postgresql/16/bin#/tmp/nopg#' /entrypoint.sh > /tmp/e.sh && bash /tmp/e.sh")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    env = (sandbox / "out" / "claude-env").read_text()
+    assert "DATABASE_URL" not in env and "TASKPOD_POSTGRES_URL" not in env
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "There is no Docker" in prompt and "127.0.0.1:5432" not in prompt
 
 
 @needs_image
@@ -229,6 +368,7 @@ def test_no_changes(sandbox):
 def test_token_rejected(sandbox):
     proc, result = run_entrypoint(sandbox, "bad_token")
     assert result["result"] == "token_rejected"
+    assert "resets_at" not in result
     assert remote_branches(sandbox) == ["main"]
     # The raw final events are kept in the task log as a sample for the result mapping.
     events = [line for line in proc.stdout.splitlines() if line.startswith("[taskpod] claude event: ")]
@@ -236,17 +376,95 @@ def test_token_rejected(sandbox):
     assert all('"type":"assistant"' not in line for line in events)
 
 
+WORK = "claude/task-11111111"
+
+
+def remote_git(sandbox: Path, *args) -> str:
+    return git("--git-dir", str(sandbox / "remote" / "repo.git"), *args)
+
+
 @needs_image
-def test_max_turns_does_not_push(sandbox):
-    _, result = run_entrypoint(sandbox, "max_turns")
+def test_max_turns_pushes_partial_work_to_the_work_branch(sandbox):
+    proc, result = run_entrypoint(sandbox, "max_turns")
     assert result["result"] == "max_turns"
-    assert remote_branches(sandbox) == ["main"]
+    assert result["partial_branch"] == WORK
+    assert remote_branches(sandbox) == [WORK, "main"]
+    assert remote_git(sandbox, "rev-parse", WORK) == result["commit"]
+    message = remote_git(sandbox, "log", "-1", "--format=%B", WORK)
+    assert message.startswith("WIP (taskpod): Add hello to README")
+    assert "(max_turns)" in message and "Task: 11111111-2222-3333-4444-555555555555" in message
+    assert "half" in remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert remote_git(sandbox, "log", "-1", "--format=%s", "main") == "init"  # base branch untouched
+    assert f"partial work pushed to {WORK}" in proc.stdout
+    assert result["usage"]["turns"] == 2 and result["usage"]["partial"] is True
 
 
 @needs_image
 def test_plan_limit(sandbox):
-    _, result = run_entrypoint(sandbox, "plan")
+    proc, result = run_entrypoint(sandbox, "plan")
     assert result["result"] == "plan_limit"
+    assert result["resets_at"] == 1795021200
+    assert "plan limit resets at 2026-11-18 17:00 UTC" in proc.stdout
+    # Nothing was changed, so there is no partial work to push.
+    assert "partial_branch" not in result
+    assert remote_branches(sandbox) == ["main"]
+    assert "no new partial work to save" in proc.stdout
+
+
+@needs_image
+def test_time_limit_stops_the_agent_and_saves_its_work(sandbox):
+    # The runner stops the agent TASKPOD_SAVE_RESERVE_SECONDS (default 120) before the deadline:
+    # here 20 s after the start, so the fake agent has written its files by then.
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, "slow", extra_env={"TASKPOD_DEADLINE": str(int(time.time()) + 140)})
+    assert time.monotonic() - started < 60, proc.stdout
+    assert result["result"] == "timeout", proc.stdout + proc.stderr
+    assert result.get("partial_branch") == WORK, proc.stdout
+    assert remote_git(sandbox, "show", f"{WORK}:new-file.txt") == "new"
+    assert "time limit is near" in proc.stdout
+
+
+@needs_image
+def test_sigterm_saves_partial_work_within_the_grace_period(sandbox):
+    proc, result = run_entrypoint(sandbox, "slow", stop_when_started=True)
+    assert proc.returncode == 1, proc.stdout + proc.stderr  # finished itself, not killed (137)
+    assert result["result"] == "error" and "SIGTERM" in result["summary"]
+    assert result["partial_branch"] == WORK
+    assert remote_git(sandbox, "rev-parse", WORK) == result["commit"]
+    assert "half done" in remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert "(stopped)" in remote_git(sandbox, "log", "-1", "--format=%B", WORK)
+    # The session in progress had no result yet: its figures are estimated.
+    assert result["usage"]["sessions"] == 1 and result["usage"]["partial"] is True
+
+
+@needs_image
+def test_continued_run_builds_on_the_partial_work(sandbox):
+    # "Run again" (or the plan limit resume) continues on the work branch: TASKPOD_CONTINUE_BRANCH.
+    _, first = run_entrypoint(sandbox, "max_turns")
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_CONTINUE_BRANCH": WORK})
+    assert result["result"] == "ok", proc.stdout
+    assert remote_git(sandbox, "rev-parse", f"{WORK}~1") == first["commit"]  # a fast-forward on top
+    readme = remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert "half" in readme and "hello" in readme
+    assert "partial_branch" not in result
+
+
+@needs_image
+def test_no_partial_work_on_a_revision(sandbox):
+    # A revision works on an open PR's branch: no WIP commits there.
+    proc, result = run_entrypoint(sandbox, "max_turns", extra_env={"TASKPOD_SAVE_PARTIAL": "0"})
+    assert result["result"] == "max_turns" and "partial_branch" not in result
+    assert remote_branches(sandbox) == ["main"]
+    assert "not saving partial work" in proc.stdout
+
+
+@needs_image
+def test_continued_run_that_fails_again_adds_its_work_on_top(sandbox):
+    _, first = run_entrypoint(sandbox, "max_turns")
+    _, second = run_entrypoint(sandbox, "max_turns", extra_env={"TASKPOD_CONTINUE_BRANCH": WORK})
+    assert second["result"] == "max_turns" and second["partial_branch"] == WORK
+    assert remote_git(sandbox, "rev-parse", f"{WORK}~1") == first["commit"]
+    assert remote_git(sandbox, "rev-parse", WORK) == second["commit"]
 
 
 @needs_image
@@ -353,3 +571,46 @@ def test_only_one_credential_may_be_set(sandbox):
     _, result = run_entrypoint(sandbox, "edit", extra_env={
         "TASKPOD_MODEL_AUTH": "api_key", "ANTHROPIC_API_KEY": "sk-ant-api03-test"})
     assert result["result"] == "error" and "CLAUDE_CODE_OAUTH_TOKEN" in result["summary"]
+
+
+# Continuing earlier work (TASKPOD_CONTINUE_BRANCH): a revision continues its pull request's branch.
+
+def push_earlier_work(sandbox: Path, branch: str = "claude/task-11111111") -> str:
+    """Put an earlier attempt's commit on `branch` in the remote, as an open PR's branch would be."""
+    work = sandbox / "seed-earlier"
+    git("clone", "-q", str(sandbox / "remote" / "repo.git"), str(work))
+    git("checkout", "-q", "-b", branch, cwd=work)
+    (work / "earlier.txt").write_text("earlier work\n")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=work)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "earlier attempt", cwd=work)
+    git("push", "-q", "origin", branch, cwd=work)
+    for p in (sandbox / "remote").rglob("*"):
+        p.chmod(0o777 if p.is_dir() else 0o666)
+    return git("rev-parse", "HEAD", cwd=work)
+
+
+@needs_image
+def test_continue_branch_adds_commits_on_top_of_it(sandbox):
+    earlier = push_earlier_work(sandbox)
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "[taskpod] cloning acme/shop (claude/task-11111111)" in proc.stdout
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    head = git(*gd, "rev-parse", "claude/task-11111111")
+    assert head == result["commit"] and git(*gd, "rev-parse", f"{head}^") == earlier  # a fast-forward
+    assert git(*gd, "show", f"{head}:earlier.txt") == "earlier work"
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "init"
+
+
+@needs_image
+def test_continue_branch_without_new_changes_is_no_changes(sandbox):
+    earlier = push_earlier_work(sandbox)
+    _, result = run_entrypoint(sandbox, "noop", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "no_changes"
+    assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-parse", "claude/task-11111111") == earlier
+
+
+@needs_image
+def test_missing_continue_branch_is_clone_failed(sandbox):
+    _, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/gone"})
+    assert result["result"] == "clone_failed" and "claude/gone" in result["summary"]

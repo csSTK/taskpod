@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
@@ -13,12 +14,21 @@ IMPLEMENTED_MODEL_AUTH = ("subscription", "api_key")
 AUTH_MODES = ("local", "oidc")
 PIPELINES = ("plain", "wavework")
 
+# Extra task pod env (sandbox.env, sandbox.repoEnv) must not replace what the orchestrator or the
+# runner sets: credentials, the proxy, Claude Code's own switches and the TASKPOD_* contract.
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RESERVED_ENV_PREFIXES = ("TASKPOD_", "ANTHROPIC_", "CLAUDE_CODE_")
+_RESERVED_ENV_NAMES = frozenset({
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "DISABLE_AUTOUPDATER", "ENABLE_CLAUDEAI_MCP_SERVERS",
+    "HOME", "PATH",
+})
+
 
 class ConfigError(Exception):
     pass
 
 
-def _int(env: Mapping[str, str], name: str, default: int) -> int:
+def _int(env: Mapping[str, str], name: str, default: int, minimum: int = 1) -> int:
     raw = env.get(name)
     if raw is None or raw == "":
         return default
@@ -26,8 +36,8 @@ def _int(env: Mapping[str, str], name: str, default: int) -> int:
         value = int(raw)
     except ValueError as exc:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
-    if value <= 0:
-        raise ConfigError(f"{name} must be positive, got {value}")
+    if value < minimum:
+        raise ConfigError(f"{name} must be at least {minimum}, got {value}")
     return value
 
 
@@ -51,6 +61,25 @@ def _json_object(env: Mapping[str, str], name: str) -> dict:
     if not isinstance(value, dict):
         raise ConfigError(f"{name} must be a JSON object")
     return value
+
+
+def _env_vars(value: object, name: str) -> dict[str, str]:
+    """A {NAME: value} map for task pods. Scalars become strings (Helm's toJson keeps numbers)."""
+    if not isinstance(value, dict):
+        raise ConfigError(f"{name} must map variable names to values")
+    out: dict[str, str] = {}
+    for key, val in value.items():
+        if not _ENV_NAME.match(key):
+            raise ConfigError(f"{name}: {key!r} is not a valid environment variable name")
+        upper = key.upper()
+        if upper in _RESERVED_ENV_NAMES or upper.startswith(_RESERVED_ENV_PREFIXES):
+            raise ConfigError(f"{name}: {key} is set by Taskpod and cannot be overridden")
+        if isinstance(val, bool):
+            val = "true" if val else "false"
+        elif val is None or isinstance(val, (dict, list)):
+            raise ConfigError(f"{name}: {key} must be a string, number or boolean")
+        out[key] = str(val)
+    return out
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -101,10 +130,14 @@ class Settings:
     oidc_client_secret: str = ""
     public_url: str = ""
     sandbox_resources: dict = field(default_factory=dict)
+    sandbox_env: dict[str, str] = field(default_factory=dict)
+    sandbox_repo_env: dict[str, dict[str, str]] = field(default_factory=dict)
     branch_retention_days: int = 7
     event_retention_days: int = 30
     needs_input_days: int = 14
     housekeeping_interval_seconds: int = 300
+    plan_limit_retry_seconds: int = 3600
+    plan_limit_max_resumes: int = 6
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -187,10 +220,17 @@ class Settings:
             oidc_client_secret=env.get("TASKPOD_OIDC_CLIENT_SECRET", ""),
             public_url=env.get("TASKPOD_PUBLIC_URL", "").rstrip("/"),
             sandbox_resources=_json_object(env, "TASKPOD_SANDBOX_RESOURCES"),
+            sandbox_env=_env_vars(_json_object(env, "TASKPOD_SANDBOX_ENV"), "TASKPOD_SANDBOX_ENV"),
+            sandbox_repo_env={
+                repo: _env_vars(repo_vars, f"TASKPOD_SANDBOX_REPO_ENV[{repo}]")
+                for repo, repo_vars in _json_object(env, "TASKPOD_SANDBOX_REPO_ENV").items()
+            },
             branch_retention_days=_int(env, "TASKPOD_BRANCH_RETENTION_DAYS", 7),
             event_retention_days=_int(env, "TASKPOD_EVENT_RETENTION_DAYS", 30),
             needs_input_days=_int(env, "TASKPOD_NEEDS_INPUT_DAYS", 14),
             housekeeping_interval_seconds=_int(env, "TASKPOD_HOUSEKEEPING_INTERVAL_SECONDS", 300),
+            plan_limit_retry_seconds=_int(env, "TASKPOD_PLAN_LIMIT_RETRY_SECONDS", 3600),
+            plan_limit_max_resumes=_int(env, "TASKPOD_PLAN_LIMIT_MAX_RESUMES", 6, minimum=0),
         )
 
     def repo_allowed(self, repo: str) -> bool:
@@ -198,6 +238,10 @@ class Settings:
 
     def pipeline_for(self, repo: str) -> str:
         return self.repo_pipelines.get(repo, self.pipeline_default)
+
+    def sandbox_env_for(self, repo: str) -> dict[str, str]:
+        """Extra env for a task pod: sandbox.env, with sandbox.repoEnv of that repo on top."""
+        return {**self.sandbox_env, **self.sandbox_repo_env.get(repo, {})}
 
     def timeout_for(self, pipeline: str) -> int:
         if pipeline == "scope":

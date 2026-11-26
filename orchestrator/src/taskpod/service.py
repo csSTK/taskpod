@@ -15,10 +15,11 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskpod import questions, scope, vault
+from taskpod import branches, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
+from taskpod.git.base import GitHostError, pr_number
 from taskpod.logs import audit
 from taskpod.redact import Redactor
 
@@ -27,6 +28,11 @@ log = logging.getLogger("taskpod.service")
 TOKEN_LIFETIME = timedelta(days=365)
 EXPIRY_WARNING = timedelta(days=30)
 CANCELLABLE = (TaskStatus.WAITING, TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.NEEDS_INPUT)
+# Tasks that are not finished yet: a new task on the same repository and base branch overlaps them.
+OVERLAPPING = (TaskStatus.WAITING, TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.PUSHING,
+               TaskStatus.NEEDS_INPUT)
+# "Start after": when the task it waits for counts as finished.
+START_WHEN = {"done": "its pull request is opened", "merged": "its pull request is merged"}
 
 _TOKEN_SHAPES = {
     # `claude setup-token` output, and Anthropic API keys
@@ -40,11 +46,26 @@ _BRANCH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")  # no leading '-',
 class ServiceError(Exception):
     """A rejected request. `code` is machine-readable, `status` the HTTP status."""
 
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, details: dict | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.details = details or {}  # extra fields of the JSON error, e.g. `suggestion`
+
+
+async def check_base_branch(git, repo_name: str, base_branch: str) -> None:
+    """422 `unknown_branch` when the Git host says the base branch does not exist, with a
+    `suggestion` when a branch of the same name in another case does. An unreachable Git host
+    does not block (BUILD_SPEC 8)."""
+    if git is None:
+        return
+    missing = await branches.check(git, repo_name, base_branch)
+    if missing is None:
+        return
+    hint = f" Did you mean `{missing.suggestion}`?" if missing.suggestion else ""
+    raise ServiceError(422, "unknown_branch", f"{repo_name} has no branch `{base_branch}`.{hint}",
+                       {"branch": base_branch, "suggestion": missing.suggestion})
 
 
 def me(user: User, settings: Settings) -> dict:
@@ -64,7 +85,7 @@ def me(user: User, settings: Settings) -> dict:
     }
 
 
-def task_json(task: Task, *, with_prompt: bool = True) -> dict:
+def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None = None) -> dict:
     data = {
         "id": str(task.id),
         "user_id": str(task.user_id),
@@ -79,6 +100,8 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
         "failure_detail": task.failure_detail,
         "isolation": task.isolation,
         "attempt": task.attempt,
+        "resume_at": task.resume_at.isoformat() if task.resume_at else None,
+        "plan_limit_resumes": task.plan_limit_resumes,
         "questions": task.questions,
         # The same questions, normalized: what POST .../answer expects one answer for each.
         "question_items": [
@@ -88,14 +111,22 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
             for q in questions.parse_questions(task.questions)
         ],
         "summary": task.summary,
+        "depends_on": str(task.depends_on) if task.depends_on else None,
+        "depends_pending": task.depends_pending,
         "pr_url": task.pr_url,
         "commit_sha": task.commit_sha,
+        "continue_branch": task.continue_branch,
+        "revised_at": task.revised_at.isoformat() if task.revised_at else None,
+        # The work branch holds a failed run's partial work; "Run again" continues on it by default.
+        "partial_branch": task.work_branch if partial.has_partial_work(task) else None,
         "created_at": task.created_at.isoformat() if task.created_at else None,
         "started_at": task.started_at.isoformat() if task.started_at else None,
         "finished_at": task.finished_at.isoformat() if task.finished_at else None,
     }
     if with_prompt:
         data["prompt"] = task.prompt
+    if usage_data is not None:  # time, turns, tokens and API-equivalent cost (taskpod.usage)
+        data["usage"] = usage_data
     return data
 
 
@@ -132,7 +163,9 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
 
 async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, title: str,
                       prompt: str, ticket_key: str | None = None, base_branch: str | None = None,
-                      hold: bool = False) -> Task:
+                      hold: bool = False, start_after: str | None = None, start_when: str | None = None,
+                      git=None) -> Task:
+    """`git`: the Git host to check the base branch with (None: no check)."""
     if user.accepted_notice_at is None:
         raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
     if not user.has_token:
@@ -146,12 +179,114 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
     base_branch = (base_branch or "main").strip()
     if not _BRANCH.match(base_branch) or ".." in base_branch:
         raise ServiceError(422, "invalid_task", "That is not a valid branch name.")
+    dependency = None
+    if (start_after or "").strip():
+        dependency = await _dependency(s, user, repo_name, start_after)
+        when = _start_when(start_when)
+    await check_base_branch(git, repo_name, base_branch)
     task = await repo.create_task(
         s, user=user, repo=repo_name, title=title[:300], prompt=prompt, pipeline=settings.pipeline_for(repo_name),
-        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch, hold=hold,
+        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch, hold=hold or bool(dependency),
     )
+    if dependency:
+        await _wait_for(s, task, dependency, when)
     audit(log, "task_submitted", user_id=str(user.id), task_id=str(task.id), repo=repo_name, pipeline=task.pipeline)
     return task
+
+
+# Start after (dependencies) and overlap warnings
+
+def _start_when(value: str | None) -> str:
+    value = (value or "done").strip()
+    if value not in START_WHEN:
+        raise ServiceError(422, "invalid_dependency", "Start after must wait for `done` or `merged`.")
+    return value
+
+
+async def _dependency(s: AsyncSession, user: User, repo_name: str, dep_id: str, *,
+                      for_task: Task | None = None) -> Task:
+    """The task to start after: one of this user's own tasks on the same repository, not in a cycle."""
+    try:
+        did = uuid.UUID(str(dep_id).strip())
+    except ValueError:
+        raise ServiceError(422, "invalid_dependency", "Start after: no such task.") from None
+    dep = await s.get(Task, did)
+    if dep is None or dep.user_id != user.id:
+        raise ServiceError(422, "invalid_dependency", "Start after: pick one of your own tasks.")
+    if dep.repo != repo_name:
+        raise ServiceError(422, "invalid_dependency", f"Start after: pick a task on {repo_name}.")
+    if for_task is not None:
+        seen, cur = set(), dep
+        while cur is not None and cur.id not in seen:
+            if cur.id == for_task.id:
+                raise ServiceError(422, "dependency_cycle",
+                                   "Start after: that task already waits for this one.")
+            seen.add(cur.id)
+            cur = await s.get(Task, cur.depends_on) if cur.depends_on else None
+    return dep
+
+
+async def _wait_for(s: AsyncSession, task: Task, dep: Task, when: str) -> None:
+    task.depends_on = dep.id
+    task.depends_pending = when
+    task.status = TaskStatus.WAITING
+    await repo.add_event(s, task.id, "orchestrator",
+                         f"waits for task {dep.short_id} ({dep.title}) until {START_WHEN[when]}", Redactor())
+
+
+async def set_dependency(s: AsyncSession, settings: Settings, user: User, task_id: str,
+                         dep_id: str | None, when: str | None = None) -> Task:
+    """Makes a `waiting` or `queued` task wait for another task, or (`dep_id` None) stop waiting.
+
+    A task that stops waiting stays `waiting` until its submitter starts it.
+    """
+    task = await _own_task_to_run(s, settings, user, task_id)
+    if task.status not in (TaskStatus.WAITING, TaskStatus.QUEUED):
+        raise ServiceError(409, "not_waiting", f"A task that is {task.status} cannot wait for another task.")
+    if dep_id:
+        when = _start_when(when)
+        dep = await _dependency(s, user, task.repo, dep_id, for_task=task)
+        await _wait_for(s, task, dep, when)
+    elif task.depends_pending:
+        task.depends_pending = None
+        task.status = TaskStatus.WAITING
+        await repo.add_event(s, task.id, "orchestrator", "no longer waits for another task", Redactor())
+    audit(log, "task_dependency", user_id=str(user.id), task_id=str(task.id),
+          depends_on=str(task.depends_on) if task.depends_pending else None)
+    return task
+
+
+async def overlapping_tasks(s: AsyncSession, user: User, repo_name: str, base_branch: str, *,
+                            exclude: uuid.UUID | None = None) -> list[Task]:
+    """This user's unfinished tasks on the same repository and base branch, oldest first."""
+    query = (select(Task).where(Task.user_id == user.id, Task.repo == repo_name, Task.base_branch == base_branch,
+                                Task.status.in_(OVERLAPPING)).order_by(Task.created_at).limit(20))
+    if exclude is not None:
+        query = query.where(Task.id != exclude)
+    return list((await s.execute(query)).scalars())
+
+
+async def dependency_candidates(s: AsyncSession, user: User) -> list[Task]:
+    """Tasks the form offers for "Start after": unfinished ones and recent ones with a PR."""
+    rows = await s.execute(
+        select(Task).where(Task.user_id == user.id, Task.status.in_((*OVERLAPPING, TaskStatus.DONE)))
+        .order_by(Task.created_at.desc()).limit(50))
+    return list(rows.scalars())
+
+
+async def dependency_of(s: AsyncSession, task: Task) -> Task | None:
+    return await s.get(Task, task.depends_on) if task.depends_on else None
+
+
+async def dependents_of(s: AsyncSession, task: Task) -> list[Task]:
+    """Tasks that still wait for this one."""
+    rows = await s.execute(select(Task).where(Task.depends_on == task.id, Task.depends_pending.is_not(None),
+                                              Task.status == TaskStatus.WAITING).order_by(Task.created_at))
+    return list(rows.scalars())
+
+
+def overlap_json(task: Task) -> dict:
+    return {"id": str(task.id), "title": task.title, "status": task.status, "base_branch": task.base_branch}
 
 
 async def visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, limit: int = 200) -> list[Task]:
@@ -179,6 +314,7 @@ async def cancel_task(s: AsyncSession, user: User, task_id: str) -> Task:
         raise ServiceError(409, "not_cancellable", f"A task that is {task.status} cannot be cancelled.")
     task.status = TaskStatus.CANCELLED
     task.finished_at = repo.now()
+    await usage.end_attempt(s, task, "cancelled", task.finished_at)
     who = "its submitter" if task.user_id == user.id else f"admin {user.subject}"
     await repo.add_event(s, task.id, "orchestrator", f"cancelled by {who}", Redactor())
     audit(log, "task_cancelled", user_id=str(user.id), task_id=str(task.id))
@@ -207,19 +343,63 @@ async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: s
     task = await _own_task_to_run(s, settings, user, task_id)
     if task.status != TaskStatus.WAITING:
         raise ServiceError(409, "not_waiting", f"A task that is {task.status} cannot be started.")
-    task.status = TaskStatus.QUEUED
-    await repo.add_event(s, task.id, "orchestrator", "started by its submitter", Redactor())
+    note = " without waiting for the task before it" if task.depends_pending else ""
+    task.depends_pending = None
+    if task.resume_at is not None:  # paused by the plan limit: start before it resets
+        await repo.resume_task(s, task, "started by its submitter")
+    else:
+        task.status = TaskStatus.QUEUED
+        await usage.mark_queued(s, task, repo.now())
+        await repo.add_event(s, task.id, "orchestrator", f"started by its submitter{note}", Redactor())
     audit(log, "task_started", user_id=str(user.id), task_id=str(task.id))
     return task
 
 
-async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: str) -> Task:
-    """Queues a failed or cancelled task again, from scratch, with its earlier answers."""
+async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: str, *, fresh: bool = False) -> Task:
+    """Queues a failed or cancelled task again, with its earlier answers. It continues on the partial
+    work an earlier run left on its work branch, unless there is none or `fresh` asks to start over."""
     task = await _own_task_to_run(s, settings, user, task_id)
     if not can_rerun(task):
         raise ServiceError(409, "not_rerunnable", "Only a failed or cancelled task without a pull request can run again.")
-    await repo.rerun_task(s, task)
-    audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt)
+    task.depends_pending = None  # a task run again by hand no longer waits for another one
+    keep = partial.can_continue(task) and not fresh
+    await repo.rerun_task(s, task, keep_branch=keep)
+    audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt, continued=keep)
+    return task
+
+
+def can_revise(task: Task) -> bool:
+    """Finished with a PR: done, or an earlier revision that failed or was cancelled."""
+    return task.status in TaskStatus.TERMINAL and pr_number(task.pr_url) is not None
+
+
+async def revise_task(s: AsyncSession, settings: Settings, git, user: User, task_id: str,
+                      instructions: str = "") -> Task:
+    """Queues a done task again on its PR branch, with the PR's new review feedback (BUILD_SPEC 9)."""
+    task = await _own_task_to_run(s, settings, user, task_id)
+    if not can_revise(task):
+        raise ServiceError(409, "not_revisable", "Only a finished task with a pull request can be revised.")
+    number = pr_number(task.pr_url)
+    try:
+        pr = await git.pull_request(task.repo, number)
+        if pr.state != "open":
+            raise ServiceError(409, f"pr_{pr.state}", f"Pull request #{number} is {pr.state}; it cannot be revised.")
+        if pr.head != task.work_branch:
+            raise ServiceError(409, "pr_branch_changed",
+                               f"Pull request #{number} no longer uses the branch {task.work_branch}.")
+        feedback = await git.pull_request_feedback(task.repo, number, task.revised_at)
+    except GitHostError as exc:
+        raise ServiceError(502, "git_host_error", f"Could not read the pull request: {exc}") from None
+    instructions = (instructions or "").strip()
+    if len(instructions) > revise.MAX_INSTRUCTIONS_CHARS:
+        raise ServiceError(422, "invalid_revision", "The instructions are too long.")
+    if not feedback and not instructions:
+        raise ServiceError(422, "nothing_to_revise",
+                           "There is no new review feedback on the pull request. Add instructions for the revision.")
+    section = revise.revision_section(task, feedback, instructions, first=task.revised_at is None)
+    await repo.revise_task(s, task, section, revise.STAGE)
+    audit(log, "task_revised", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt,
+          feedback=len(feedback))
     return task
 
 
@@ -277,9 +457,10 @@ def _message_text(text: str) -> str:
 
 
 async def create_scope(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, message: str,
-                       base_branch: str | None = None) -> ScopeSession:
+                       base_branch: str | None = None, git=None) -> ScopeSession:
     repo_name, base_branch = _check_repo_and_branch(settings, user, repo_name, base_branch)
     text = _message_text(message)
+    await check_base_branch(git, repo_name, base_branch)
     sc = ScopeSession(id=uuid.uuid4(), user_id=user.id, repo=repo_name, base_branch=base_branch,
                       status=ScopeStatus.QUEUED, turn=0)
     s.add(sc)
@@ -352,15 +533,20 @@ def scope_json(sc: ScopeSession, messages: list[ScopeMessage]) -> dict:
 
 async def task_from_scope(s: AsyncSession, settings: Settings, user: User, scope_id: str, *,
                           title: str | None = None, prompt: str | None = None,
-                          hold: bool = False) -> Task:
-    """Creates the task from the chat's draft (or the edited title and text) and links the two."""
+                          hold: bool = False, start_after: str | None = None,
+                          start_when: str | None = None, base_branch: str | None = None, git=None) -> Task:
+    """Creates the task from the chat's draft (or the edited title and text) and links the two.
+
+    `base_branch` replaces the chat's base branch, e.g. the suggested fix of a wrong case."""
     sc = await get_scope(s, user, scope_id, lock=True)
     if sc.task_id:
         raise ServiceError(409, "scope_used", "A task was already created from this chat.")
     draft = scope.load_draft(sc.draft)
-    task = await create_task(s, settings, user, repo_name=sc.repo, base_branch=sc.base_branch,
+    task = await create_task(s, settings, user, repo_name=sc.repo, base_branch=base_branch or sc.base_branch,
                              title=title if title is not None else draft["title"],
-                             prompt=prompt if prompt is not None else draft["task_text"], hold=hold)
+                             prompt=prompt if prompt is not None else draft["task_text"], hold=hold,
+                             start_after=start_after, start_when=start_when, git=git)
+    sc.base_branch = task.base_branch
     sc.task_id = task.id
     sc.status = ScopeStatus.CLOSED
     sc.updated_at = repo.now()

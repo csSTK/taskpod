@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from test_runner import git, remote_branches, run_entrypoint
+from test_runner import git, push_earlier_work, remote_branches, run_entrypoint
 
 IMAGE = os.environ.get("TASKPOD_TEST_RUNNER_WAVEWORK_IMAGE", "taskpod-runner-wavework:dev")
 WAVEWORK_CONFIG = {"baseBranch": "main", "checks": [{"name": "app", "dir": ".", "whenPaths": ["."],
@@ -72,6 +72,9 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
     assert git(*gd, "rev-parse", "claude/task-11111111") == result["commit"]
     assert git(*gd, "log", "-1", "--format=%s", "claude/task-11111111") == "Add discount (e2e-x1.1)"
     assert "Epic e2e-x1 is done" in result["summary"]
+    # Usage adds up both sessions (text-to-task and next-task); the fake results carry no figures.
+    assert {k: result["usage"][k] for k in ("sessions", "turns", "peak_turns", "partial")} == {
+        "sessions": 2, "turns": 6, "peak_turns": 3, "partial": True}
 
     t2t, nt = claude_calls(sandbox)
     assert t2t[1].startswith("/text-to-task Add the line 'hello' to README.md")
@@ -81,7 +84,9 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
     assert nt[nt.index("--model") + 1] == "opus"  # models.orchestration
     for call in (t2t, nt):
         assert call[call.index("--disallowedTools") + 1] == "AskUserQuestion"
-        assert "unattended run" in call[call.index("--append-system-prompt") + 1]
+        system = call[call.index("--append-system-prompt") + 1]
+        assert "unattended run" in system
+        assert "There is no Docker" in system and "$TASKPOD_POSTGRES_URL" in system
         assert "--bare" not in call
 
     calls = bd_calls(sandbox)
@@ -97,6 +102,54 @@ def test_steps_are_announced_in_order(sandbox):
     steps = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
     assert [line.split()[1] for line in steps] == ["clone", "beads", "plan", "implement", "push"]
     assert "TASKPOD_STEP implement Implement e2e-x1 with next-task (opus)" in steps
+
+
+def wave_lines(proc) -> list[dict]:
+    return [json.loads(line.removeprefix("TASKPOD_WAVEWORK ")) for line in proc.stdout.splitlines()
+            if line.startswith("TASKPOD_WAVEWORK ")]
+
+
+@needs_image
+def test_wave_progress_lines(sandbox):
+    """next-task's sub-agents, commits and push become TASKPOD_WAVEWORK lines (BUILD_SPEC 10.6),
+    framed by the beads before and after the session."""
+    install_wavework(sandbox)
+    proc, result = run(sandbox, nt="waves")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    lines = wave_lines(proc)
+    kinds = [x["k"] for x in lines]
+    # The bead snapshot comes before the session's first line and again after it.
+    assert kinds[:4] == ["epic", "bead", "bead", "bead"]
+    assert kinds[-4:] == ["epic", "bead", "bead", "bead"]
+    assert lines[0] == {"k": "epic", "id": "e2e-x1", "title": "Discount epic"}
+    assert lines[3] == {"k": "bead", "id": "e2e-x1.3", "title": "Cart discount", "status": "open",
+                        "deps": ["e2e-x1.1", "e2e-x1.2"]}
+    assert {x["status"] for x in lines[-3:]} == {"closed"}
+
+    session = lines[4:-4]
+    agents = [x for x in session if x["k"] == "agent"]
+    assert [(a["id"], a["role"], a["bead"]) for a in agents] == [
+        ("toolu_a1", "implement", "e2e-x1.1"), ("toolu_a2", "implement", "e2e-x1.2"),
+        ("toolu_r1", "review", "e2e-x1.1"), ("toolu_r2", "review", "e2e-x1.2"),
+        ("toolu_a3", "implement", "e2e-x1.3"), ("toolu_g1", "other", None)]
+    assert agents[0]["type"] == "implementer-sonnet" and agents[0]["desc"] == "Implement e2e-x1.1"
+    ends = [(x["id"], x["status"]) for x in session if x["k"] == "agent_end"]
+    assert ("toolu_a3", "running") in ends and ("toolu_a3", "done") in ends  # background launch, then notification
+    assert {"k": "resume", "id": "toolu_m1", "agent": "a2222222222222222"} in session
+    # A sub-agent's own `git commit` is not counted; the orchestrator's are, with the child id.
+    assert [x["beads"] for x in session if x["k"] == "commit"] == [["e2e-x1.1"], ["e2e-x1.2"], ["e2e-x1.3"]]
+    assert {"k": "bead_status", "beads": ["e2e-x1.1", "e2e-x1.2", "e2e-x1.3"], "status": "closed"} in session
+    assert session[-1] == {"k": "push"}
+    # The readable log lines stay as they were.
+    assert "tool: Agent Implement e2e-x1.1" in proc.stdout
+
+
+@needs_image
+def test_text_to_task_writes_no_wave_lines(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="questions")
+    assert result["result"] == "needs_input" and set(result) == {"result", "usage"}
+    assert wave_lines(proc) == []
 
 
 @needs_image
@@ -120,7 +173,7 @@ def test_base_branch_must_match_wavework_config(sandbox):
 def test_questions_end_in_needs_input(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="questions")
-    assert result == {"result": "needs_input"}
+    assert result["result"] == "needs_input" and set(result) == {"result", "usage"}
     marker = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")]
     assert json.loads(marker[-1].removeprefix("TASKPOD_QUESTIONS ")) == ["Which PDF?", "Which date format?"]
     assert len(claude_calls(sandbox)) == 1  # next-task never ran
@@ -132,7 +185,7 @@ def test_questions_end_in_needs_input(sandbox):
 def test_questions_with_options_pass_through(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="options")
-    assert result == {"result": "needs_input"}
+    assert result["result"] == "needs_input" and set(result) == {"result", "usage"}
     line = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")][-1]
     questions = json.loads(line.removeprefix("TASKPOD_QUESTIONS "))
     assert questions[0]["id"] == "maps-app"
@@ -161,7 +214,7 @@ def test_empty_question_list_is_error(sandbox):
 def test_long_questions_arrive_complete_in_the_log(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="long")
-    assert result == {"result": "needs_input"}
+    assert result["result"] == "needs_input" and set(result) == {"result", "usage"}
     line = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")][-1]
     assert len(line.encode()) > 4096
     assert len(json.loads(line.removeprefix("TASKPOD_QUESTIONS "))) == 60
@@ -182,6 +235,32 @@ def test_plan_limit_during_next_task(sandbox):
     assert result["result"] == "plan_limit"
     assert remote_branches(sandbox) == ["main"]
     assert "bd dolt push" not in bd_calls(sandbox)
+
+
+@needs_image
+def test_plan_limit_keeps_pushed_waves_and_the_unfinished_one(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, nt="partial")
+    assert result["result"] == "plan_limit", proc.stdout
+    assert result["partial_branch"] == "claude/task-11111111"
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert git(*gd, "rev-parse", "claude/task-11111111") == result["commit"]
+    assert git(*gd, "log", "-1", "--format=%s", "claude/task-11111111").startswith("WIP (taskpod): ")
+    assert git(*gd, "log", "-1", "--format=%s", "claude/task-11111111~1") == "Wave 1 (e2e-x1.1)"
+    assert git(*gd, "show", "claude/task-11111111:wave2.txt") == "wave two, unfinished"
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "wavework"  # base branch untouched
+    assert "bd dolt push" not in bd_calls(sandbox)
+
+
+@needs_image
+def test_continued_run_builds_on_the_partial_work(sandbox):
+    install_wavework(sandbox)
+    _, first = run(sandbox, nt="partial")
+    proc, result = run(sandbox, extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "ok", proc.stdout
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert git(*gd, "rev-parse", "claude/task-11111111~1") == first["commit"]  # a fast-forward
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "wavework"
 
 
 @needs_image
@@ -206,3 +285,17 @@ def test_bootstrap_failure(sandbox):
     _, result = run(sandbox, extra_env={"FAKE_BD_BOOTSTRAP": "fail"})
     assert result["result"] == "error"
     assert "bd bootstrap failed" in result["summary"]
+
+
+@needs_image
+def test_continue_branch_builds_on_it(sandbox):
+    install_wavework(sandbox)
+    earlier = push_earlier_work(sandbox)
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    main_before = git(*gd, "rev-parse", "main")
+    proc, result = run(sandbox, extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    head = git(*gd, "rev-parse", "claude/task-11111111")
+    assert head == result["commit"] and head != earlier
+    git(*gd, "merge-base", "--is-ancestor", earlier, head)  # raises unless a fast-forward
+    assert git(*gd, "rev-parse", "main") == main_before

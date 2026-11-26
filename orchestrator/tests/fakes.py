@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import PullRequestSpec
+from taskpod.git.base import Feedback, PullRequestSpec, PullRequestState
 from taskpod.k8s.cluster import SecretInfo
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
@@ -127,11 +127,13 @@ class FakeCluster:
         last = job.logs[-1].at if job.logs else utcnow()
         job.logs.append(LogLine(at=last + timedelta(milliseconds=1), text=text))
 
-    def terminate(self, job_name: str, message: str | None, exit_code: int = 0) -> None:
+    def terminate(self, job_name: str, message: str | None, exit_code: int = 0, *, reason: str | None = None,
+                  ran_seconds: float | None = None) -> None:
         job = self.jobs[job_name]
         job.pod = PodState(name=f"{job_name}-pod", phase="Succeeded" if exit_code == 0 else "Failed",
-                           started=True, terminated=True, exit_code=exit_code,
-                           termination_message=message, terminated_reason="Completed" if exit_code == 0 else "Error")
+                           started=True, terminated=True, exit_code=exit_code, termination_message=message,
+                           terminated_reason=reason or ("Completed" if exit_code == 0 else "Error"),
+                           ran_seconds=ran_seconds)
 
     def fail_job(self, job_name: str, reason: str) -> None:
         job = self.jobs[job_name]
@@ -154,6 +156,17 @@ class FakeGit:
         self.fail_pr = False
         self.deleted_branches: list[str] = []
         self.existing_branches: set[str] | None = None  # None: every branch exists
+        self.merged: set[str] = set()  # PR URLs that count as merged
+        self.merge_checks: list[str] = []
+        self.pr_states: dict[int, str] = {}  # number -> open, closed or merged (default open)
+        self.feedback: list[Feedback] = []  # review feedback on every PR
+        self.feedback_since: list[datetime | None] = []
+        self.comments: list[tuple[int, str]] = []
+        self.fail_comment = False
+        self.pushed_branches: set[str] = set()  # what branch_exists reports for work branches
+        self.branches: set[str] | None = None  # other branches; None: every one exists
+        self.branches_down = False  # the Git host cannot be reached for branch lookups
+        self.branch_lookups = 0
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -174,8 +187,50 @@ class FakeGit:
             self.prs[pr.head] = (pr, f"https://github.com/{pr.repo}/pull/{len(self.prs) + 1}")
         return self.prs[pr.head][1]
 
+    async def pull_request_merged(self, repo: str, pr_url: str) -> bool:
+        self.merge_checks.append(pr_url)
+        return pr_url in self.merged
+
     async def delete_branch(self, repo: str, branch: str) -> bool:
         if self.existing_branches is not None and branch not in self.existing_branches:
             return False
         self.deleted_branches.append(branch)
         return True
+
+    def _pr(self, number: int) -> PullRequestSpec:
+        return next(spec for spec, url in self.prs.values() if url.endswith(f"/pull/{number}"))
+
+    async def pull_request(self, repo: str, number: int) -> PullRequestState:
+        spec = self._pr(number)
+        return PullRequestState(number=number, state=self.pr_states.get(number, "open"), head=spec.head,
+                                url=f"https://github.com/{repo}/pull/{number}")
+
+    async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
+        self.feedback_since.append(since)
+        return [f for f in self.feedback if since is None or f.at > since]
+
+    async def comment_on_pull_request(self, repo: str, number: int, body: str, marker: str) -> None:
+        from taskpod.git.base import GitHostError
+
+        if self.fail_comment:
+            raise GitHostError("could not comment on pull request #1 (HTTP 403)")
+        if not any(marker in b for n, b in self.comments if n == number):
+            self.comments.append((number, body))
+
+    async def branch_exists(self, repo: str, branch: str) -> bool:
+        from taskpod.git.base import GitHostError
+
+        if self.branches_down:
+            raise GitHostError("GET /repos/x/installation: ConnectError")
+        self.branch_lookups += 1
+        if branch in self.pushed_branches or branch.startswith("claude/"):
+            return branch in self.pushed_branches
+        return self.branches is None or branch in self.branches
+
+    async def list_branches(self, repo: str) -> list[str]:
+        from taskpod.git.base import GitHostError
+
+        if self.branches_down:
+            raise GitHostError("GET /repos/x/installation: ConnectError")
+        self.branch_lookups += 1
+        return sorted(self.branches if self.branches is not None else {"main"})

@@ -14,10 +14,8 @@
 UNATTENDED_PROMPT="This is an unattended run: no human can answer and AskUserQuestion is not \
 available. Wherever a skill says to ask the user, take its default option (for watching CI: \
 Skip). Wherever it says to stop and report, stop and report. Background commands are not \
-available: never end your turn to wait for something, run it in the foreground. There is no Docker; a throwaway \
-PostgreSQL 16 server with PostGIS runs on 127.0.0.1:5432 (user taskpod, no password, URL in \
-\$TASKPOD_POSTGRES_URL). For browser tests, download the browser of the project's Playwright \
-version first, for example with playwright install chromium, without --with-deps: the system \
+available: never end your turn to wait for something, run it in the foreground. \
+${SANDBOX_NOTE:-} For browser tests, download the browser of the project's Playwright version first, for example with playwright install chromium, without --with-deps: the system \
 libraries are installed."
 
 # bd_quiet <bd args...>: runs bd, keeps the last lines of its output (it prints progress bars).
@@ -29,19 +27,43 @@ bd_quiet() {
   return "$status"
 }
 
+# wave_beads <epic>: prints the epic and its children (title, status, blocking dependencies) as
+# TASKPOD_WAVEWORK lines for the task page's wave view (BUILD_SPEC 10.6). Best effort: never fails.
+wave_beads() {
+  local epic="$1" title
+  title="$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .title // empty' 2>/dev/null || true)"
+  jq -cn --arg id "$epic" --arg t "$title" '{k: "epic", id: $id, title: $t[:160]}' | sed 's/^/TASKPOD_WAVEWORK /' || true
+  { bd list --parent "$epic" --all --brief --limit 0 --json 2>/dev/null || true; } \
+    | jq -c 'if type == "array" then .[] else empty end
+             | {k: "bead", id, title: ((.title // "") | .[:160]), status,
+                deps: [.dependencies[]? | select(.type == "blocks") | .depends_on_id]}' 2>/dev/null \
+    | sed 's/^/TASKPOD_WAVEWORK /' || true
+}
+
 run_wavework() {
   local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
 
-  # 1. Bare copy of the base branch as origin, and the working clone from it.
-  step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
-  log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH}) for wavework"
-  if ! retry clone_into "$origin" --bare --single-branch --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
-    finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
+  # 1. Bare copy of the base branch as origin, and the working clone from it. When the attempt
+  #    continues earlier work (START_BRANCH, entrypoint.sh), the local origin's base branch is that
+  #    branch: wavework then builds and pushes on top of it.
+  step clone "Clone ${TASKPOD_REPO} (${START_BRANCH})"
+  log "cloning ${TASKPOD_REPO} (${START_BRANCH}) for wavework"
+  if ! retry clone_into "$origin" --bare --single-branch --branch "$START_BRANCH" "$REMOTE_URL"; then
+    finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${START_BRANCH} failed"
+  fi
+  if [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ]; then
+    git -C "$origin" update-ref "refs/heads/${TASKPOD_BASE_BRANCH}" "refs/heads/${START_BRANCH}"
+    git -C "$origin" symbolic-ref HEAD "refs/heads/${TASKPOD_BASE_BRANCH}"
   fi
   git clone --quiet --branch "$TASKPOD_BASE_BRANCH" "file://$origin" "$REPO_DIR" 2>&1 \
     || finish clone_failed "" "local clone failed"
   cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
   base_sha="$(git rev-parse HEAD)"
+  # Both read by save_partial in entrypoint.sh, which sources this file.
+  # shellcheck disable=SC2034
+  BASE_SHA="$base_sha"
+  # shellcheck disable=SC2034
+  WAVEWORK_ORIGIN="$origin"  # save_partial also keeps waves already pushed there
 
   # 2. Preconditions, before any model call. Taskpod never runs `wavework init`.
   if [ ! -f .claude/wavework.json ] || [ ! -f .beads/config.yaml ]; then
@@ -112,19 +134,28 @@ answer instead of an option."
   # 4. next-task: implement the epic and push it to the local origin.
   step implement "Implement ${epic} with next-task (${orch_model})"
   log "running next-task ${epic} (model ${orch_model})"
+  SAVE_ENABLED=1
+  wave_beads "$epic"
+  export TASKPOD_WAVE_EPIC="$epic"  # condense.jq then adds the wave progress lines (waves.jq)
   run_claude "$WORKDIR/next-task.jsonl" "/next-task ${epic}" \
     --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
+  unset TASKPOD_WAVE_EPIC
+  wave_beads "$epic"
   classify "$WORKDIR/next-task.jsonl"
-  [ "$CODE" = "ok" ] || finish "$CODE" "" "$SUMMARY"
+  # A failure keeps the waves already pushed to the local origin and the working tree (BUILD_SPEC 10.3).
+  [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
 
   # 5. What reached the local origin? Only commits on top of the base count.
   new_sha="$(git -C "$origin" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"
   if [ "$new_sha" = "$base_sha" ]; then
     if [ "$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .status' 2>/dev/null)" = "closed" ]; then
       finish no_changes "" "$SUMMARY"
+    else
+      fail_with_partial error "next-task stopped before pushing. ${SUMMARY}"
     fi
-    finish error "" "next-task stopped before pushing. ${SUMMARY}"
   fi
+  # shellcheck disable=SC2034  # read by save_partial in entrypoint.sh
+  SAVE_ENABLED=""
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
     finish error "" "the base branch was rewritten during the run"
   fi

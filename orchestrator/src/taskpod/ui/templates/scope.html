@@ -15,6 +15,8 @@
       <li class="msg user"><span class="sr-only">You:</span>{{ msg.text }}</li>
       {% elif msg.role == "error" %}
       <li class="msg error-msg" role="alert">{{ msg.text }}</li>
+      {% elif msg.role == "restart" %}
+      <li class="msg notice-msg" role="status">{{ msg.text }}</li>
       {% else %}
       <li class="msg agent">
         <span class="sr-only">Agent:</span>
@@ -83,8 +85,23 @@
       {% if scope.task_id %}
       <a class="button" href="/tasks/{{ scope.task_id }}">Open the task</a>
       {% elif draft.task_text and not busy %}
+      {% if task_error %}
+      <div class="error" role="alert" id="task-error">
+        <p>{{ task_error }}</p>
+        {% if suggestion %}
+        <form method="post" action="/scope/{{ scope.id }}/task" class="inline">
+          {% for k, v in (task_form or {}).items() if k not in ("csrf_token", "base_branch_fix") %}
+          <input type="hidden" name="{{ k }}" value="{{ v }}">
+          {% endfor %}
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" name="base_branch_fix" value="{{ suggestion }}" id="use-branch">Create the task on <code>{{ suggestion }}</code></button>
+        </form>
+        {% endif %}
+      </div>
+      {% endif %}
       <form method="post" action="/scope/{{ scope.id }}/task" class="inline">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% include "_start_after.html" %}
         <button type="submit" id="create-task">Create task</button>
         <button type="submit" name="hold" value="1" class="secondary">Save for later</button>
       </form>
@@ -94,6 +111,7 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <label>Title <input name="title" value="{{ draft.title }}" maxlength="300" required></label>
           <label>Task text <textarea name="prompt" rows="12" required>{{ draft.task_text }}</textarea></label>
+          {% with show_overlaps=false %}{% include "_start_after.html" %}{% endwith %}
           <button type="submit">Create task from this text</button>
           <button type="submit" name="hold" value="1" class="secondary">Save for later</button>
         </form>

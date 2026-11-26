@@ -100,6 +100,9 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
 | `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
+| `sandbox.env`, `sandbox.repoEnv` | `{}` | Extra environment variables for task pods, for all repositories or per `"owner/name"` (wins over `env`). Not secret. Taskpod's own names (`TASKPOD_*`, `ANTHROPIC_*`, `CLAUDE_CODE_*`, proxy variables, `HOME`, `PATH`) are rejected. See [Tests with a database](#tests-with-a-database) |
+| `sandbox.planLimitMaxResumes` | `6` | How often a task that hit the Claude plan limit resumes on its own after the reset; `0` fails it at once |
+| `sandbox.planLimitRetrySeconds` | `3600` | Wait before resuming when Claude Code reports no reset time |
 | `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries. Newer Playwright versions (seen with 1.58 and 1.65) get Chromium through a redirect to `storage.googleapis.com`; that host is shared by all Google Cloud Storage buckets, so it is not on by default |
 | `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
 | `postgres.appArmorProfile` | `""` | AppArmor profile type of the bundled Postgres. Set `Unconfined` (Kubernetes 1.30+) if the node log shows AppArmor denying `signal` for `postgres`: it then hangs in recovery |
@@ -117,9 +120,54 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    text.
 4. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
    was produced by an automated Claude Code session and needs human review.
+5. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
+   HH:MM UTC") and runs again by itself after the reset. Your other queued tasks wait for the reset
+   too. **Start now** runs it earlier, **Cancel task** drops it.
 
 The same functions are available as a JSON API (`/api/...`, session cookie plus `X-CSRF-Token`
 header). See [BUILD_SPEC.md](BUILD_SPEC.md) §8.
+
+### Tests with a database
+
+Sandboxes have no Docker, so Testcontainers and `docker compose` cannot start a database there.
+Instead the runner image starts a throwaway PostgreSQL 16 with PostGIS in every task pod (not for
+scoping chats), on `127.0.0.1:5432` only, and sets:
+
+| Variable | Value |
+| --- | --- |
+| `TASKPOD_POSTGRES_URL` | `postgresql://taskpod@127.0.0.1:5432/postgres` |
+| `TASKPOD_POSTGRES_JDBC_URL` | `jdbc:postgresql://127.0.0.1:5432/postgres?user=taskpod` |
+| `DATABASE_URL` | same as `TASKPOD_POSTGRES_URL`, unless `sandbox.env` / `sandbox.repoEnv` set it |
+| `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` | `127.0.0.1`, `5432`, `taskpod`, `postgres` (same rule) |
+
+User `taskpod` is a superuser with trust authentication: no password is needed, and any password is
+accepted. Tests may create and drop databases. The data lives in the pod's `/work` and counts
+against its ephemeral-storage limit (10Gi by default); the server runs with test settings (no
+fsync, small WAL, at most 2 GB of temporary files per query), see [DECISIONS.md](DECISIONS.md). The
+agent is told all of this, and not to try Docker.
+
+Testcontainers itself has no setting to use an existing database instead of a container (checked
+for Java and Python), so **the project's test setup has to choose**. Taskpod does not change it.
+Typical switches, keyed on `TASKPOD_POSTGRES_URL` (or a variable you set with `sandbox.repoEnv`):
+
+- **Spring Boot with `@ServiceConnection`**: the container's connection details win over
+  `spring.datasource.*`, so the container bean must not exist in the sandbox, e.g. mark the
+  container `@Bean` with `@Profile("!taskpod")`, and add `application-taskpod.properties` with
+  `spring.datasource.url=${TASKPOD_POSTGRES_JDBC_URL}` and `spring.datasource.username=taskpod`.
+  Then set `sandbox.repoEnv: {"owner/name": {SPRING_PROFILES_ACTIVE: taskpod}}`.
+  Tests that create a `PostgreSQLContainer` directly need the same kind of branch.
+- **JUnit 5**: `@Testcontainers(disabledWithoutDocker = true)` skips (instead of failing) tests that
+  really need Docker, e.g. tests of Docker integrations.
+- **Python (pytest)**: in the fixture that starts `PostgresContainer`, yield
+  `os.environ["TASKPOD_POSTGRES_URL"]` (adapted to the driver, e.g. `postgresql+asyncpg://...`) when
+  it is set, and create a fresh database per session. pytest-postgresql's `postgresql_noproc`
+  fixture does the same for an existing server.
+- **Anything reading `DATABASE_URL`** works as is.
+
+For a Java build, the image needs a JDK and Maven or Gradle (a custom image), and
+`repo.maven.apache.org` (or your repository) in `egress.extraHosts`. Maven and Gradle ignore
+`HTTPS_PROXY`, so the runner writes the egress proxy into `~/.m2/settings.xml` and
+`~/.gradle/gradle.properties` when the image has none.
 
 ## Security
 

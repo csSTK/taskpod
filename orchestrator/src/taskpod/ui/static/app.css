@@ -159,8 +159,9 @@ button.step-head:not(:disabled) .chevron::before { content: ""; display: block; 
 .attempts .icon-done { color: var(--ok); } .attempts .icon-failed { color: var(--error); } .attempts .icon-running { color: var(--running); }
 .attempts .icon-needs_input { color: var(--warn); } .attempts .icon-cancelled { color: var(--idle); }
 .steps-foot { margin: 0; padding: 12px 20px; font-size: 13px; }
-.prompt > summary { cursor: pointer; font-weight: 600; }
-.prompt[open] > summary { margin-bottom: 12px; }
+.prompt > summary, .revise > summary { cursor: pointer; font-weight: 600; }
+.prompt[open] > summary, .revise[open] > summary { margin-bottom: 12px; }
+.revise textarea { width: 100%; margin: 4px 0 12px; }
 
 /* Planning questions (BUILD_SPEC 10.5): option cards, one question at a time with JS. */
 
@@ -210,6 +211,7 @@ textarea.prose { font-family: inherit; font-size: 15px; }
 .msg { line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg.user { align-self: flex-end; max-width: 78%; padding: 10px 14px; border-radius: 14px 14px 4px 14px; background: var(--text); color: var(--bg-card); }
 .msg.agent { max-width: 90%; display: flex; flex-direction: column; gap: 10px; }
+.msg.notice-msg { padding: 8px 14px; border-radius: 10px; border: 1px dashed var(--line-strong); color: var(--muted); font-size: .92em; }
 .msg.error-msg { padding: 10px 14px; border-radius: 10px; background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--text); }
 .tools { font-size: 13px; color: var(--muted); white-space: normal; }
 .tools summary { cursor: pointer; }
@@ -240,3 +242,47 @@ button.choice.rec-choice { border: 2px solid var(--accent); }
 .readiness.ready { color: var(--ok); } .readiness.not-ready { color: var(--warn); }
 .edit-draft { width: 100%; } .edit-draft summary { cursor: pointer; color: var(--accent); }
 .edit-draft form { margin-top: 10px; }
+.overlap ul, #overlaps ul { margin: 6px 0 0; padding-left: 18px; } .overlap li, #overlaps li { margin: 4px 0; }
+.overlap[hidden] { display: none; }
+button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
+
+/* Time and usage (task page, admin) */
+.usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px 20px; margin: 0 0 16px; }
+.usage-totals dt { color: var(--muted); font-size: 13px; } .usage-totals dd { margin: 2px 0 0; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.table-scroll { overflow-x: auto; }
+.usage-table td, #usage-summary td { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-table .end-max_turns, .usage-table .end-timeout, .usage-table .end-plan_limit { color: var(--warn); font-weight: 600; }
+.usage-table .end-error, .usage-table .end-pod_error { color: var(--error); }
+.hints { margin: 12px 0; padding-left: 20px; color: var(--warn); }
+
+/* Wave view of a wavework run (BUILD_SPEC 10.6) */
+.waves-card { background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; margin-bottom: 20px; }
+.waves-card[hidden] { display: none; }
+.waves-summary { font-weight: 600; font-variant-numeric: tabular-nums; }
+.waves-meter { display: block; width: 100%; height: 4px; border: 0; appearance: none; background: var(--line); }
+.waves-meter::-webkit-progress-bar { background: var(--line); }
+.waves-meter::-webkit-progress-value { background: var(--ok); }
+.waves-meter::-moz-progress-bar { background: var(--ok); }
+.wave-list { list-style: none; margin: 0; padding: 0; }
+.wave-list > li { border-bottom: 1px solid var(--line); }
+.wave-list > li:last-child { border-bottom: 0; }
+.wave-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: 46px; padding: 6px 20px; cursor: pointer; list-style: none; }
+.wave-head::-webkit-details-marker { display: none; }
+.wave-head::before { content: ""; width: 6px; height: 6px; margin: 0 2px 0 3px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(-45deg); transition: transform .15s; }
+.wave[open] > .wave-head::before { transform: rotate(45deg); }
+.wave-head:hover { background: var(--bg-hover); }
+.wave-name { font-weight: 600; }
+.wave[data-status="running"] .wave-name { color: var(--running); }
+.wave.future .wave-name { color: var(--muted); }
+.wave-head .step-time { margin-left: auto; }
+.bead-list { list-style: none; margin: 0; padding: 0 20px 10px 46px; }
+.bead { padding: 6px 0; border-top: 1px solid var(--line); }
+.bead-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.bead-name { flex: 1; min-width: 200px; overflow-wrap: anywhere; }
+.bead-name a { font-family: var(--mono); font-size: 13px; }
+.bead-state { font-size: 13px; }
+.agent-list { list-style: none; margin: 2px 0 0 26px; padding: 0; font-size: 13px; display: flex; flex-wrap: wrap; gap: 2px 18px; }
+.agent-list.wide { margin: 0; padding: 0 20px 10px 46px; flex-direction: column; }
+.agent-list li { display: inline-flex; align-items: center; gap: 6px; }
+.wave-note { padding: 10px 20px; font-size: 13px; }
+.ln.hl { background: color-mix(in srgb, var(--log-blue) 22%, transparent); }
