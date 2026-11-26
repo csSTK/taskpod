@@ -72,6 +72,9 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
     assert git(*gd, "rev-parse", "claude/task-11111111") == result["commit"]
     assert git(*gd, "log", "-1", "--format=%s", "claude/task-11111111") == "Add discount (e2e-x1.1)"
     assert "Epic e2e-x1 is done" in result["summary"]
+    # Usage adds up both sessions (text-to-task and next-task); the fake results carry no figures.
+    assert {k: result["usage"][k] for k in ("sessions", "turns", "peak_turns", "partial")} == {
+        "sessions": 2, "turns": 6, "peak_turns": 3, "partial": True}
 
     t2t, nt = claude_calls(sandbox)
     assert t2t[1].startswith("/text-to-task Add the line 'hello' to README.md")
@@ -122,7 +125,7 @@ def test_base_branch_must_match_wavework_config(sandbox):
 def test_questions_end_in_needs_input(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="questions")
-    assert result == {"result": "needs_input"}
+    assert result["result"] == "needs_input" and set(result) == {"result", "usage"}
     marker = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")]
     assert json.loads(marker[-1].removeprefix("TASKPOD_QUESTIONS ")) == ["Which PDF?", "Which date format?"]
     assert len(claude_calls(sandbox)) == 1  # next-task never ran
@@ -134,7 +137,7 @@ def test_questions_end_in_needs_input(sandbox):
 def test_questions_with_options_pass_through(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="options")
-    assert result == {"result": "needs_input"}
+    assert result["result"] == "needs_input" and set(result) == {"result", "usage"}
     line = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")][-1]
     questions = json.loads(line.removeprefix("TASKPOD_QUESTIONS "))
     assert questions[0]["id"] == "maps-app"
@@ -163,7 +166,7 @@ def test_empty_question_list_is_error(sandbox):
 def test_long_questions_arrive_complete_in_the_log(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="long")
-    assert result == {"result": "needs_input"}
+    assert result["result"] == "needs_input" and set(result) == {"result", "usage"}
     line = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_QUESTIONS ")][-1]
     assert len(line.encode()) > 4096
     assert len(json.loads(line.removeprefix("TASKPOD_QUESTIONS "))) == 60

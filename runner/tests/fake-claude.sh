@@ -7,6 +7,7 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   edit)      echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
   commit)    echo "hello" >> README.md; git add -A; git commit -qm "agent commit"; cat /fixtures/ok.jsonl ;;
   noop)      cat /fixtures/ok.jsonl ;;
+  usage)     echo "hello" >> README.md; cat /fixtures/usage.from-source.jsonl ;;
   db)        psql -v ON_ERROR_STOP=1 -Atc "CREATE EXTENSION postgis" -c "SELECT postgis_lib_version()" \
                > /out/db 2>&1
              psql -Atc "SELECT name || '|' || current_setting(name) FROM pg_settings WHERE name IN

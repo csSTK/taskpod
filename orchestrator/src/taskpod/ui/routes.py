@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from taskpod import partial, revise
+from taskpod import partial, revise, usage
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.auth import local, sessions
@@ -32,6 +32,11 @@ def _resume_time(at: datetime) -> str:
 
 
 templates.env.filters["resume_time"] = _resume_time
+templates.env.filters["duration"] = usage.format_duration
+templates.env.filters["tokens"] = usage.format_tokens
+templates.env.filters["cost"] = usage.format_cost
+templates.env.globals["TRIGGERS"] = usage.TRIGGERS
+templates.env.globals["END_REASONS"] = usage.END_REASONS
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
                 "Install gVisor or Kata Containers for stronger isolation.")
 
@@ -163,6 +168,7 @@ async def tasks_page(request: Request, status: str = "all"):
         user = await page_user(request, s)
         tasks, filters = _filtered(await service.visible_tasks(s, user), status)
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
+                      task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                       repos=request.app.state.settings.allowed_repos,
                       candidates=await service.dependency_candidates(s, user))
 
@@ -222,6 +228,7 @@ async def task_page(request: Request, task_id: str):
                       revisable=task.user_id == user.id and service.can_revise(task),
                       revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
                       partial_work=partial.links(task, request.app.state.settings.git_host),
+                      usage=await usage.task_usage(s, task, repo.now()),
                       steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
@@ -417,8 +424,10 @@ async def token_delete(request: Request):
 async def admin_page(request: Request):
     async with _db(request) as s:
         user = await page_user(request, s, admin=True)
-        return render(request, "admin.html", user, users=await service.list_users(s),
-                      tasks=await service.visible_tasks(s, user, all_users=True),
+        tasks = await service.visible_tasks(s, user, all_users=True)
+        return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
+                      task_usage=await usage.list_figures(s, [t.id for t in tasks]),
+                      usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
                       preflight=await request.app.state.preflight_report())
 
 
@@ -436,8 +445,10 @@ async def admin_create_user(request: Request):
         except local.AccountError as exc:
             async with _db(request) as s2:
                 user = await page_user(request, s2, admin=True)
-                return render(request, "admin.html", user, users=await service.list_users(s2),
-                              tasks=await service.visible_tasks(s2, user, all_users=True),
+                tasks = await service.visible_tasks(s2, user, all_users=True)
+                return render(request, "admin.html", user, users=await service.list_users(s2), tasks=tasks,
+                              task_usage=await usage.list_figures(s2, [t.id for t in tasks]),
+                              usage_summary=await usage.summary(s2, repo.now(), request.app.state.settings),
                               preflight=await request.app.state.preflight_report(), error=str(exc), status=422)
     return back("/admin")
 

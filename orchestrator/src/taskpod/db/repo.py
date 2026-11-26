@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
+from taskpod import usage
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.questions import format_round
 from taskpod.redact import Redactor
@@ -64,6 +65,7 @@ async def create_task(
     )
     session.add(task)
     await session.flush()
+    await usage.open_attempt(session, task, "submitted", now())
     return task
 
 
@@ -129,6 +131,7 @@ async def answer_task(session: AsyncSession, task: Task, answers: str, redactor:
     task.job_name = None
     task.failure_reason = None
     task.failure_detail = None
+    await usage.open_attempt(session, task, "answers", now())
     await add_event(session, task.id, "answers", answers, redactor)
 
 
@@ -148,6 +151,7 @@ async def rerun_task(session: AsyncSession, task: Task, *, keep_branch: bool = F
                   "started_at", "finished_at", "resume_at"):
         setattr(task, field, None)
     task.plan_limit_resumes = 0
+    await usage.open_attempt(session, task, "continue" if keep_branch else "run_again", now())
     how = f", continuing on the partial work on {task.work_branch}" if keep_branch else ""
     await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}{how}", Redactor())
 
@@ -162,6 +166,7 @@ async def resume_task(session: AsyncSession, task: Task, why: str) -> None:
     task.status = TaskStatus.QUEUED
     task.resume_at = None
     task.job_name = None
+    await usage.open_attempt(session, task, "plan_limit_resume", now())
     await add_event(session, task.id, "orchestrator", f"{why}, queued as attempt {task.attempt}", Redactor())
 
 
@@ -198,6 +203,7 @@ async def revise_task(session: AsyncSession, task: Task, section: str, stage: st
     for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
                   "finished_at"):
         setattr(task, field, None)
+    await usage.open_attempt(session, task, "revise", now())
     await add_event(session, task.id, stage, section, Redactor())
     await add_event(session, task.id, "orchestrator", f"revision queued as attempt {task.attempt}", Redactor())
 

@@ -93,6 +93,41 @@ def test_condense_produces_readable_lines():
     assert "claude: finished (success" in out
 
 
+def usage(lines: str) -> dict:
+    return json.loads(subprocess.run(["jq", "-nR", "-c", "-f", str(RUNNER / "usage.jq")], input=lines,
+                                     capture_output=True, text=True, check=True).stdout)
+
+
+def test_usage_from_the_result_event():
+    # modelUsage covers the main loop and sub-agents; the result's own `usage` (main loop only) is not used.
+    assert usage((FIXTURES / "usage.from-source.jsonl").read_text()) == {
+        "sessions": 1, "turns": 3, "peak_turns": 3, "input_tokens": 18, "output_tokens": 210,
+        "cache_read_tokens": 48000, "cache_creation_tokens": 6200, "cost_usd": 1.23456789,
+        "models": ["claude-opus-4-6", "claude-haiku-4-5"], "claude_ms": 93000}
+
+
+def test_usage_without_a_result_is_estimated_from_the_messages():
+    # A session stopped before its result: each message id counts once (the last copy), sub-agent
+    # calls add tokens but no turns, there is no cost.
+    lines = [line for line in (FIXTURES / "usage.from-source.jsonl").read_text().splitlines()
+             if '"type":"result"' not in line]
+    assert usage("\n".join(lines) + "\nnot json\n") == {
+        "sessions": 1, "turns": 2, "peak_turns": 2, "input_tokens": 18, "output_tokens": 210,
+        "cache_read_tokens": 48000, "cache_creation_tokens": 6200, "cost_usd": None,
+        "models": ["claude-haiku-4-5", "claude-opus-4-6"], "claude_ms": 0, "partial": True}
+
+
+def test_usage_of_a_real_capture_without_model_usage():
+    # The kept captures had their usage figures removed (DECISIONS.md); the turns and cost of the
+    # result event still count, the tokens come from the messages.
+    u = usage((FIXTURES / "ok.jsonl").read_text())
+    assert (u["turns"], u["cost_usd"], u["partial"]) == (2, 0.0025126700000000003, True)
+    assert u["output_tokens"] == 19 and u["models"] == ["claude-haiku-5-5"]
+    assert usage("") == {"sessions": 1, "turns": 0, "peak_turns": 0, "input_tokens": 0, "output_tokens": 0,
+                         "cache_read_tokens": 0, "cache_creation_tokens": 0, "cost_usd": None,
+                         "models": [], "claude_ms": 0, "partial": True}
+
+
 # Entrypoint in the image
 
 def _docker_ok() -> bool:
@@ -196,6 +231,16 @@ def test_change_is_committed_and_pushed_to_work_branch_only(sandbox):
     # Step markers for the task page (BUILD_SPEC 10.6), in order
     steps = [line.split()[1] for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
     assert steps == ["clone", "claude", "push"]
+
+
+@needs_image
+def test_termination_message_carries_the_usage(sandbox):
+    proc, result = run_entrypoint(sandbox, "usage")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert result["usage"] == {
+        "sessions": 1, "turns": 3, "peak_turns": 3, "input_tokens": 18, "output_tokens": 210,
+        "cache_read_tokens": 48000, "cache_creation_tokens": 6200, "cost_usd": 1.2346,
+        "models": ["claude-haiku-4-5", "claude-opus-4-6"], "claude_ms": 93000}
 
 
 @needs_image
@@ -351,6 +396,7 @@ def test_max_turns_pushes_partial_work_to_the_work_branch(sandbox):
     assert "half" in remote_git(sandbox, "show", f"{WORK}:README.md")
     assert remote_git(sandbox, "log", "-1", "--format=%s", "main") == "init"  # base branch untouched
     assert f"partial work pushed to {WORK}" in proc.stdout
+    assert result["usage"]["turns"] == 2 and result["usage"]["partial"] is True
 
 
 @needs_image
@@ -387,6 +433,8 @@ def test_sigterm_saves_partial_work_within_the_grace_period(sandbox):
     assert remote_git(sandbox, "rev-parse", WORK) == result["commit"]
     assert "half done" in remote_git(sandbox, "show", f"{WORK}:README.md")
     assert "(stopped)" in remote_git(sandbox, "log", "-1", "--format=%B", WORK)
+    # The session in progress had no result yet: its figures are estimated.
+    assert result["usage"]["sessions"] == 1 and result["usage"]["partial"] is True
 
 
 @needs_image

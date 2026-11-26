@@ -239,6 +239,30 @@ Append-only log lines for the live log view.
 | `stage` | text |
 | `line` | text |
 
+### `task_attempts`
+
+One row per attempt of a task (section 9: submitted, answers, run again or continue, revise, plan limit resume), for the time and usage figures on the task page (section 15) and the metrics (section 17).
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | bigserial, pk | |
+| `task_id` | uuid, fk tasks | unique with `attempt`; deleted with the task |
+| `attempt` | int | `tasks.attempt` of this run |
+| `trigger` | text | Why it started: `submitted`, `answers`, `run_again`, `continue`, `revise`, `plan_limit_resume` (`unknown` for attempts from before this table) |
+| `queued_at` | timestamptz, null | When it was queued (a held or dependent task: when it was released or started) |
+| `started_at` | timestamptz, null | When it got a slot (`queued` -> `starting`) |
+| `pod_started_at` | timestamptz, null | When the runner container started |
+| `ended_at` | timestamptz, null | When the runner container ended, or the attempt was otherwise ended (cancel, Job failure) |
+| `end_reason` | text, null | The runner's result code (section 10.3), or `timeout`, `pod_error`, `cancelled`, a `failure_reason` when there was no result |
+| `max_turns` | int, null | `TASKPOD_MAX_TURNS` the attempt ran with (per Claude Code session) |
+| `sessions`, `turns`, `peak_turns` | int, null | Claude Code sessions, their turns summed, and the most turns of one session |
+| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` | bigint, null | Summed over the sessions, sub-agents included |
+| `cost_usd` | float, null | Claude Code's API-equivalent cost estimate (`total_cost_usd`). Not a bill: subscriptions are not charged per token |
+| `models` | text, null | Comma-separated model ids |
+| `usage_partial` | bool | The runner estimated the figures (a session ended without its result event) |
+
+The usage columns are null when the pod ended without a result (unknown, not zero).
+
 Tokens never appear in any table. Every line written to `task_events` passes through a redaction filter that masks the user's token, the Git token and anything matching `sk-ant-[A-Za-z0-9_-]+`.
 
 ---
@@ -431,6 +455,8 @@ Termination message format:
 
 A `plan_limit` result adds `"resets_at": <unix seconds>` when Claude Code's output says when the limit resets (`resetsAt` of the rejected `rate_limit_event`); without it the orchestrator uses its retry delay (section 9).
 
+Once a Claude Code session ran, the message adds `usage`, the figures of all sessions of the attempt (wavework: text-to-task and next-task; sub-agents are part of their session): `{"sessions", "turns", "peak_turns", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "cost_usd", "models", "claude_ms"}`, plus `"partial": true` when they are estimated. They come from each session's final `result` event (`num_turns`, `duration_ms`, `total_cost_usd`, and `modelUsage` per model). A session without one (time limit, SIGTERM) is estimated from its assistant messages, each message id once, without a cost. `models` holds at most 4 ids, so the object stays at a few hundred bytes; the summary is shortened to fit the 4096-byte limit as before.
+
 `result` is one of `ok`, `no_changes`, `needs_input`, `pipeline_not_installed`, `clone_failed`, `token_rejected`, `plan_limit`, `max_turns`, `timeout`, `push_failed`, `error`. A failed run that pushed partial work adds `"partial_branch": "<TASKPOD_WORK_BRANCH>"` and sets `commit` to the pushed commit. The entrypoint maps Claude Code's exit state and final JSON event to these codes. The mapping for `token_rejected` and `plan_limit` depends on the CLI's actual error output and must be confirmed with a real run during M1.
 
 Additional entrypoint rules:
@@ -572,9 +598,9 @@ Server-rendered. Pages:
 1. **Login.**
 2. **Usage notice** (first login only): the text from section 2 and a confirm button.
 3. **Tasks**: form (repo dropdown from allowed repos, title, ticket key, prompt text area, "Start after" one of the user's tasks once its PR is opened or merged) and a table of the user's tasks with status and PR link; a task that waits for another shows "waits for #<short id>". When the user has unfinished tasks on the chosen repository and base branch, the form warns and offers "Start after this" for each with one click. It does not block submitting.
-4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button. The task it waits for (and whether that one failed), the tasks waiting for it, and for a `queued` or `waiting` task without a dependency the overlap warning with "Start after" buttons. For the submitter of a finished task with a PR: **Revise from review**, with an optional text box for extra instructions (section 9). The prompt section shows the latest revision request. For a failed, cancelled or paused task with partial work: links to the work branch and its comparison with the base; for a failed or cancelled one "Continue" (default) and "Start fresh" instead of "Run again".
+4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button. A **Time and usage** card: totals (run time, queue wait, turns, tokens, API-equivalent cost) and one row per attempt (why it started, queue wait, run time, turns of `max_turns`, tokens, cost, why it ended; "unknown" when the pod ended without figures, `*` when estimated). The cost is labelled as Claude Code's API-equivalent estimate, not a bill. `GET /api/tasks/{id}` carries the same as `usage: {totals, attempts}`; `GET /api/tasks` carries `usage.totals`, and the task list shows run time and turns per task. The task it waits for (and whether that one failed), the tasks waiting for it, and for a `queued` or `waiting` task without a dependency the overlap warning with "Start after" buttons. For the submitter of a finished task with a PR: **Revise from review**, with an optional text box for extra instructions (section 9). The prompt section shows the latest revision request. For a failed, cancelled or paused task with partial work: links to the work branch and its comparison with the base; for a failed or cancelled one "Continue" (default) and "Start fresh" instead of "Run again".
 5. **My token**: save or replace token, expiry date, delete. Short instructions: run `claude setup-token` on your own machine and paste the result.
-6. **Admin**: users, all tasks, preflight report.
+6. **Admin**: users, all tasks, preflight report, and a summary of the runs (attempts that got a sandbox) of the last 30 days per pipeline: tasks, runs, median and p90 run time and turns, the share that hit `max_turns` and the time limit, the total API-equivalent cost, and tuning hints (a limit hit by at least 10% of the runs, or a limit that 90% of at least 10 runs stayed under by half).
 
 There is no control to choose another user for a task.
 
@@ -673,7 +699,7 @@ A failed check stops the install with a readable message naming the check and th
 
 - Orchestrator logs structured JSON to stdout.
 - Pod logs are streamed into `task_events` after redaction.
-- `/metrics` in Prometheus format: tasks by status, task duration histogram, queue length, failures by reason.
+- `/metrics` in Prometheus format: tasks by status, task duration histogram, queue length, failures by reason. Per attempt (`task_attempts`): histograms `taskpod_attempt_duration_seconds` and `taskpod_attempt_turns` (labels `pipeline`, `end_reason`), counters `taskpod_attempt_api_equivalent_cost_usd` and `taskpod_attempt_tokens` (`kind`), all recorded when an attempt ends, and the gauge `taskpod_attempts_last_30d` (`pipeline`, `end_reason`) from Postgres at scrape time.
 - Audit lines (who submitted what, token saved or deleted, admin actions) go to the same log with `audit=true`.
 
 ---

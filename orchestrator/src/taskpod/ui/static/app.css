@@ -244,3 +244,12 @@ button.choice.rec-choice { border: 2px solid var(--accent); }
 .overlap ul, #overlaps ul { margin: 6px 0 0; padding-left: 18px; } .overlap li, #overlaps li { margin: 4px 0; }
 .overlap[hidden] { display: none; }
 button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
+
+/* Time and usage (task page, admin) */
+.usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px 20px; margin: 0 0 16px; }
+.usage-totals dt { color: var(--muted); font-size: 13px; } .usage-totals dd { margin: 2px 0 0; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.table-scroll { overflow-x: auto; }
+.usage-table td, #usage-summary td { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-table .end-max_turns, .usage-table .end-timeout, .usage-table .end-plan_limit { color: var(--warn); font-weight: 600; }
+.usage-table .end-error, .usage-table .end-pod_error { color: var(--error); }
+.hints { margin: 12px 0; padding-left: 20px; color: var(--warn); }

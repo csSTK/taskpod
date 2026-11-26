@@ -24,6 +24,8 @@ class PodState:
     termination_message: str | None = None
     terminated_reason: str | None = None  # e.g. "Error", "OOMKilled"
     waiting_reason: str | None = None  # e.g. "ImagePullBackOff", "CreateContainerConfigError"
+    started_at: datetime | None = None  # when the runner container started
+    finished_at: datetime | None = None  # when it terminated
 
 
 @dataclass(frozen=True)
@@ -57,9 +59,11 @@ def pod_state_from(obj, container: str) -> PodState:
             return PodState(
                 name=obj.metadata.name, phase=status.phase, started=True, terminated=True,
                 exit_code=t.exit_code, termination_message=t.message, terminated_reason=t.reason,
+                started_at=t.started_at, finished_at=t.finished_at,
             )
         if state and state.running:
-            return PodState(name=obj.metadata.name, phase=status.phase, started=True)
+            return PodState(name=obj.metadata.name, phase=status.phase, started=True,
+                            started_at=state.running.started_at)
         if state and state.waiting:
             return PodState(name=obj.metadata.name, phase=status.phase, waiting_reason=state.waiting.reason)
     return PodState(name=obj.metadata.name, phase=status.phase or "Pending")
