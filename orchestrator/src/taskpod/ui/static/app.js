@@ -111,6 +111,11 @@
       addLine(current(attempt), e, "Your answers were sent; the task runs again.");
       return;
     }
+    if (e.stage === "revision") {
+      // A revision request comes after a finished attempt; the next attempt carries it out.
+      addLine(current(attempt), e, "Revision requested from the pull request's review; the task runs again.");
+      return;
+    }
     const marker = /^TASKPOD_STEP (\S+) ?(.*)$/.exec(e.line);
     if (marker) {
       const prev = current(attempt);

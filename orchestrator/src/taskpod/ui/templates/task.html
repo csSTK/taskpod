@@ -40,6 +40,18 @@
   {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
   {% if task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
   {% if task.summary %}<section class="card"><h2>Summary</h2><div class="summary">{{ task.summary }}</div></section>{% endif %}
+  {% if revisable %}
+  <details class="card revise" id="revise">
+    <summary>Revise from review</summary>
+    <form method="post" action="/tasks/{{ task.id }}/revise">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <p class="muted">Runs the task again on <code>{{ task.work_branch }}</code> with the review comments of the pull request{% if task.revised_at %} written since the last revision{% endif %}, pushes new commits to the same pull request and comments there.</p>
+      <label>Extra instructions <span class="muted">(optional)</span>
+        <textarea name="instructions" rows="4" maxlength="20000"></textarea></label>
+      <button type="submit" id="revise-submit">Revise</button>
+    </form>
+  </details>
+  {% endif %}
 {% if questions %}
 <section class="card questions" aria-labelledby="questions-title">
   <h2 id="questions-title">Planning needs {{ questions|length }} decision{{ "s" if questions|length != 1 }}</h2>
@@ -120,6 +132,8 @@
   <details class="card prompt" id="prompt">
     <summary>Prompt</summary>
     <pre class="summary">{{ task.prompt }}</pre>
+    {% if revision %}<h3>Latest revision request</h3>
+    <pre class="summary">{{ revision }}</pre>{% endif %}
   </details>
 </main>
 {% for kind in ("done", "failed", "running", "queued", "needs_input", "cancelled", "skipped") %}

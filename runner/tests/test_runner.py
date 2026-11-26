@@ -353,3 +353,46 @@ def test_only_one_credential_may_be_set(sandbox):
     _, result = run_entrypoint(sandbox, "edit", extra_env={
         "TASKPOD_MODEL_AUTH": "api_key", "ANTHROPIC_API_KEY": "sk-ant-api03-test"})
     assert result["result"] == "error" and "CLAUDE_CODE_OAUTH_TOKEN" in result["summary"]
+
+
+# Continuing earlier work (TASKPOD_CONTINUE_BRANCH): a revision continues its pull request's branch.
+
+def push_earlier_work(sandbox: Path, branch: str = "claude/task-11111111") -> str:
+    """Put an earlier attempt's commit on `branch` in the remote, as an open PR's branch would be."""
+    work = sandbox / "seed-earlier"
+    git("clone", "-q", str(sandbox / "remote" / "repo.git"), str(work))
+    git("checkout", "-q", "-b", branch, cwd=work)
+    (work / "earlier.txt").write_text("earlier work\n")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=work)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "earlier attempt", cwd=work)
+    git("push", "-q", "origin", branch, cwd=work)
+    for p in (sandbox / "remote").rglob("*"):
+        p.chmod(0o777 if p.is_dir() else 0o666)
+    return git("rev-parse", "HEAD", cwd=work)
+
+
+@needs_image
+def test_continue_branch_adds_commits_on_top_of_it(sandbox):
+    earlier = push_earlier_work(sandbox)
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "[taskpod] cloning acme/shop (claude/task-11111111)" in proc.stdout
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    head = git(*gd, "rev-parse", "claude/task-11111111")
+    assert head == result["commit"] and git(*gd, "rev-parse", f"{head}^") == earlier  # a fast-forward
+    assert git(*gd, "show", f"{head}:earlier.txt") == "earlier work"
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "init"
+
+
+@needs_image
+def test_continue_branch_without_new_changes_is_no_changes(sandbox):
+    earlier = push_earlier_work(sandbox)
+    _, result = run_entrypoint(sandbox, "noop", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "no_changes"
+    assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-parse", "claude/task-11111111") == earlier
+
+
+@needs_image
+def test_missing_continue_branch_is_clone_failed(sandbox):
+    _, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/gone"})
+    assert result["result"] == "clone_failed" and "claude/gone" in result["summary"]

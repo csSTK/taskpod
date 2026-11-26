@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from test_runner import git, remote_branches, run_entrypoint
+from test_runner import git, push_earlier_work, remote_branches, run_entrypoint
 
 IMAGE = os.environ.get("TASKPOD_TEST_RUNNER_WAVEWORK_IMAGE", "taskpod-runner-wavework:dev")
 WAVEWORK_CONFIG = {"baseBranch": "main", "checks": [{"name": "app", "dir": ".", "whenPaths": ["."],
@@ -206,3 +206,17 @@ def test_bootstrap_failure(sandbox):
     _, result = run(sandbox, extra_env={"FAKE_BD_BOOTSTRAP": "fail"})
     assert result["result"] == "error"
     assert "bd bootstrap failed" in result["summary"]
+
+
+@needs_image
+def test_continue_branch_builds_on_it(sandbox):
+    install_wavework(sandbox)
+    earlier = push_earlier_work(sandbox)
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    main_before = git(*gd, "rev-parse", "main")
+    proc, result = run(sandbox, extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    head = git(*gd, "rev-parse", "claude/task-11111111")
+    assert head == result["commit"] and head != earlier
+    git(*gd, "merge-base", "--is-ancestor", earlier, head)  # raises unless a fast-forward
+    assert git(*gd, "rev-parse", "main") == main_before

@@ -212,11 +212,13 @@ Postgres. All timestamps are UTC.
 | `status` | text | see section 9 |
 | `failure_reason` | text, null | machine-readable code |
 | `failure_detail` | text, null | human-readable |
-| `attempt` | int | Starts at 1; incremented each time the task is requeued after `needs_input` |
+| `attempt` | int | Starts at 1; incremented each time the task is requeued (answers, run again, revise) |
 | `job_name` | text, null | Job of the current attempt |
 | `isolation` | text, null | `kata`, `gvisor`, `plain` |
 | `pr_url` | text, null | |
 | `commit_sha` | text, null | |
+| `continue_branch` | text, null | Branch the next attempt starts from instead of `base_branch`; a revision sets it to `work_branch` |
+| `revised_at` | timestamptz, null | When the submitter last asked for a revision; review feedback up to then was already sent |
 | `created_at`, `started_at`, `finished_at` | timestamptz | |
 
 ### `task_events`
@@ -254,6 +256,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/tasks/{id}/events` | Server-sent events stream of log lines |
 | `POST /api/tasks/{id}/start` | Queue a `waiting` task (submitter only) |
 | `POST /api/tasks/{id}/rerun` | Queue a `failed` or `cancelled` task without a PR again from scratch (submitter only): next attempt, new work branch `…-r<attempt>`, earlier answers kept |
+| `POST /api/tasks/{id}/revise` | Revise a finished task from its open PR's review (submitter only). Optional body `{"instructions": "..."}`. 409 `not_revisable`, `pr_merged`, `pr_closed`; 422 `nothing_to_revise` without new feedback or instructions (section 9) |
 | `POST /api/tasks/{id}/cancel` | Cancel a `waiting`, `queued`, `starting`, `running` or `needs_input` task |
 | `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": [{"id": "...", "choice": "<option label>", "note": "..."}]}`, one item per entry of the task's `question_items` (section 10.5), or plain text `{"answers": "..."}`. Requeues the task |
 | `GET /api/admin/preflight` | Latest preflight report (admin) |
@@ -324,6 +327,7 @@ Rules that belong to the lifecycle:
 - A `needs_input` task has no pod and does not count towards `TASKPOD_MAX_PARALLEL_PER_USER`. Active means `starting`, `running` or `pushing`.
 - Every round of questions and answers is appended to `task_events` (stages `questions` and `answers`). `tasks.questions` and `tasks.answers` hold the latest round only. On requeue, all earlier rounds are added to the prompt.
 - Git token refresh: GitHub App installation tokens expire after one hour and cannot be extended. While a task is `starting` or `running`, the loop mints a new token every 45 minutes and updates the per-task Secret (section 10.2).
+- **Revise.** The submitter of a task with a PR that is `done` (or whose last revision `failed` or was `cancelled`) can ask for a revision from the task page or `POST /api/tasks/{id}/revise`, with optional extra instructions. The orchestrator then reads the PR through the GitHub App: it refuses when the PR is merged or closed, or no longer has `work_branch` as its head. It collects the review summaries, review comments (marked as outdated when their line is no longer in the diff) and conversation comments written after `revised_at`, only from authors with write access (`OWNER`, `MEMBER`, `COLLABORATOR`) and without Taskpod's own comments. Without new feedback and without instructions it refuses. The revision request (feedback and instructions) is stored as a `revision` event; the task becomes the next attempt, `queued`, with `continue_branch` = `work_branch` and `revised_at` = now, and keeps `pr_url`. Its prompt is the task prompt with its clarifications, followed by the latest revision request. The runner continues the PR branch (section 10.3) and pushes new commits to it, which updates the PR. In `pushing`, a task that has a `pr_url` gets one PR comment with the run's summary instead of a new PR (section 10.4). There is no trigger from GitHub: the cluster may not be reachable by webhooks.
 - Work branches are unique per task (see `tasks.work_branch`), so a resubmitted ticket never collides with an earlier attempt. The cleanup CronJob deletes remote work branches of `failed` and `cancelled` tasks that have no PR after `TASKPOD_BRANCH_RETENTION_DAYS`. It only ever deletes branches recorded in `tasks`.
 
 The loop must be idempotent and safe to restart: all state lives in Postgres and Kubernetes, none in memory. Only one orchestrator replica runs the loop (use a Kubernetes Lease for leader election, or set replicas to 1 in v1 and document it).
@@ -364,7 +368,7 @@ Environment, from a per-task Secret with the same name as the Job that has an `o
 | `HTTPS_PROXY`, `HTTP_PROXY` | `TASKPOD_EGRESS_PROXY_URL` |
 | `NO_PROXY` | `localhost,127.0.0.1,::1` |
 
-Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`.
+Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_CONTINUE_BRANCH` (only when `tasks.continue_branch` is set), `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`.
 
 The prompt is mounted as a file at `/task/prompt.md` from the same Secret.
 
@@ -380,7 +384,7 @@ Hard rules:
 `entrypoint.sh` does, in order:
 
 1. Configure git identity and a credential helper that reads `/secrets/git/token` on every call (do not put the token into the clone URL or the git config).
-2. `git clone` the repo into `/work/repo`, check out `TASKPOD_BASE_BRANCH`, create `TASKPOD_WORK_BRANCH`.
+2. `git clone` the repo into `/work/repo`, check out `TASKPOD_BASE_BRANCH`, create `TASKPOD_WORK_BRANCH`. With `TASKPOD_CONTINUE_BRANCH` set, clone that branch instead and create `TASKPOD_WORK_BRANCH` from it, so the new commits go on top of the earlier work and the push is a fast-forward. `no_changes` then means no commits on top of it.
 3. Run Claude Code headless in `/work/repo` with the prompt from `/task/prompt.md`, streaming JSON output, with `TASKPOD_MAX_TURNS` and without interactive permission prompts.
 4. If there are no changes, exit with result `no_changes`.
 5. Commit all changes with message `<TASKPOD_TITLE>` and a trailer `Task: <task id>`, then push `TASKPOD_WORK_BRANCH`.
@@ -418,6 +422,8 @@ The orchestrator, not the pod, opens the PR with its own GitHub App token (`pull
 - Title: task title, prefixed with the ticket key when present.
 - Body: the runner's summary, the submitting user's name, the task id, and a line stating that the change was produced by an automated Claude Code session and needs human review.
 - Base: `base_branch`. Head: `work_branch`.
+
+A revision (section 9) opens no PR: its commits are pushed to the PR's branch already. The orchestrator adds one conversation comment to the PR with the attempt number, the submitting user's name, the new head commit, the runner's summary and the same automated-session line. The comment starts with a hidden marker naming the task and attempt, so a restart does not post it twice and it is never read back as review feedback. If the comment fails, the task fails with `pr_failed`; the commits stay on the PR.
 
 ### 10.5 Pipelines
 
@@ -473,7 +479,7 @@ Rules specific to this pipeline:
 The task page shows each attempt as a list of steps with their own status, duration and log, like a CI run. Logs start collapsed; the running step, and the step a run stopped at, are open.
 
 - The runner prints one line `TASKPOD_STEP <id> <title>` when a step starts. `plain`: `clone`, `claude`, `push`. `wavework`: `clone`, `beads`, `plan`, `implement`, `push`.
-- The worker adds `TASKPOD_STEP pr Open pull request` as an orchestrator event when the runner finished with `ok`.
+- The worker adds `TASKPOD_STEP pr Open pull request` (`Update pull request` for a revision) as an orchestrator event when the runner finished with `ok`.
 - These lines are stored as ordinary events. The page groups the event stream itself: `starting attempt N` opens an attempt with a `setup` step, each marker opens a step, and every other line belongs to the step before it. A `questions` event ends the attempt at its current step. The task's status decides how the latest step ends.
 - Steps not reached yet are listed from the pipeline's known steps, greyed out.
 - `GET /tasks/{id}/log.txt` returns the whole log as plain text, for download and for browsers without JavaScript.
@@ -538,7 +544,7 @@ Server-rendered. Pages:
 1. **Login.**
 2. **Usage notice** (first login only): the text from section 2 and a confirm button.
 3. **Tasks**: form (repo dropdown from allowed repos, title, ticket key, prompt text area) and a table of the user's tasks with status and PR link.
-4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button.
+4. **Task detail**: status, isolation mode, live log (SSE), summary, PR link, cancel button. For the submitter of a finished task with a PR: **Revise from review**, with an optional text box for extra instructions (section 9). The prompt section shows the latest revision request.
 5. **My token**: save or replace token, expiry date, delete. Short instructions: run `claude setup-token` on your own machine and paste the result.
 6. **Admin**: users, all tasks, preflight report.
 

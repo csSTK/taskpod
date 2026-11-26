@@ -115,6 +115,9 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
         "TASKPOD_GIT_AUTHOR_NAME": settings.git_author_name,
         "TASKPOD_GIT_AUTHOR_EMAIL": settings.git_author_email,
     }
+    continue_branch = getattr(task, "continue_branch", None)
+    if continue_branch:  # start from this branch instead of the base branch (a revision continues its PR)
+        plain["TASKPOD_CONTINUE_BRANCH"] = continue_branch
     env += [{"name": k, "value": v} for k, v in plain.items()]
 
     pod_spec: dict = {

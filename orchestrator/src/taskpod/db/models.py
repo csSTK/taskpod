@@ -85,6 +85,10 @@ class Task(Base):
     commit_sha: Mapped[str | None] = mapped_column(Text)
     summary: Mapped[str | None] = mapped_column(Text)
     branch_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Branch the next attempt starts from instead of base_branch (a revision continues its PR branch).
+    continue_branch: Mapped[str | None] = mapped_column(Text)
+    # When the submitter last asked for a revision: review feedback older than this was already sent.
+    revised_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

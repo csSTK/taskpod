@@ -203,6 +203,9 @@ run_scope() {
   finish ok "" "$SUMMARY"
 }
 
+# Where the work starts. Commits on top of it are pushed as TASKPOD_WORK_BRANCH, never force-pushed.
+START_BRANCH="${TASKPOD_CONTINUE_BRANCH:-$TASKPOD_BASE_BRANCH}"
+
 # Scoping is read-only and runs no tests, so it gets no database.
 [ "$PIPELINE" = scope ] || start_postgres
 
@@ -219,14 +222,15 @@ esac
 
 # ---- plain pipeline ----
 
-# 2. Clone and create the work branch.
-step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
-log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
-if ! retry clone_into "$REPO_DIR" --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
-  finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
+# 2. Clone and create the work branch: from the base branch, or from TASKPOD_CONTINUE_BRANCH
+#    when this attempt continues earlier work (a revision continues its pull request's branch).
+step clone "Clone ${TASKPOD_REPO} (${START_BRANCH})"
+log "cloning ${TASKPOD_REPO} (${START_BRANCH})"
+if ! retry clone_into "$REPO_DIR" --branch "$START_BRANCH" "$REMOTE_URL"; then
+  finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${START_BRANCH} failed"
 fi
 cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
-git checkout --quiet -b "$TASKPOD_WORK_BRANCH"
+git checkout --quiet -B "$TASKPOD_WORK_BRANCH"
 BASE_SHA="$(git rev-parse HEAD)"
 
 # 3. Run Claude Code headless. Fixed instructions wrap the task text.

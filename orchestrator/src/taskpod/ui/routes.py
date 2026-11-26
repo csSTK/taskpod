@@ -9,6 +9,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from taskpod import revise
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.auth import local, sessions
@@ -191,6 +192,8 @@ async def task_page(request: Request, task_id: str):
                       cancellable=task.status in service.CANCELLABLE,
                       startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
                       rerunnable=task.user_id == user.id and service.can_rerun(task),
+                      revisable=task.user_id == user.id and service.can_revise(task),
+                      revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
                       steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
@@ -228,6 +231,16 @@ async def task_rerun(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         await service.rerun_task(s, request.app.state.settings, user, task_id)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/revise")
+async def task_revise(request: Request, task_id: str):
+    form = await request.form()
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.revise_task(s, request.app.state.settings, request.app.state.git, user, task_id,
+                                  str(form.get("instructions", "")))
     return back(f"/tasks/{task_id}")
 
 

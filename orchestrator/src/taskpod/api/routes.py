@@ -49,6 +49,10 @@ class AnswerBody(Strict):
     answers: Annotated[str, Field(max_length=50_000)] | Annotated[list[AnswerItem], Field(max_length=20)]
 
 
+class ReviseBody(Strict):
+    instructions: str = Field(default="", max_length=20_000)
+
+
 class ScopeBody(Strict):
     repo: str = Field(max_length=200)
     message: str = Field(max_length=10_000)
@@ -201,6 +205,15 @@ async def rerun_task(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         return service.task_json(await service.rerun_task(s, request.app.state.settings, user, task_id))
+
+
+@router.post("/api/tasks/{task_id}/revise")
+async def revise_task(request: Request, task_id: str, body: ReviseBody | None = None):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.revise_task(
+            s, request.app.state.settings, request.app.state.git, user, task_id,
+            body.instructions if body else ""))
 
 
 @router.post("/api/tasks/{task_id}/answer")

@@ -159,8 +159,9 @@ button.step-head:not(:disabled) .chevron::before { content: ""; display: block; 
 .attempts .icon-done { color: var(--ok); } .attempts .icon-failed { color: var(--error); } .attempts .icon-running { color: var(--running); }
 .attempts .icon-needs_input { color: var(--warn); } .attempts .icon-cancelled { color: var(--idle); }
 .steps-foot { margin: 0; padding: 12px 20px; font-size: 13px; }
-.prompt > summary { cursor: pointer; font-weight: 600; }
-.prompt[open] > summary { margin-bottom: 12px; }
+.prompt > summary, .revise > summary { cursor: pointer; font-weight: 600; }
+.prompt[open] > summary, .revise[open] > summary { margin-bottom: 12px; }
+.revise textarea { width: 100%; margin: 4px 0 12px; }
 
 /* Planning questions (BUILD_SPEC 10.5): option cards, one question at a time with JS. */
 

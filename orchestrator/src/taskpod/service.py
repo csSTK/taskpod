@@ -15,10 +15,11 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskpod import questions, scope, vault
+from taskpod import questions, revise, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
+from taskpod.git.base import GitHostError, pr_number
 from taskpod.logs import audit
 from taskpod.redact import Redactor
 
@@ -90,6 +91,8 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
         "summary": task.summary,
         "pr_url": task.pr_url,
         "commit_sha": task.commit_sha,
+        "continue_branch": task.continue_branch,
+        "revised_at": task.revised_at.isoformat() if task.revised_at else None,
         "created_at": task.created_at.isoformat() if task.created_at else None,
         "started_at": task.started_at.isoformat() if task.started_at else None,
         "finished_at": task.finished_at.isoformat() if task.finished_at else None,
@@ -220,6 +223,41 @@ async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: s
         raise ServiceError(409, "not_rerunnable", "Only a failed or cancelled task without a pull request can run again.")
     await repo.rerun_task(s, task)
     audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt)
+    return task
+
+
+def can_revise(task: Task) -> bool:
+    """Finished with a PR: done, or an earlier revision that failed or was cancelled."""
+    return task.status in TaskStatus.TERMINAL and pr_number(task.pr_url) is not None
+
+
+async def revise_task(s: AsyncSession, settings: Settings, git, user: User, task_id: str,
+                      instructions: str = "") -> Task:
+    """Queues a done task again on its PR branch, with the PR's new review feedback (BUILD_SPEC 9)."""
+    task = await _own_task_to_run(s, settings, user, task_id)
+    if not can_revise(task):
+        raise ServiceError(409, "not_revisable", "Only a finished task with a pull request can be revised.")
+    number = pr_number(task.pr_url)
+    try:
+        pr = await git.pull_request(task.repo, number)
+        if pr.state != "open":
+            raise ServiceError(409, f"pr_{pr.state}", f"Pull request #{number} is {pr.state}; it cannot be revised.")
+        if pr.head != task.work_branch:
+            raise ServiceError(409, "pr_branch_changed",
+                               f"Pull request #{number} no longer uses the branch {task.work_branch}.")
+        feedback = await git.pull_request_feedback(task.repo, number, task.revised_at)
+    except GitHostError as exc:
+        raise ServiceError(502, "git_host_error", f"Could not read the pull request: {exc}") from None
+    instructions = (instructions or "").strip()
+    if len(instructions) > revise.MAX_INSTRUCTIONS_CHARS:
+        raise ServiceError(422, "invalid_revision", "The instructions are too long.")
+    if not feedback and not instructions:
+        raise ServiceError(422, "nothing_to_revise",
+                           "There is no new review feedback on the pull request. Add instructions for the revision.")
+    section = revise.revision_section(task, feedback, instructions, first=task.revised_at is None)
+    await repo.revise_task(s, task, section, revise.STAGE)
+    audit(log, "task_revised", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt,
+          feedback=len(feedback))
     return task
 
 
