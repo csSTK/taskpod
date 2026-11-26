@@ -114,7 +114,7 @@ run_claude() {
     < /dev/null > "$logfile" 2> "$logfile.stderr" &
   pid=$!
   CLAUDE_PID=$pid
-  tail -n +1 -f --pid="$pid" "$logfile" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" &
+  tail -n +1 -f --pid="$pid" "$logfile" | jq -R -r --unbuffered -L "$LIB_DIR" -f "$LIB_DIR/condense.jq" &
   follower=$!
 
   while kill -0 "$pid" 2>/dev/null; do

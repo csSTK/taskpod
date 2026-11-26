@@ -27,6 +27,19 @@ bd_quiet() {
   return "$status"
 }
 
+# wave_beads <epic>: prints the epic and its children (title, status, blocking dependencies) as
+# TASKPOD_WAVEWORK lines for the task page's wave view (BUILD_SPEC 10.6). Best effort: never fails.
+wave_beads() {
+  local epic="$1" title
+  title="$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .title // empty' 2>/dev/null || true)"
+  jq -cn --arg id "$epic" --arg t "$title" '{k: "epic", id: $id, title: $t[:160]}' | sed 's/^/TASKPOD_WAVEWORK /' || true
+  { bd list --parent "$epic" --all --brief --limit 0 --json 2>/dev/null || true; } \
+    | jq -c 'if type == "array" then .[] else empty end
+             | {k: "bead", id, title: ((.title // "") | .[:160]), status,
+                deps: [.dependencies[]? | select(.type == "blocks") | .depends_on_id]}' 2>/dev/null \
+    | sed 's/^/TASKPOD_WAVEWORK /' || true
+}
+
 run_wavework() {
   local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
 
@@ -122,8 +135,12 @@ answer instead of an option."
   step implement "Implement ${epic} with next-task (${orch_model})"
   log "running next-task ${epic} (model ${orch_model})"
   SAVE_ENABLED=1
+  wave_beads "$epic"
+  export TASKPOD_WAVE_EPIC="$epic"  # condense.jq then adds the wave progress lines (waves.jq)
   run_claude "$WORKDIR/next-task.jsonl" "/next-task ${epic}" \
     --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
+  unset TASKPOD_WAVE_EPIC
+  wave_beads "$epic"
   classify "$WORKDIR/next-task.jsonl"
   # A failure keeps the waves already pushed to the local origin and the working tree (BUILD_SPEC 10.3).
   [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"

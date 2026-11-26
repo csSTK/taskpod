@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from taskpod import partial, revise
+from taskpod import partial, revise, wavework
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.auth import local, sessions
@@ -32,6 +32,8 @@ def _resume_time(at: datetime) -> str:
 
 
 templates.env.filters["resume_time"] = _resume_time
+templates.env.filters["duration"] = wavework.duration
+templates.env.filters["wave_headline"] = wavework.headline
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
                 "Install gVisor or Kata Containers for stronger isolation.")
 
@@ -223,6 +225,7 @@ async def task_page(request: Request, task_id: str):
                       revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
                       partial_work=partial.links(task, request.app.state.settings.git_host),
                       steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
+                      waves=await wavework.load(s, task),
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
 

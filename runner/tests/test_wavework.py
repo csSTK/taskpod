@@ -101,6 +101,54 @@ def test_steps_are_announced_in_order(sandbox):
     assert "TASKPOD_STEP implement Implement e2e-x1 with next-task (opus)" in steps
 
 
+def wave_lines(proc) -> list[dict]:
+    return [json.loads(line.removeprefix("TASKPOD_WAVEWORK ")) for line in proc.stdout.splitlines()
+            if line.startswith("TASKPOD_WAVEWORK ")]
+
+
+@needs_image
+def test_wave_progress_lines(sandbox):
+    """next-task's sub-agents, commits and push become TASKPOD_WAVEWORK lines (BUILD_SPEC 10.6),
+    framed by the beads before and after the session."""
+    install_wavework(sandbox)
+    proc, result = run(sandbox, nt="waves")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    lines = wave_lines(proc)
+    kinds = [x["k"] for x in lines]
+    # The bead snapshot comes before the session's first line and again after it.
+    assert kinds[:4] == ["epic", "bead", "bead", "bead"]
+    assert kinds[-4:] == ["epic", "bead", "bead", "bead"]
+    assert lines[0] == {"k": "epic", "id": "e2e-x1", "title": "Discount epic"}
+    assert lines[3] == {"k": "bead", "id": "e2e-x1.3", "title": "Cart discount", "status": "open",
+                        "deps": ["e2e-x1.1", "e2e-x1.2"]}
+    assert {x["status"] for x in lines[-3:]} == {"closed"}
+
+    session = lines[4:-4]
+    agents = [x for x in session if x["k"] == "agent"]
+    assert [(a["id"], a["role"], a["bead"]) for a in agents] == [
+        ("toolu_a1", "implement", "e2e-x1.1"), ("toolu_a2", "implement", "e2e-x1.2"),
+        ("toolu_r1", "review", "e2e-x1.1"), ("toolu_r2", "review", "e2e-x1.2"),
+        ("toolu_a3", "implement", "e2e-x1.3"), ("toolu_g1", "other", None)]
+    assert agents[0]["type"] == "implementer-sonnet" and agents[0]["desc"] == "Implement e2e-x1.1"
+    ends = [(x["id"], x["status"]) for x in session if x["k"] == "agent_end"]
+    assert ("toolu_a3", "running") in ends and ("toolu_a3", "done") in ends  # background launch, then notification
+    assert {"k": "resume", "id": "toolu_m1", "agent": "a2222222222222222"} in session
+    # A sub-agent's own `git commit` is not counted; the orchestrator's are, with the child id.
+    assert [x["beads"] for x in session if x["k"] == "commit"] == [["e2e-x1.1"], ["e2e-x1.2"], ["e2e-x1.3"]]
+    assert {"k": "bead_status", "beads": ["e2e-x1.1", "e2e-x1.2", "e2e-x1.3"], "status": "closed"} in session
+    assert session[-1] == {"k": "push"}
+    # The readable log lines stay as they were.
+    assert "tool: Agent Implement e2e-x1.1" in proc.stdout
+
+
+@needs_image
+def test_text_to_task_writes_no_wave_lines(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="questions")
+    assert result == {"result": "needs_input"}
+    assert wave_lines(proc) == []
+
+
 @needs_image
 def test_missing_wavework_setup_fails_before_any_model_call(sandbox):
     proc, result = run(sandbox)
