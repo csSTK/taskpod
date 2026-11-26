@@ -25,5 +25,11 @@
          "queued": "queued", "waiting": "queued"}.get(status, "running"), size) }}
 {%- endmacro %}
 
+{# Status line of a task: STATUS_TEXT, or the plan limit pause (BUILD_SPEC 9). #}
+{% macro status_text(t) -%}
+{%- if t.status == "waiting" and t.resume_at -%}Paused: plan limit, resumes at {{ t.resume_at|resume_time }}
+{%- else -%}{{ STATUS_TEXT.get(t.status, t.status) }}{%- endif -%}
+{%- endmacro %}
+
 {% set STATUS_TEXT = {"waiting": "Waiting for you to start it", "queued": "Queued", "starting": "Starting", "running": "Running", "pushing": "Opening PR",
                       "needs_input": "Needs your answers", "done": "Done", "failed": "Failed", "cancelled": "Cancelled"} %}

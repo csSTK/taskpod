@@ -15,7 +15,7 @@ class Base(DeclarativeBase):
 
 
 class TaskStatus:
-    WAITING = "waiting"  # held by its submitter until they start it
+    WAITING = "waiting"  # held until its submitter starts it, or paused until `resume_at` (plan limit)
     QUEUED = "queued"
     STARTING = "starting"
     RUNNING = "running"
@@ -90,6 +90,9 @@ class Task(Base):
     # or started by hand; `depends_on` stays as a record.
     depends_on: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
     depends_pending: Mapped[str | None] = mapped_column(Text)
+    # Plan limit (BUILD_SPEC 9): a `waiting` task with `resume_at` is queued again at that time.
+    resume_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    plan_limit_resumes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -98,6 +98,45 @@ function, and their PRs conflicted. A task can now wait for another one (BUILD_S
 - **Migration `0004`.** Other branches in flight may also add a `0004`; whichever merges second
   renumbers its revision and `down_revision`.
 
+## Resume after the plan limit
+
+A run that hit the plan limit used to fail with `plan_limit`, and the task had to be queued
+again by hand once the limit reset. Now it pauses and resumes on its own (BUILD_SPEC 9).
+
+- **Reset time from the CLI.** In Claude Code 2.1.332 the `rate_limit_event`'s
+  `rate_limit_info` has an optional `resetsAt` (unix seconds; the SDK schema says so, and its
+  `unifiedWindows.<window>.resetsAt` too). `runner/resets.jq` reads it from the last rejected
+  event, then from a rejected window, then from the older `usage limit reached|<epoch>` result
+  text, and the entrypoint puts it into the termination message as `resets_at`. Confirmed from
+  the CLI source, not from a real limit hit, like `plan_limit` itself; the `from-source` fixture
+  now carries a `resetsAt`. The text "resets 6pm" has no date or time zone and is not parsed.
+- **Resume time:** the reported reset plus one minute against clock skew. A reported reset in the
+  past means "now" (plus the minute); one more than 8 days away is not trusted. Without one,
+  `TASKPOD_PLAN_LIMIT_RETRY_SECONDS`, default 1 hour. A shorter delay than the 5-hour window,
+  because the window may have started long before the hit; a retry that hits the limit again
+  costs one pod start and a clone, since the CLI is refused at its first request.
+- **Cap:** `TASKPOD_PLAN_LIMIT_MAX_RESUMES`, default 6: with the 1-hour fallback that covers a
+  whole 5-hour window. When a task has been paused that often, the next `plan_limit` fails it as
+  before, with "Gave up after N automatic resumes." `0` turns the feature off. Run again resets
+  the count.
+- **`waiting` with `resume_at`, not a new status.** It behaves like a held task (no slot, Start
+  now, Cancel), so the status, filters and API stay as they are. New columns `tasks.resume_at`
+  and `tasks.plan_limit_resumes` (migration 0004). A held task (Save for later) has no
+  `resume_at` and is untouched by the loop.
+- **Next attempt, same work branch.** Resuming increments `attempt` (the Job name contains it),
+  but unlike Run again it keeps the work branch: a run stopped by the limit has pushed nothing
+  (plain pushes only after a successful session, wavework only at its end). The summary of the
+  stopped run (the limit message) goes into the pause event, not into `tasks.summary`.
+- **The user's other tasks wait too.** The limit belongs to the user's plan, so the loop starts
+  none of a user's `queued` tasks while one of their tasks is paused with a `resume_at` in the
+  future. This is derived from the paused tasks, so there is no per-user state to keep in sync:
+  Start now or Cancel on the paused task lifts the hold at once. Tasks already running are left
+  alone; they pause on their own if they hit the limit. Scoping chats are not held back.
+- **Display:** "Paused: plan limit, resumes at HH:MM UTC" (with the date when it is more than
+  20 hours away) on the task page and list. Times are UTC like the rest of the UI. The live task
+  page reloads when the task enters or leaves `waiting`, so the header and buttons are
+  server-rendered; the log marks the stopped attempt as ended ("plan limit").
+
 ## No background commands in a session
 
 A wavework task started its test suite in the background and ended its turn to wait. Claude Code

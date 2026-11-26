@@ -45,6 +45,9 @@ sandbox:
   branchRetentionDays: 7
   eventRetentionDays: 30 # delete log lines of tasks finished this long ago; 0 keeps them
   needsInputDays: 14
+  # Plan limit: a task that hits it waits until the reset Claude Code reports and then resumes.
+  planLimitRetrySeconds: 3600  # wait this long when no reset time is reported
+  planLimitMaxResumes: 6       # automatic resumes per task; 0 fails it at once
   resources: {}          # requests/limits for task pods; defaults: 500m/1Gi requests, 2/4Gi/10Gi limits
   # Extra environment variables for task pods, e.g. a switch that points a project's tests at the
   # sandbox's PostgreSQL (README: "Tests with a database"). Not secret: visible in the Job spec.

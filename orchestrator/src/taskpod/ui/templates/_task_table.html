@@ -11,7 +11,7 @@
         {{ t.repo }} · {{ t.base_branch }} → <code>{{ t.work_branch }}</code>
         {% if t.attempt > 1 %} · attempt {{ t.attempt }}{% endif %}
         · {% if t.status == "waiting" and t.depends_pending %}{% set dep = by_id.get(t.depends_on) %}<span class="s-text s-waiting">waits for <a href="/tasks/{{ t.depends_on }}">#{{ t.depends_on.hex[:8] }}</a>{% if t.depends_pending == "merged" %} to be merged{% endif %}</span>{% if dep and dep.status in ("failed", "cancelled") %} <span class="error">(it {{ dep.status }})</span>{% endif %}
-        {%- else %}<span class="s-text s-{{ t.status }}">{{ m.STATUS_TEXT.get(t.status, t.status) }}</span>{% endif %}{% if t.failure_reason %} <code>{{ t.failure_reason }}</code>{% endif %}
+        {%- else %}<span class="s-text s-{{ t.status }}">{{ m.status_text(t) }}</span>{% endif %}{% if t.failure_reason %} <code>{{ t.failure_reason }}</code>{% endif %}
         {% if t.pr_url %} · <a href="{{ t.pr_url }}">PR {{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}
       </span>
     </span>

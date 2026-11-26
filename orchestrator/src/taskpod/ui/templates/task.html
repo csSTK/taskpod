@@ -28,7 +28,7 @@
       {% endif %}
     </div>
     <p class="run-facts">
-      <span><strong class="s-text s-{{ task.status }}" id="task-status" data-status="{{ task.status }}">{% if task.status == "waiting" and task.depends_pending %}Waiting for another task{% else %}{{ m.STATUS_TEXT.get(task.status, task.status) }}{% endif %}</strong>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
+      <span><strong class="s-text s-{{ task.status }}" id="task-status" data-status="{{ task.status }}">{% if task.status == "waiting" and task.depends_pending %}Waiting for another task{% else %}{{ m.status_text(task) }}{% endif %}</strong>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
       <span>{{ task.base_branch }} → <code>{{ task.work_branch }}</code></span>
       <span>{{ task.pipeline }} pipeline</span>
       <span>{{ task.isolation or "not started" }}{% if task.isolation %} sandbox{% endif %}</span>

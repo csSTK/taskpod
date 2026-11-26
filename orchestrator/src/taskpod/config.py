@@ -28,7 +28,7 @@ class ConfigError(Exception):
     pass
 
 
-def _int(env: Mapping[str, str], name: str, default: int) -> int:
+def _int(env: Mapping[str, str], name: str, default: int, minimum: int = 1) -> int:
     raw = env.get(name)
     if raw is None or raw == "":
         return default
@@ -36,8 +36,8 @@ def _int(env: Mapping[str, str], name: str, default: int) -> int:
         value = int(raw)
     except ValueError as exc:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
-    if value <= 0:
-        raise ConfigError(f"{name} must be positive, got {value}")
+    if value < minimum:
+        raise ConfigError(f"{name} must be at least {minimum}, got {value}")
     return value
 
 
@@ -136,6 +136,8 @@ class Settings:
     event_retention_days: int = 30
     needs_input_days: int = 14
     housekeeping_interval_seconds: int = 300
+    plan_limit_retry_seconds: int = 3600
+    plan_limit_max_resumes: int = 6
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -227,6 +229,8 @@ class Settings:
             event_retention_days=_int(env, "TASKPOD_EVENT_RETENTION_DAYS", 30),
             needs_input_days=_int(env, "TASKPOD_NEEDS_INPUT_DAYS", 14),
             housekeeping_interval_seconds=_int(env, "TASKPOD_HOUSEKEEPING_INTERVAL_SECONDS", 300),
+            plan_limit_retry_seconds=_int(env, "TASKPOD_PLAN_LIMIT_RETRY_SECONDS", 3600),
+            plan_limit_max_resumes=_int(env, "TASKPOD_PLAN_LIMIT_MAX_RESUMES", 6, minimum=0),
         )
 
     def repo_allowed(self, repo: str) -> bool:

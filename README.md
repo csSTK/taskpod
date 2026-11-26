@@ -101,6 +101,8 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
 | `sandbox.env`, `sandbox.repoEnv` | `{}` | Extra environment variables for task pods, for all repositories or per `"owner/name"` (wins over `env`). Not secret. Taskpod's own names (`TASKPOD_*`, `ANTHROPIC_*`, `CLAUDE_CODE_*`, proxy variables, `HOME`, `PATH`) are rejected. See [Tests with a database](#tests-with-a-database) |
+| `sandbox.planLimitMaxResumes` | `6` | How often a task that hit the Claude plan limit resumes on its own after the reset; `0` fails it at once |
+| `sandbox.planLimitRetrySeconds` | `3600` | Wait before resuming when Claude Code reports no reset time |
 | `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries. Newer Playwright versions (seen with 1.58 and 1.65) get Chromium through a redirect to `storage.googleapis.com`; that host is shared by all Google Cloud Storage buckets, so it is not on by default |
 | `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
 | `postgres.appArmorProfile` | `""` | AppArmor profile type of the bundled Postgres. Set `Unconfined` (Kubernetes 1.30+) if the node log shows AppArmor denying `signal` for `postgres`: it then hangs in recovery |
@@ -118,6 +120,9 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    text.
 4. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
    was produced by an automated Claude Code session and needs human review.
+5. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
+   HH:MM UTC") and runs again by itself after the reset. Your other queued tasks wait for the reset
+   too. **Start now** runs it earlier, **Cancel task** drops it.
 
 The same functions are available as a JSON API (`/api/...`, session cookie plus `X-CSRF-Token`
 header). See [BUILD_SPEC.md](BUILD_SPEC.md) §8.

@@ -49,6 +49,30 @@ def test_plan_limit_from_cli_source():
     assert map_result("plan_limit.from-source.jsonl")[0] == "plan_limit"
 
 
+def resets_at(lines: str) -> str:
+    return subprocess.run(["jq", "-nR", "-f", str(RUNNER / "resets.jq")], input=lines,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_plan_limit_reset_time_from_rate_limit_event():
+    assert resets_at((FIXTURES / "plan_limit.from-source.jsonl").read_text()) == "1795021200"
+
+
+def test_plan_limit_reset_time_from_rejected_window_or_old_text():
+    windows = {"five_hour": {"utilization": 1.0, "resetsAt": 1795021200, "status": "rejected"},
+               "seven_day": {"utilization": 0.3, "resetsAt": 1795500000, "status": "allowed"}}
+    event = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "unifiedWindows": windows}}
+    assert resets_at(json.dumps(event) + "\n") == "1795021200"
+    old = {"type": "result", "is_error": True, "result": "Claude AI usage limit reached|1795021200"}
+    assert resets_at(json.dumps(old) + "\n") == "1795021200"
+
+
+def test_no_reset_time_without_a_rejected_limit():
+    assert resets_at((FIXTURES / "ok.jsonl").read_text()) == ""
+    text_only = {"type": "result", "is_error": True, "result": "You've hit your usage limit · resets 6pm"}
+    assert resets_at("not json\n" + json.dumps(text_only) + "\n") == ""
+
+
 def test_transient_capacity_429_is_not_plan_limit():
     assert map_result("capacity_429.from-source.jsonl")[0] == "error"
 
@@ -285,6 +309,7 @@ def test_no_changes(sandbox):
 def test_token_rejected(sandbox):
     proc, result = run_entrypoint(sandbox, "bad_token")
     assert result["result"] == "token_rejected"
+    assert "resets_at" not in result
     assert remote_branches(sandbox) == ["main"]
     # The raw final events are kept in the task log as a sample for the result mapping.
     events = [line for line in proc.stdout.splitlines() if line.startswith("[taskpod] claude event: ")]
@@ -301,8 +326,10 @@ def test_max_turns_does_not_push(sandbox):
 
 @needs_image
 def test_plan_limit(sandbox):
-    _, result = run_entrypoint(sandbox, "plan")
+    proc, result = run_entrypoint(sandbox, "plan")
     assert result["result"] == "plan_limit"
+    assert result["resets_at"] == 1795021200
+    assert "plan limit resets at 2026-11-18 17:00 UTC" in proc.stdout
 
 
 @needs_image

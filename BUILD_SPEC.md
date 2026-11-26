@@ -169,6 +169,8 @@ All orchestrator settings come from environment variables, set by the chart.
 | `TASKPOD_NEEDS_INPUT_DAYS` | Days a task may wait for answers before it is cancelled | `14` |
 | `TASKPOD_BRANCH_RETENTION_DAYS` | Days before work branches of failed tasks without a PR are deleted | `7` |
 | `TASKPOD_EVENT_RETENTION_DAYS` | Days after a task finishes before its `task_events` lines are deleted; `0` keeps them | `30` |
+| `TASKPOD_PLAN_LIMIT_RETRY_SECONDS` | Pause after a plan limit hit when the runner reports no reset time | `3600` |
+| `TASKPOD_PLAN_LIMIT_MAX_RESUMES` | Automatic resumes per task after the plan limit; `0` fails the task at once | `6` |
 
 Only `subscription` must be implemented in v1. The other `TASKPOD_MODEL_AUTH` values must be accepted by the config parser and fail with a clear "not implemented in v1" error, so the switch exists.
 
@@ -212,7 +214,9 @@ Postgres. All timestamps are UTC.
 | `status` | text | see section 9 |
 | `failure_reason` | text, null | machine-readable code |
 | `failure_detail` | text, null | human-readable |
-| `attempt` | int | Starts at 1; incremented each time the task is requeued after `needs_input` |
+| `attempt` | int | Starts at 1; incremented each time the task is requeued after `needs_input` or a plan limit pause |
+| `resume_at` | timestamptz, null | Set while a `waiting` task is paused by the plan limit: when the loop queues it again |
+| `plan_limit_resumes` | int | Automatic resumes after the plan limit so far; reset by Run again |
 | `job_name` | text, null | Job of the current attempt |
 | `isolation` | text, null | `kata`, `gvisor`, `plain` |
 | `pr_url` | text, null | |
@@ -297,6 +301,9 @@ queued -> starting -> running -> pushing -> done
    ^         |           |          |
    |         |           +--> needs_input   (user answers -> back to queued)
    +---------------------------- answer
+   |                     |
+   |                     +--> waiting       (plan limit: back to queued at resume_at)
+   +---------------------------- resume_at passed, or Start now
    |         |           |          |
    +---------+-----------+----------+--> failed
    +---------+-----------+-------------> cancelled   (also from needs_input)
@@ -304,7 +311,7 @@ queued -> starting -> running -> pushing -> done
 
 | Status | Meaning |
 | --- | --- |
-| `waiting` | Saved for later (`hold`), or waiting for another task (`depends_pending` set). Uses no slot; the submitter's Start now, or the loop once the other task is finished, moves it to `queued` |
+| `waiting` | Saved for later (`hold`), waiting for another task (`depends_pending` set), or paused by the plan limit (`resume_at` set). Uses no slot; the submitter's Start now moves it to `queued`. The loop also queues it once the other task is finished, or at `resume_at` |
 | `queued` | Accepted, waiting for a free slot for this user |
 | `starting` | Job and per-task Secret created, pod not yet running |
 | `running` | Runner is working |
@@ -318,16 +325,17 @@ queued -> starting -> running -> pushing -> done
 
 A reconcile loop (`worker.py`) runs every 5 seconds and on Job watch events:
 
-0. Release `waiting` tasks with `depends_pending` set whose `depends_on` task is `done` (for `merged`: and its PR is merged, asked from the Git host at most every 60 seconds) to `queued`, and clear `depends_pending`. A failed or cancelled dependency leaves the task `waiting`; the task page says so. Other `waiting` tasks are not touched by this step.
-1. For each user, promote `queued` tasks to `starting` while both limits hold: the user's active tasks in total stay at or below `TASKPOD_MAX_PARALLEL_PER_USER`, and the user's active `wavework` tasks stay at or below `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER`. Select rows with `SELECT ... FOR UPDATE SKIP LOCKED` so a later move to several replicas is safe.
+0. Release `waiting` tasks with `depends_pending` set whose `depends_on` task is `done` (for `merged`: and its PR is merged, asked from the Git host at most every 60 seconds) to `queued`, and clear `depends_pending`. A failed or cancelled dependency leaves the task `waiting`; the task page says so. Then move `waiting` tasks whose `resume_at` has passed to `queued`, as their next attempt. Other `waiting` tasks are not touched by this step.
+1. For each user without a task paused by the plan limit (a `waiting` task with `resume_at` in the future), promote `queued` tasks to `starting` while both limits hold: the user's active tasks in total stay at or below `TASKPOD_MAX_PARALLEL_PER_USER`, and the user's active `wavework` tasks stay at or below `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER`. Select rows with `SELECT ... FOR UPDATE SKIP LOCKED` so a later move to several replicas is safe.
 2. For `starting`: create the per-task Secret and the Job (section 10).
 3. For `starting` and `running`: read Job and Pod state; stream new pod log lines to `task_events`.
-4. When the pod terminates, read its termination message (section 10.3) and move to `pushing`, `needs_input` or `failed`. For `needs_input`, read the questions from the pod log (section 10.5) before deleting the Job.
+4. When the pod terminates, read its termination message (section 10.3) and move to `pushing`, `needs_input`, `waiting` (plan limit, see below) or `failed`. For `needs_input`, read the questions from the pod log (section 10.5) before deleting the Job.
 5. For `pushing`: open the PR through the Git host API, store `pr_url`, move to `done`.
 6. On every terminal state and on `needs_input`: delete the Job (propagation `Foreground`) and the per-task Secret. Do not rely on `ttlSecondsAfterFinished` for this.
 
 Rules that belong to the lifecycle:
 
+- Plan limit: a run that ends with `plan_limit` does not fail. The task becomes `waiting` with `resume_at` set to the reset time the runner reported (`resets_at`, section 10.3) plus one minute, or, without one, to now plus `TASKPOD_PLAN_LIMIT_RETRY_SECONDS`. `plan_limit_resumes` counts these pauses; once it reaches `TASKPOD_PLAN_LIMIT_MAX_RESUMES`, the next `plan_limit` fails the task with `plan_limit` as before. At `resume_at` the loop queues the task again on the same work branch (a run stopped by the limit has pushed nothing) as its next attempt; Start now does the same earlier, and the task can be cancelled while it waits. The limit belongs to the user's plan, so while a task of a user is paused, the loop starts none of that user's other `queued` tasks; they start after the reset, or once the paused task is started or cancelled. The task page and list show "Paused: plan limit, resumes at HH:MM UTC", and `task_events` records the pause and the resume. A `waiting` task without `resume_at` (Save for later) is never queued by the loop and holds nothing back.
 - Answering a `needs_input` task increments `tasks.attempt` and returns it to `queued`. Its previous Job and Secret are already deleted at that point (step 6).
 - A `needs_input` task that waits longer than `TASKPOD_NEEDS_INPUT_DAYS` is set to `cancelled` by the cleanup CronJob.
 - A `needs_input` task has no pod and does not count towards `TASKPOD_MAX_PARALLEL_PER_USER`. Active means `starting`, `running` or `pushing`.
@@ -414,6 +422,8 @@ Termination message format:
 {"result": "ok", "commit": "<sha>", "summary": "<last assistant message, max 2000 chars>"}
 ```
 
+A `plan_limit` result adds `"resets_at": <unix seconds>` when Claude Code's output says when the limit resets (`resetsAt` of the rejected `rate_limit_event`); without it the orchestrator uses its retry delay (section 9).
+
 `result` is one of `ok`, `no_changes`, `needs_input`, `pipeline_not_installed`, `clone_failed`, `token_rejected`, `plan_limit`, `max_turns`, `push_failed`, `error`. The entrypoint maps Claude Code's exit state and final JSON event to these codes. The mapping for `token_rejected` and `plan_limit` depends on the CLI's actual error output and must be confirmed with a real run during M1.
 
 Additional entrypoint rules:
@@ -470,7 +480,7 @@ To verify first in M1b, before anything else is built on it: that wavework's ski
 
 Rules specific to this pipeline:
 
-- wavework runs several sub-agents plus reviewers per task and uses several times more of the user's plan than `plain`. `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER` (default 1) is an additional limit inside the general one, not a separate allowance: with the defaults a user can run 2 `plain` tasks, or 1 `wavework` and 1 `plain`, never 3 tasks. `plan_limit` must be handled cleanly mid-run: whatever was pushed to the work branch stays, the task fails, no PR is opened.
+- wavework runs several sub-agents plus reviewers per task and uses several times more of the user's plan than `plain`. `TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER` (default 1) is an additional limit inside the general one, not a separate allowance: with the defaults a user can run 2 `plain` tasks, or 1 `wavework` and 1 `plain`, never 3 tasks. `plan_limit` must be handled cleanly mid-run: whatever was pushed to the work branch stays, no PR is opened, and the task pauses until the limit resets (section 9).
 - `TASKPOD_MAX_TURNS` applies to the top-level session only. Sub-agents are not limited by it. The timeout `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` (default 3600) is therefore the only cost limit for this pipeline. This is an accepted risk for v1; raise the timeout only once there is real usage data.
 - Beads created during the run are part of the branch and therefore of the PR.
 - The `Task: <task id>` commit trailer is required only for `plain`. For `wavework`, the task id is in the PR body.

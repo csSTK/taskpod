@@ -131,6 +131,13 @@
     }
     const text = (e.stage === "runner" ? "" : "[" + e.stage + "] ") + e.line;
     addLine(current(attempt), e, text);
+    if (e.stage === "orchestrator" && e.line.startsWith("paused: plan limit")) {
+      // This attempt ended on the plan limit; the task resumes as the next attempt.
+      const step = current(attempt);
+      if (step.status === "running") { step.status = "failed"; step.end = e.at; }
+      attempt.status = "failed";
+      attempt.paused = true;
+    }
   }
 
   // The task's status decides how the latest attempt's open step ends.
@@ -214,7 +221,7 @@
       label.textContent = "Attempt " + a.n;
       const note = document.createElement("span");
       note.className = "muted";
-      note.textContent = a.status === "needs_input" ? (a.answered ? "answered" : "questions") : (STATUS_TEXT[a.status] || "");
+      note.textContent = a.paused ? "plan limit" : a.status === "needs_input" ? (a.answered ? "answered" : "questions") : (STATUS_TEXT[a.status] || "");
       b.append(icon(kind), label, note);
       b.addEventListener("click", () => {
         shown = a === attempts[attempts.length - 1] ? null : a;
@@ -275,6 +282,12 @@
   source.addEventListener("line", (msg) => { onLine(JSON.parse(msg.data)); schedule(); });
   source.addEventListener("status", (msg) => {
     const t = JSON.parse(msg.data);
+    // Paused for the plan limit, or resumed: the header text and buttons are server-rendered.
+    const badge = document.getElementById("task-status");
+    if (live && badge && (t.status === "waiting") !== (badge.dataset.status === "waiting")) {
+      window.location.reload();
+      return;
+    }
     taskStatus = t.status;
     updateHeader(t.status);
     schedule();

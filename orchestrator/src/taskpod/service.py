@@ -84,6 +84,8 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
         "failure_detail": task.failure_detail,
         "isolation": task.isolation,
         "attempt": task.attempt,
+        "resume_at": task.resume_at.isoformat() if task.resume_at else None,
+        "plan_limit_resumes": task.plan_limit_resumes,
         "questions": task.questions,
         # The same questions, normalized: what POST .../answer expects one answer for each.
         "question_items": [
@@ -315,10 +317,13 @@ async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: s
     task = await _own_task_to_run(s, settings, user, task_id)
     if task.status != TaskStatus.WAITING:
         raise ServiceError(409, "not_waiting", f"A task that is {task.status} cannot be started.")
-    task.status = TaskStatus.QUEUED
     note = " without waiting for the task before it" if task.depends_pending else ""
     task.depends_pending = None
-    await repo.add_event(s, task.id, "orchestrator", f"started by its submitter{note}", Redactor())
+    if task.resume_at is not None:  # paused by the plan limit: start before it resets
+        await repo.resume_task(s, task, "started by its submitter")
+    else:
+        task.status = TaskStatus.QUEUED
+        await repo.add_event(s, task.id, "orchestrator", f"started by its submitter{note}", Redactor())
     audit(log, "task_started", user_id=str(user.id), task_id=str(task.id))
     return task
 

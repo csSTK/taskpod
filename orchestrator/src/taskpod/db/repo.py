@@ -142,9 +142,43 @@ async def rerun_task(session: AsyncSession, task: Task) -> None:
     task.work_branch = f"{work_branch_for(task.id, task.ticket_key)}-r{task.attempt}"
     task.status = TaskStatus.QUEUED
     for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "branch_deleted_at",
-                  "started_at", "finished_at"):
+                  "started_at", "finished_at", "resume_at"):
         setattr(task, field, None)
+    task.plan_limit_resumes = 0
     await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}", Redactor())
+
+
+async def resume_task(session: AsyncSession, task: Task, why: str) -> None:
+    """Queue a task paused by the plan limit again, as its next attempt (BUILD_SPEC 9).
+
+    Same work branch: a run that hit the plan limit pushed nothing.
+    """
+    task.attempt += 1
+    task.status = TaskStatus.QUEUED
+    task.resume_at = None
+    task.job_name = None
+    await add_event(session, task.id, "orchestrator", f"{why}, queued as attempt {task.attempt}", Redactor())
+
+
+async def lock_due_resumes(session: AsyncSession, at: datetime) -> list[Task]:
+    """`waiting` tasks paused by the plan limit whose `resume_at` has passed."""
+    rows = await session.execute(
+        select(Task)
+        .where(Task.status == TaskStatus.WAITING, Task.resume_at.is_not(None), Task.resume_at <= at)
+        .order_by(Task.resume_at)
+        .with_for_update(skip_locked=True)
+    )
+    return list(rows.scalars())
+
+
+async def plan_limit_pauses(session: AsyncSession, at: datetime) -> dict[uuid.UUID, datetime]:
+    """Users with a task paused by the plan limit after `at`, and the latest `resume_at` of each."""
+    rows = await session.execute(
+        select(Task.user_id, func.max(Task.resume_at))
+        .where(Task.status == TaskStatus.WAITING, Task.resume_at > at)
+        .group_by(Task.user_id)
+    )
+    return dict(rows.all())
 
 
 async def event_lines(session: AsyncSession, task_id: uuid.UUID) -> list[tuple[datetime, str, str]]:
