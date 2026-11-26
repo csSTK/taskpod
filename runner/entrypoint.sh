@@ -20,20 +20,23 @@ MAX_TURNS="${TASKPOD_MAX_TURNS:-80}"
 CLAUDE_EXIT_GRACE="${TASKPOD_CLAUDE_EXIT_GRACE:-60}"  # seconds of quiet after the result event
 MAX_MESSAGE_BYTES=4000  # Kubernetes keeps at most 4096 bytes
 
+RESETS_AT=""  # plan_limit: when the limit resets (epoch seconds), set by classify
 log() { echo "[taskpod] $*"; }
 # step <id> <title>: starts a step on the task page (BUILD_SPEC 10.6). The orchestrator stores the
 # line like any other; the page groups the log lines after it under this step.
 step() { echo "TASKPOD_STEP $1 $2"; }
 
 # Writes the termination message and exits. Truncates the summary by bytes until it fits.
+# A plan_limit result carries `resets_at` when Claude Code reported it (BUILD_SPEC 10.3).
 finish() {
   trap - ERR
   local result="$1" commit="${2:-}" summary="${3:-}" limit=2000 message clipped
   while :; do
     # iconv -c drops a multi-byte character cut in half by head -c.
     clipped="$(printf '%s' "$summary" | head -c "$limit" | iconv -f UTF-8 -t UTF-8 -c || true)"
-    message="$(jq -cn --arg r "$result" --arg c "$commit" --arg s "$clipped" \
-      '{result: $r} + (if $c != "" then {commit: $c} else {} end) + (if $s != "" then {summary: $s} else {} end)')"
+    message="$(jq -cn --arg r "$result" --arg c "$commit" --arg s "$clipped" --arg ra "$RESETS_AT" \
+      '{result: $r} + (if $c != "" then {commit: $c} else {} end) + (if $s != "" then {summary: $s} else {} end)
+       + (if $r == "plan_limit" and ($ra | test("^[0-9]+$")) then {resets_at: ($ra | tonumber)} else {} end)')"
     [ "$(printf '%s' "$message" | wc -c)" -le "$MAX_MESSAGE_BYTES" ] && break
     limit=$((limit / 2))
   done
@@ -126,6 +129,10 @@ classify() {
   CODE="$(printf '%s\n' "$out" | head -n 1)"
   SUMMARY="$(printf '%s\n' "$out" | tail -n +2)"
   CODE="${CODE:-error}"
+  if [ "$CODE" = "plan_limit" ]; then
+    RESETS_AT="$(jq -nR -f "$LIB_DIR/resets.jq" < "$logfile" 2>/dev/null | head -n 1 || true)"
+    [ -z "$RESETS_AT" ] || log "plan limit resets at $(date -u -d "@$RESETS_AT" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$RESETS_AT")"
+  fi
   if [ "$CODE" != "ok" ]; then
     jq -R -c 'fromjson? | select(.type == "result" or .type == "rate_limit_event"
                or (.type == "system" and .subtype == "api_retry"))

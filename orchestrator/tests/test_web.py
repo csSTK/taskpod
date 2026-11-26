@@ -625,7 +625,7 @@ async def test_run_again(web, cluster, git):
     await worker.tick()
     name = next(iter(cluster.jobs))
     cluster.start_pod(name)
-    cluster.terminate(name, json.dumps({"result": "plan_limit", "summary": "limit"}), exit_code=1)
+    cluster.terminate(name, json.dumps({"result": "max_turns", "summary": "out of turns"}), exit_code=1)
     await worker.tick()
     assert (await c.get(url)).json()["status"] == "failed"
     assert "Run again" in (await c.get(f"/tasks/{task['id']}")).text

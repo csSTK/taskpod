@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Request
@@ -21,6 +22,15 @@ from taskpod.service import ServiceError
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 templates.env.filters["draft"] = scope_mod.load_draft
+
+
+def _resume_time(at: datetime) -> str:
+    """`HH:MM UTC`, with the date when it is not within the next day."""
+    at = at.astimezone(timezone.utc)
+    return at.strftime("%H:%M UTC" if at - repo.now() < timedelta(hours=20) else "%Y-%m-%d %H:%M UTC")
+
+
+templates.env.filters["resume_time"] = _resume_time
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
                 "Install gVisor or Kata Containers for stronger isolation.")
 

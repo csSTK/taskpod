@@ -43,6 +43,10 @@ RESULT_FAILURES = {
 IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 QUESTIONS_MARKER = "TASKPOD_QUESTIONS "
 ISOLATION_TTL_SECONDS = 600
+# Resume this long after the reset time the runner reported, against clock skew.
+PLAN_LIMIT_MARGIN = timedelta(seconds=60)
+# A reported reset further away than this is not trusted (the weekly limit resets within 7 days).
+PLAN_LIMIT_MAX_WAIT = timedelta(days=8)
 
 STAGE_RUNNER = "runner"
 STAGE_ORCHESTRATOR = "orchestrator"
@@ -53,6 +57,7 @@ class RunnerResult:
     result: str
     commit: str | None = None
     summary: str | None = None
+    resets_at: datetime | None = None  # plan_limit: when the limit resets, if Claude Code said
 
 
 def parse_termination_message(message: str | None) -> RunnerResult | None:
@@ -64,7 +69,24 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("result"), str):
         return None
-    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"))
+    resets_at = data.get("resets_at")
+    try:
+        resets_at = datetime.fromtimestamp(resets_at, timezone.utc) if isinstance(resets_at, (int, float)) else None
+    except (OverflowError, OSError, ValueError):
+        resets_at = None
+    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"),
+                        resets_at=resets_at)
+
+
+def plan_limit_resume_at(resets_at: datetime | None, at: datetime, retry_seconds: int) -> datetime:
+    """When to queue a task again after the plan limit: the reported reset, else a fixed delay."""
+    if resets_at is not None and resets_at <= at + PLAN_LIMIT_MAX_WAIT:
+        return max(resets_at, at) + PLAN_LIMIT_MARGIN
+    return at + timedelta(seconds=retry_seconds)
+
+
+def format_utc(at: datetime) -> str:
+    return at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def pr_title(task: Task) -> str:
@@ -107,6 +129,7 @@ class Worker:
             await asyncio.sleep(self.settings.reconcile_interval_seconds)
 
     async def tick(self) -> None:
+        await self.resume_after_plan_limit()
         await self.promote_queued()
         async with self.sessions() as s:
             with_pod = await repo.tasks_in(s, TaskStatus.WITH_POD)
@@ -130,10 +153,21 @@ class Worker:
 
     # Step 1: queued -> starting
 
+    async def resume_after_plan_limit(self) -> None:
+        """waiting -> queued for tasks paused by the plan limit whose `resume_at` has passed."""
+        async with self.sessions() as s, s.begin():
+            for task in await repo.lock_due_resumes(s, now()):
+                await repo.resume_task(s, task, "plan limit reset")
+                audit(log, "task_resumed", task_id=str(task.id), user_id=str(task.user_id), attempt=task.attempt)
+
     async def promote_queued(self) -> None:
         async with self.sessions() as s:
             user_ids = await repo.users_with_queued_tasks(s)
+            # The plan limit is per user: while one task waits for it, the others would hit it too.
+            paused = await repo.plan_limit_pauses(s, now())
         for user_id in user_ids:
+            if user_id in paused:
+                continue
             async with self.sessions() as s, s.begin():
                 total, wavework = await repo.active_counts(s, user_id)
                 for task in await repo.lock_queued_for_user(s, user_id):
@@ -277,11 +311,33 @@ class Worker:
             task.questions = questions
             await repo.add_event(s, task.id, "questions", questions or "", Redactor())
             await self._finish(s, task, TaskStatus.NEEDS_INPUT, None, None)
+        elif result.result == "plan_limit" and task.plan_limit_resumes < self.settings.plan_limit_max_resumes:
+            await self._pause_for_plan_limit(s, task, result)
+        elif result.result == "plan_limit" and task.plan_limit_resumes:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.PLAN_LIMIT,
+                               f"{result.summary or 'The plan limit was reached.'} "
+                               f"Gave up after {task.plan_limit_resumes} automatic resumes.")
         elif result.result in RESULT_FAILURES:
             await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result], result.summary)
         else:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                result.summary or f"The runner reported {result.result!r}")
+
+    async def _pause_for_plan_limit(self, s: AsyncSession, task: Task, result: RunnerResult) -> None:
+        """running -> waiting until the plan limit resets; the worker queues it again then."""
+        at, retry = now(), self.settings.plan_limit_retry_seconds
+        task.resume_at = plan_limit_resume_at(result.resets_at, at, retry)
+        task.plan_limit_resumes += 1
+        task.summary = None
+        source = ("no reset time reported, retry delay" if task.resume_at == at + timedelta(seconds=retry)
+                  else "reported reset")
+        message = (result.summary or "").strip()[:300]
+        detail = f" ({message})" if message else ""
+        await repo.add_event(
+            s, task.id, STAGE_ORCHESTRATOR,
+            f"paused: plan limit reached{detail}, resumes at {format_utc(task.resume_at)} ({source}); "
+            f"automatic resume {task.plan_limit_resumes} of {self.settings.plan_limit_max_resumes}", Redactor())
+        await self._finish(s, task, TaskStatus.WAITING, None, None)
 
     async def _read_questions(self, task_id: uuid.UUID, pod_name: str) -> str | None:
         for line in reversed(await self.cluster.pod_logs(pod_name)):

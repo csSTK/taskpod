@@ -9,7 +9,7 @@
       <span class="task-meta">
         {{ t.repo }} · {{ t.base_branch }} → <code>{{ t.work_branch }}</code>
         {% if t.attempt > 1 %} · attempt {{ t.attempt }}{% endif %}
-        · <span class="s-text s-{{ t.status }}">{{ m.STATUS_TEXT.get(t.status, t.status) }}</span>{% if t.failure_reason %} <code>{{ t.failure_reason }}</code>{% endif %}
+        · <span class="s-text s-{{ t.status }}">{{ m.status_text(t) }}</span>{% if t.failure_reason %} <code>{{ t.failure_reason }}</code>{% endif %}
         {% if t.pr_url %} · <a href="{{ t.pr_url }}">PR {{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}
       </span>
     </span>
