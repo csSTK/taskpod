@@ -89,5 +89,10 @@ class GitHost(Protocol):
         ...
 
     async def branch_exists(self, repo: str, branch: str) -> bool:
-        """Whether a remote branch exists (partial work of a pod that ended without a result)."""
+        """Whether a remote branch exists (partial work of a pod that ended without a result; the
+        base branch of a new task or scoping chat)."""
+        ...
+
+    async def list_branches(self, repo: str) -> list[str]:
+        """Names of the repository's branches (at most MAX_PAGES pages of 100)."""
         ...

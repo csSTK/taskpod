@@ -24,6 +24,7 @@ class PodState:
     termination_message: str | None = None
     terminated_reason: str | None = None  # e.g. "Error", "OOMKilled"
     waiting_reason: str | None = None  # e.g. "ImagePullBackOff", "CreateContainerConfigError"
+    ran_seconds: float | None = None  # terminated: how long the container ran, if Kubernetes says
 
 
 @dataclass(frozen=True)
@@ -54,9 +55,13 @@ def pod_state_from(obj, container: str) -> PodState:
         state = cs.state
         if state and state.terminated:
             t = state.terminated
+            ran = None
+            if t.started_at is not None and t.finished_at is not None:
+                ran = max((t.finished_at - t.started_at).total_seconds(), 0.0)
             return PodState(
                 name=obj.metadata.name, phase=status.phase, started=True, terminated=True,
                 exit_code=t.exit_code, termination_message=t.message, terminated_reason=t.reason,
+                ran_seconds=ran,
             )
         if state and state.running:
             return PodState(name=obj.metadata.name, phase=status.phase, started=True)

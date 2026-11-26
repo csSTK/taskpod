@@ -269,6 +269,7 @@ async def test_crashed_pod_is_pod_error(sessions, user, cluster, git):
     await worker.tick()
     name = (await load(sessions, task_id)).job_name
     cluster.start_pod(name)
+    cluster.log(name, "TASKPOD_STEP claude Run Claude Code")  # the agent ran: not an early death
     cluster.terminate(name, None, exit_code=137)
     cluster.fail_job(name, "BackoffLimitExceeded")
     await worker.tick()

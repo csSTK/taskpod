@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import metrics, partial, revise, scope, vault
+from taskpod import early_death, metrics, partial, revise, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
@@ -111,6 +111,12 @@ def pr_body(task: Task, user: User) -> str:
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _restarts(job_name: str | None, base: str) -> int:
+    """How often the sandbox of this attempt was restarted: the `-r<n>` suffix of its job name."""
+    suffix = (job_name or "").removeprefix(base + "-r")
+    return int(suffix) if job_name and job_name != suffix and suffix.isdigit() else 0
 
 
 class Worker:
@@ -244,7 +250,8 @@ class Worker:
             job = await self.cluster.get_job(task.job_name)
             if job is None:
                 if task.status == TaskStatus.STARTING:
-                    await self._create_job(s, task)
+                    if not await self._restart_backoff(s, task):
+                        await self._create_job(s, task)
                 else:
                     await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                        "The Job disappeared while the task was running")
@@ -356,10 +363,14 @@ class Worker:
                 # A pod killed by the deadline can terminate before the Job is marked
                 # DeadlineExceeded. Wait for the Job condition so a timeout is reported as one.
                 return
+            if await self._restart_early_death(s, task, pod, None):
+                return
             await self._check_partial_branch(s, task)
             reason = pod.terminated_reason or "no result"
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                f"The runner ended without a result ({reason}, exit code {pod.exit_code})")
+            return
+        if not timed_out and await self._restart_early_death(s, task, pod, result):
             return
         task.summary = result.summary
         task.commit_sha = result.commit
@@ -398,6 +409,49 @@ class Worker:
         else:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                result.summary or f"The runner reported {result.result!r}")
+
+    # Early sandbox death (BUILD_SPEC 9): a pod killed right after it started, before the agent
+    # did anything, gets a new pod for the same attempt. The restart count is the job name's
+    # suffix (`…-r<n>`), so the attempt number and the task page's attempts stay as they were.
+
+    async def _early_death(self, pod, result: RunnerResult | None) -> str | None:
+        if result is not None and result.result != "error" and pod.terminated_reason not in early_death.START_FAILURES:
+            return None  # a real result: no need to read the log
+        lines = [line.text for line in await self.cluster.pod_logs(pod.name)]
+        return early_death.early_death(pod, result and result.result, result and result.summary,
+                                       result and result.partial_branch, lines)
+
+    async def _restart_early_death(self, s: AsyncSession, task: Task, pod, result: RunnerResult | None) -> bool:
+        why = await self._early_death(pod, result)
+        if why is None:
+            return False
+        base = jobs.job_name(task)
+        done = _restarts(task.job_name, base)
+        if done >= early_death.MAX_RESTARTS:
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"the sandbox died at start again ({why}); no restart after {done}", Redactor())
+            return False
+        await self._delete_sandbox(task)
+        n = done + 1
+        task.job_name = f"{base}-r{n}"
+        task.status = TaskStatus.STARTING
+        await repo.add_event(
+            s, task.id, STAGE_ORCHESTRATOR,
+            f"{early_death.RESTART_EVENT}: {why}. Nothing to save, the agent had not started. "
+            f"New pod in {early_death.backoff(n)} s (restart {n} of {early_death.MAX_RESTARTS})", Redactor())
+        audit(log, "sandbox_restarted", task_id=str(task.id), user_id=str(task.user_id), restart=n,
+              exit_code=pod.exit_code, reason=pod.terminated_reason)
+        return True
+
+    async def _restart_backoff(self, s: AsyncSession, task: Task) -> bool:
+        """Whether a restarted sandbox still waits for its backoff."""
+        n = _restarts(task.job_name, jobs.job_name(task))
+        if not n:
+            return False
+        at = await s.scalar(select(TaskEvent.at).where(
+            TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR,
+            TaskEvent.line.startswith(early_death.RESTART_EVENT)).order_by(TaskEvent.id.desc()).limit(1))
+        return at is not None and now() < at + timedelta(seconds=early_death.backoff(n))
 
     async def _pause_for_plan_limit(self, s: AsyncSession, task: Task, result: RunnerResult) -> None:
         """running -> waiting until the plan limit resets; the worker queues it again then."""
@@ -501,6 +555,8 @@ class Worker:
             if sc is None or sc.status not in ScopeStatus.BUSY:
                 return
             if sc.status == ScopeStatus.QUEUED:
+                if await self._scope_restart_backoff(s, sc):
+                    return
                 running = await s.scalar(select(func.count()).select_from(ScopeSession).where(
                     ScopeSession.user_id == sc.user_id, ScopeSession.status == ScopeStatus.RUNNING))
                 if running < self.settings.scope_max_parallel_per_user:
@@ -565,6 +621,9 @@ class Worker:
             job = await self.cluster.get_job(sc.job_name)
             if job is not None and not job.failed_reason and not job.succeeded:
                 return  # wait for the Job condition, as for tasks
+        if await self._restart_scope(s, sc, pod, result):
+            return
+        if result is None:
             await self._end_scope_turn(s, sc, error=(
                 f"The agent's sandbox ended without a result ({pod.terminated_reason or 'no result'}, "
                 f"exit code {pod.exit_code})."))
@@ -586,6 +645,43 @@ class Worker:
         if turn.draft is not None:
             sc.draft = redact(json.dumps(turn.draft, ensure_ascii=False))
         await self._end_scope_turn(s, sc)
+
+    async def _scope_restarts(self, s: AsyncSession, sc: ScopeSession) -> list[datetime]:
+        """When the sandbox of the current turn was restarted (chat messages since the user's last)."""
+        rows = (await s.execute(select(ScopeMessage.role, ScopeMessage.at).where(ScopeMessage.session_id == sc.id)
+                                .order_by(ScopeMessage.id.desc()).limit(20))).all()
+        restarts = []
+        for role, at in rows:
+            if role == "user":
+                break
+            if role == "restart":
+                restarts.append(at)
+        return restarts
+
+    async def _restart_scope(self, s: AsyncSession, sc: ScopeSession, pod, result: RunnerResult | None) -> bool:
+        """Early sandbox death of a chat turn: start the same turn again in a new pod."""
+        why = await self._early_death(pod, result)
+        if why is None:
+            return False
+        done = len(await self._scope_restarts(s, sc))
+        if done >= early_death.MAX_RESTARTS:
+            return False
+        n = done + 1
+        if sc.job_name:
+            await self.cluster.delete_job(sc.job_name)
+            await self.cluster.delete_secret(sc.job_name)
+        s.add(ScopeMessage(session_id=sc.id, role="restart", at=now(), text=(
+            f"Sandbox restarted: {why}. Starting a new one in {early_death.backoff(n)} s "
+            f"(restart {n} of {early_death.MAX_RESTARTS}).")))
+        sc.status = ScopeStatus.QUEUED
+        sc.updated_at = now()
+        audit(log, "scope_sandbox_restarted", scope_id=str(sc.id), user_id=str(sc.user_id), restart=n,
+              exit_code=pod.exit_code, reason=pod.terminated_reason)
+        return True
+
+    async def _scope_restart_backoff(self, s: AsyncSession, sc: ScopeSession) -> bool:
+        restarts = await self._scope_restarts(s, sc)
+        return bool(restarts) and now() < restarts[0] + timedelta(seconds=early_death.backoff(len(restarts)))
 
     async def _end_scope_turn(self, s: AsyncSession, sc: ScopeSession, *, error: str | None = None) -> None:
         if error:

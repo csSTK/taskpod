@@ -15,7 +15,7 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskpod import partial, questions, revise, scope, vault
+from taskpod import branches, partial, questions, revise, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
@@ -46,11 +46,26 @@ _BRANCH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")  # no leading '-',
 class ServiceError(Exception):
     """A rejected request. `code` is machine-readable, `status` the HTTP status."""
 
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, details: dict | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.details = details or {}  # extra fields of the JSON error, e.g. `suggestion`
+
+
+async def check_base_branch(git, repo_name: str, base_branch: str) -> None:
+    """422 `unknown_branch` when the Git host says the base branch does not exist, with a
+    `suggestion` when a branch of the same name in another case does. An unreachable Git host
+    does not block (BUILD_SPEC 8)."""
+    if git is None:
+        return
+    missing = await branches.check(git, repo_name, base_branch)
+    if missing is None:
+        return
+    hint = f" Did you mean `{missing.suggestion}`?" if missing.suggestion else ""
+    raise ServiceError(422, "unknown_branch", f"{repo_name} has no branch `{base_branch}`.{hint}",
+                       {"branch": base_branch, "suggestion": missing.suggestion})
 
 
 def me(user: User, settings: Settings) -> dict:
@@ -146,7 +161,9 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
 
 async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, title: str,
                       prompt: str, ticket_key: str | None = None, base_branch: str | None = None,
-                      hold: bool = False, start_after: str | None = None, start_when: str | None = None) -> Task:
+                      hold: bool = False, start_after: str | None = None, start_when: str | None = None,
+                      git=None) -> Task:
+    """`git`: the Git host to check the base branch with (None: no check)."""
     if user.accepted_notice_at is None:
         raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
     if not user.has_token:
@@ -164,6 +181,7 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
     if (start_after or "").strip():
         dependency = await _dependency(s, user, repo_name, start_after)
         when = _start_when(start_when)
+    await check_base_branch(git, repo_name, base_branch)
     task = await repo.create_task(
         s, user=user, repo=repo_name, title=title[:300], prompt=prompt, pipeline=settings.pipeline_for(repo_name),
         ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch, hold=hold or bool(dependency),
@@ -435,9 +453,10 @@ def _message_text(text: str) -> str:
 
 
 async def create_scope(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, message: str,
-                       base_branch: str | None = None) -> ScopeSession:
+                       base_branch: str | None = None, git=None) -> ScopeSession:
     repo_name, base_branch = _check_repo_and_branch(settings, user, repo_name, base_branch)
     text = _message_text(message)
+    await check_base_branch(git, repo_name, base_branch)
     sc = ScopeSession(id=uuid.uuid4(), user_id=user.id, repo=repo_name, base_branch=base_branch,
                       status=ScopeStatus.QUEUED, turn=0)
     s.add(sc)
@@ -511,16 +530,19 @@ def scope_json(sc: ScopeSession, messages: list[ScopeMessage]) -> dict:
 async def task_from_scope(s: AsyncSession, settings: Settings, user: User, scope_id: str, *,
                           title: str | None = None, prompt: str | None = None,
                           hold: bool = False, start_after: str | None = None,
-                          start_when: str | None = None) -> Task:
-    """Creates the task from the chat's draft (or the edited title and text) and links the two."""
+                          start_when: str | None = None, base_branch: str | None = None, git=None) -> Task:
+    """Creates the task from the chat's draft (or the edited title and text) and links the two.
+
+    `base_branch` replaces the chat's base branch, e.g. the suggested fix of a wrong case."""
     sc = await get_scope(s, user, scope_id, lock=True)
     if sc.task_id:
         raise ServiceError(409, "scope_used", "A task was already created from this chat.")
     draft = scope.load_draft(sc.draft)
-    task = await create_task(s, settings, user, repo_name=sc.repo, base_branch=sc.base_branch,
+    task = await create_task(s, settings, user, repo_name=sc.repo, base_branch=base_branch or sc.base_branch,
                              title=title if title is not None else draft["title"],
                              prompt=prompt if prompt is not None else draft["task_text"], hold=hold,
-                             start_after=start_after, start_when=start_when)
+                             start_after=start_after, start_when=start_when, git=git)
+    sc.base_branch = task.base_branch
     sc.task_id = task.id
     sc.status = ScopeStatus.CLOSED
     sc.updated_at = repo.now()

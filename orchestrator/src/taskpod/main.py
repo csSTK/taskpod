@@ -127,7 +127,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     @app.exception_handler(ServiceError)
     async def service_error(request: Request, exc: ServiceError):
         if request.url.path.startswith(("/api/", "/auth/")):
-            return JSONResponse({"code": exc.code, "message": exc.message}, status_code=exc.status)
+            return JSONResponse({**exc.details, "code": exc.code, "message": exc.message}, status_code=exc.status)
         if exc.status == 401:
             return RedirectResponse("/login", status_code=303)
         return ui.render(request, "error.html", None, status=exc.status, message=exc.message)

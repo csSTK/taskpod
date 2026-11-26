@@ -3,6 +3,49 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Robust starts: early sandbox death and the base branch check
+
+Scoping chat eeb0be32 failed because its sandbox container was killed with exit 143 milliseconds
+after it started (k3s with gVisor on some nodes), and its base branch was `Dev` where the
+repository has `dev`.
+
+- **What counts as an early death** (`early_death.py`): the container could not start at all
+  (terminated reason `ContainerCannotRun`, `StartError`, `RunContainerError`,
+  `CreateContainerError`), or, while the agent had not started (no runner step after `clone` in
+  the pod log) and the container ran at most 60 s (`ran_seconds`, from the container's
+  `startedAt`/`finishedAt`; unknown counts as early): no termination message and exit code 128,
+  137 or 143, or the runner's own SIGTERM result (`error` whose summary starts with "The runner
+  was stopped (SIGTERM)"; its handler exits 1, so the exit code cannot tell). A result with
+  `partial_branch` never counts. Any other ending is a real failure, handled as before. Matching
+  the SIGTERM summary text couples orchestrator and runner; both live in this repository and the
+  constant names the runner function. The runner is unchanged.
+- **Restart, not retry.** 2 restarts, 10 s then 30 s apart (constants, not settings: the cap only
+  guards against a node that keeps killing pods). A task keeps its status `starting` and its
+  slot, and keeps `attempt`: the Job name gets `-r<n>` (`jobs.sandbox_name` uses the stored
+  `tasks.job_name`), so the count needs no column and the task page shows no extra attempt. The
+  backoff is read from the time of the last "sandbox restarted" event. A chat turn goes back to
+  `queued` and gets a new Job name through `turn` (so `turn` counts sandbox starts, not only agent
+  answers); its restarts are the `restart` chat messages since the user's last message, so every
+  new message has a fresh budget. Neither needs a migration.
+- **Nothing to save.** An early death is by definition before the agent started, so the loop skips
+  the "does the work branch exist" lookup and the runner had nothing to push (its `SAVE_ENABLED`
+  is only set at the agent step).
+- **Base branch check** (`branches.py`): on `POST /api/tasks`, the task form, `POST /api/scopes`,
+  the Scope form and Create task. `GitHost.branch_exists` first (one exact lookup); only when it
+  says no, the branch list (`GitHost.list_branches`, `GET /repos/{repo}/branches`, paginated, at
+  most 10 pages of 100) for a case-insensitive match. 422 `unknown_branch` with `branch` and
+  `suggestion` in the JSON (`ServiceError.details`). A Git host error never blocks: it is logged
+  as a warning and the task is accepted. Rerun, Start now and revisions are not re-checked: their
+  branch was checked at submit time or the task already ran on it.
+- **One-click fix.** The forms resubmit with `base_branch_fix=<suggestion>`, which wins over the
+  text field (the same pattern as `start_after_click`). Create task on a chat with a wrong branch
+  re-renders the chat page with the error and a form carrying the same fields plus the fix; the
+  fix becomes the chat's base branch too. The API takes `base_branch` on `POST /api/scopes/{id}/task`.
+- **Branch suggestions.** `GET /api/repos/{owner}/{name}/branches` (allowed repositories only),
+  cached in memory per repository for 60 s; the forms fill a `<datalist>` from it with a few lines
+  of JS when the repository changes. A cache in memory is fine here: nothing depends on it for
+  correctness, and a miss only costs one more API call.
+
 ## Keep the work of a failed run
 
 A run that ended at the plan limit, the turn limit or the Job deadline, or whose pod was killed,

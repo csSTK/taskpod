@@ -153,7 +153,7 @@ class ScopeMessage(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     session_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("scope_sessions.id", ondelete="CASCADE"), index=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    role: Mapped[str] = mapped_column(Text)  # user, agent, error
+    role: Mapped[str] = mapped_column(Text)  # user, agent, error, restart (early sandbox death)
     text: Mapped[str] = mapped_column(Text)
     options: Mapped[str | None] = mapped_column(Text)  # JSON list of {label, recommended}
     tools: Mapped[str | None] = mapped_column(Text)  # JSON list of the agent's tool lines this turn

@@ -36,6 +36,12 @@ def job_name(task: Task) -> str:
     return f"taskpod-{kind}-{task.short_id}-{task.attempt}"
 
 
+def sandbox_name(task: Task) -> str:
+    """The Job and Secret name: the task's stored `job_name` (a sandbox restarted after an early
+    death has a suffix, see early_death.py), else `job_name`."""
+    return getattr(task, "job_name", None) or job_name(task)
+
+
 def labels(task: Task) -> dict[str, str]:
     return {
         LABEL_TASK: str(task.id),
@@ -60,7 +66,7 @@ def task_secret(task: Task, settings: Settings, *, claude_token: str, git_token:
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {
-            "name": job_name(task),
+            "name": sandbox_name(task),
             "namespace": settings.sandbox_namespace,
             "labels": labels(task),
             "annotations": {ANNOTATION_GIT_TOKEN_MINTED: minted_at},
@@ -86,7 +92,7 @@ def resources_from(settings: Settings) -> dict:
 
 
 def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -> dict:
-    name = job_name(task)
+    name = sandbox_name(task)
     image = settings.runner_image_wavework if task.pipeline == "wavework" else settings.runner_image
 
     # Exactly one credential: with both set, Claude Code prefers ANTHROPIC_API_KEY.

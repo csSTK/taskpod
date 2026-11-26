@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import service
+from taskpod import branches, service
 from taskpod.auth import local, sessions
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.service import ServiceError
@@ -76,6 +76,7 @@ class ScopeTaskBody(Strict):
     hold: bool = False
     start_after: str | None = Field(default=None, max_length=64)
     start_when: Literal["done", "merged"] = "done"
+    base_branch: str | None = Field(default=None, max_length=200)  # replaces the chat's base branch
 
 
 class LoginBody(Strict):
@@ -177,7 +178,7 @@ async def create_task(request: Request, body: TaskBody):
         task = await service.create_task(
             s, request.app.state.settings, user, repo_name=body.repo, title=body.title, prompt=body.prompt,
             ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold,
-            start_after=body.start_after, start_when=body.start_when)
+            start_after=body.start_after, start_when=body.start_when, git=request.app.state.git)
         return await _with_overlaps(s, user, task)
 
 
@@ -185,6 +186,19 @@ async def _with_overlaps(s, user: User, task: Task) -> dict:
     """The new task, plus the submitter's other unfinished tasks on the same repo and base branch."""
     others = await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
     return {**service.task_json(task), "overlaps": [service.overlap_json(t) for t in others]}
+
+
+@router.get("/api/repos/{owner}/{name}/branches")
+async def repo_branches(request: Request, owner: str, name: str):
+    """Branch names of an allowed repository, for the base branch field. Briefly cached. An
+    empty list with `available: false` when the Git host cannot be reached."""
+    async with _db(request) as s:
+        await _user(request, s)
+    repo_name = f"{owner}/{name}"
+    if not request.app.state.settings.repo_allowed(repo_name):
+        raise ServiceError(403, "repo_not_allowed", f"{repo_name} is not an allowed repository.")
+    names = await branches.list_branches(request.app.state.git, repo_name)
+    return {"repo": repo_name, "branches": names or [], "available": names is not None}
 
 
 @router.get("/api/tasks")
@@ -264,7 +278,8 @@ async def create_scope(request: Request, body: ScopeBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         sc = await service.create_scope(s, request.app.state.settings, user, repo_name=body.repo,
-                                        message=body.message, base_branch=body.base_branch)
+                                        message=body.message, base_branch=body.base_branch,
+                                        git=request.app.state.git)
         return service.scope_json(sc, await service.scope_messages(s, sc))
 
 
@@ -290,7 +305,8 @@ async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
         user = await _user(request, s)
         task = await service.task_from_scope(s, request.app.state.settings, user, scope_id,
                                              title=body.title, prompt=body.prompt, hold=body.hold,
-                                             start_after=body.start_after, start_when=body.start_when)
+                                             start_after=body.start_after, start_when=body.start_when,
+                                             base_branch=body.base_branch, git=request.app.state.git)
         return await _with_overlaps(s, user, task)
 
 

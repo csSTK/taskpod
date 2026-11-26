@@ -13,15 +13,16 @@
   {% if not me.has_token %}
   <p class="error" id="no-token">You have no {{ "API key" if credential_kind == "api_key" else "Claude token" }} saved yet. <a href="/token">Save it</a> before you submit a task.</p>
   {% endif %}
-  {% if error %}<p class="error">{{ error }}</p>{% endif %}
-  <form method="post" action="/tasks" class="grid">
+  {% if error %}<p class="error" role="alert">{{ error }}{% if suggestion %} <button type="submit" form="task-form" name="base_branch_fix" value="{{ suggestion }}" class="secondary" id="use-branch">Use <code>{{ suggestion }}</code></button>{% endif %}</p>{% endif %}
+  <form method="post" action="/tasks" class="grid" id="task-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label>Repository
       <select name="repo" required>
         {% for r in repos %}<option {% if form and form.repo == r %}selected{% endif %}>{{ r }}</option>{% endfor %}
       </select>
     </label>
-    <label>Base branch <input name="base_branch" value="{{ form.base_branch if form else 'main' }}" required></label>
+    <label>Base branch <input name="base_branch" value="{{ form.base_branch if form else 'main' }}" required
+      list="task-branches" autocomplete="off" data-branches="task-branches"><datalist id="task-branches"></datalist></label>
     <label>Title <input name="title" value="{{ form.title if form else '' }}" maxlength="300" required></label>
     <label>Ticket key <input name="ticket_key" value="{{ form.ticket_key if form else '' }}" placeholder="SHOP-142" maxlength="100"></label>
     {% with overlaps=candidates|rejectattr("status", "equalto", "done")|list, overlap_filter=true %}{% include "_start_after.html" %}{% endwith %}

@@ -127,11 +127,13 @@ class FakeCluster:
         last = job.logs[-1].at if job.logs else utcnow()
         job.logs.append(LogLine(at=last + timedelta(milliseconds=1), text=text))
 
-    def terminate(self, job_name: str, message: str | None, exit_code: int = 0) -> None:
+    def terminate(self, job_name: str, message: str | None, exit_code: int = 0, *, reason: str | None = None,
+                  ran_seconds: float | None = None) -> None:
         job = self.jobs[job_name]
         job.pod = PodState(name=f"{job_name}-pod", phase="Succeeded" if exit_code == 0 else "Failed",
-                           started=True, terminated=True, exit_code=exit_code,
-                           termination_message=message, terminated_reason="Completed" if exit_code == 0 else "Error")
+                           started=True, terminated=True, exit_code=exit_code, termination_message=message,
+                           terminated_reason=reason or ("Completed" if exit_code == 0 else "Error"),
+                           ran_seconds=ran_seconds)
 
     def fail_job(self, job_name: str, reason: str) -> None:
         job = self.jobs[job_name]
@@ -161,7 +163,10 @@ class FakeGit:
         self.feedback_since: list[datetime | None] = []
         self.comments: list[tuple[int, str]] = []
         self.fail_comment = False
-        self.pushed_branches: set[str] = set()  # what branch_exists reports
+        self.pushed_branches: set[str] = set()  # what branch_exists reports for work branches
+        self.branches: set[str] | None = None  # other branches; None: every one exists
+        self.branches_down = False  # the Git host cannot be reached for branch lookups
+        self.branch_lookups = 0
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -213,4 +218,19 @@ class FakeGit:
             self.comments.append((number, body))
 
     async def branch_exists(self, repo: str, branch: str) -> bool:
-        return branch in self.pushed_branches
+        from taskpod.git.base import GitHostError
+
+        if self.branches_down:
+            raise GitHostError("GET /repos/x/installation: ConnectError")
+        self.branch_lookups += 1
+        if branch in self.pushed_branches or branch.startswith("claude/"):
+            return branch in self.pushed_branches
+        return self.branches is None or branch in self.branches
+
+    async def list_branches(self, repo: str) -> list[str]:
+        from taskpod.git.base import GitHostError
+
+        if self.branches_down:
+            raise GitHostError("GET /repos/x/installation: ConnectError")
+        self.branch_lookups += 1
+        return sorted(self.branches if self.branches is not None else {"main"})

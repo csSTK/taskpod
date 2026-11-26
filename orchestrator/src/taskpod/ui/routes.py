@@ -177,8 +177,8 @@ async def tasks_submit(request: Request):
                 task = await service.create_task(
                     s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
                     title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
-                    ticket_key=str(form.get("ticket_key", "")), base_branch=str(form.get("base_branch", "") or "main"),
-                    hold="hold" in form, **_start_after(form))
+                    ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
+                    hold="hold" in form, git=request.app.state.git, **_start_after(form))
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -187,9 +187,20 @@ async def tasks_submit(request: Request):
                 user = await page_user(request, s2)
                 tasks, filters = _filtered(await service.visible_tasks(s2, user), "all")
                 return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter="all",
-                              error=exc.message, form=dict(form),
+                              error=exc.message, form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
                               repos=request.app.state.settings.allowed_repos, status=exc.status,
                               candidates=await service.dependency_candidates(s2, user))
+
+
+def _base_branch(form) -> str:
+    """The base branch from a form: the one-click "Use `dev`" fix wins over the text field."""
+    return str(form.get("base_branch_fix") or form.get("base_branch") or "main")
+
+
+def _form_after_error(form) -> dict:
+    data = dict(form)
+    data["base_branch"] = _base_branch(form)
+    return data
 
 
 def _start_after(form) -> dict:
@@ -316,7 +327,7 @@ async def scope_create(request: Request):
                 user = await page_user(request, s)
                 sc = await service.create_scope(s, request.app.state.settings, user,
                                                 repo_name=str(form.get("repo", "")), message=str(form.get("message", "")),
-                                                base_branch=str(form.get("base_branch", "") or "main"))
+                                                base_branch=_base_branch(form), git=request.app.state.git)
             return back(f"/scope/{sc.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -324,7 +335,8 @@ async def scope_create(request: Request):
             async with _db(request) as s2:
                 user = await page_user(request, s2)
                 return render(request, "scopes.html", user, scopes=await service.list_scopes(s2, user),
-                              repos=request.app.state.settings.allowed_repos, error=exc.message, form=dict(form),
+                              repos=request.app.state.settings.allowed_repos, error=exc.message,
+                              form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
                               status=exc.status)
 
 
@@ -332,18 +344,23 @@ async def scope_create(request: Request):
 async def scope_page(request: Request, scope_id: str):
     async with _db(request) as s:
         user = await page_user(request, s)
-        sc = await service.get_scope(s, user, scope_id)
-        messages = await service.scope_messages(s, sc)
-        draft = scope_mod.load_draft(sc.draft)
-        last_agent = max((m.id for m in messages if m.role == "agent"), default=None)
-        overlaps, candidates = [], []
-        if not sc.task_id:
-            overlaps = await service.overlapping_tasks(s, user, sc.repo, sc.base_branch)
-            candidates = [t for t in await service.dependency_candidates(s, user) if t.repo == sc.repo]
-        return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
-                      overlaps=overlaps, candidates=candidates,
-                      readiness=scope_mod.readiness(draft), last_agent=last_agent,
-                      busy=sc.status in ScopeStatus.BUSY, loads=json.loads)
+        return await _render_scope(request, s, user, scope_id)
+
+
+async def _render_scope(request: Request, s, user: User, scope_id: str, *, status: int = 200, **extra) -> HTMLResponse:
+    """The chat page; `extra`: a failed Create task's `task_error`, `suggestion` and `task_form`."""
+    sc = await service.get_scope(s, user, scope_id)
+    messages = await service.scope_messages(s, sc)
+    draft = scope_mod.load_draft(sc.draft)
+    last_agent = max((m.id for m in messages if m.role == "agent"), default=None)
+    overlaps, candidates = [], []
+    if not sc.task_id:
+        overlaps = await service.overlapping_tasks(s, user, sc.repo, sc.base_branch)
+        candidates = [t for t in await service.dependency_candidates(s, user) if t.repo == sc.repo]
+    return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
+                  overlaps=overlaps, candidates=candidates,
+                  readiness=scope_mod.readiness(draft), last_agent=last_agent,
+                  busy=sc.status in ScopeStatus.BUSY, loads=json.loads, status=status, **extra)
 
 
 @router.post("/scope/{scope_id}/messages")
@@ -366,13 +383,24 @@ async def scope_close(request: Request, scope_id: str):
 @router.post("/scope/{scope_id}/task")
 async def scope_task(request: Request, scope_id: str):
     form = await request.form()
-    async with _db(request) as s, s.begin():
-        user = await page_user(request, s)
-        task = await service.task_from_scope(
-            s, request.app.state.settings, user, scope_id,
-            title=str(form["title"]) if "title" in form else None,
-            prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form, **_start_after(form))
-    return back(f"/tasks/{task.id}")
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                task = await service.task_from_scope(
+                    s, request.app.state.settings, user, scope_id,
+                    title=str(form["title"]) if "title" in form else None,
+                    prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form,
+                    base_branch=str(form.get("base_branch_fix") or "") or None, git=request.app.state.git,
+                    **_start_after(form))
+            return back(f"/tasks/{task.id}")
+        except ServiceError as exc:
+            if exc.status not in (409, 422) or exc.code == "scope_used":
+                raise
+            async with _db(request) as s2:
+                user = await page_user(request, s2)
+                return await _render_scope(request, s2, user, scope_id, status=exc.status, task_error=exc.message,
+                                           suggestion=exc.details.get("suggestion"), task_form=dict(form))
 
 
 # Token

@@ -187,6 +187,11 @@ class GitHubApp:
             return False
         raise GitHostError(f"could not look up {branch} (HTTP {resp.status_code}) {_message(resp)}".strip())
 
+    async def list_branches(self, repo: str) -> list[str]:
+        token = await self._installation_token(repo, {"contents": "read"})
+        return [b["name"] for b in await self._list(f"/repos/{repo}/branches", token)
+                if isinstance(b, dict) and isinstance(b.get("name"), str)]
+
 
 def _feedback(item: dict, kind: str, at: str | None, body: str, **extra) -> Feedback | None:
     """One feedback item, or None for Taskpod's own comments and for authors without write access."""

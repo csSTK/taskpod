@@ -446,3 +446,28 @@
   base.addEventListener("input", sync);
   sync();
 })();
+
+// Base branch fields: suggest the repository's branches (GET /api/repos/{repo}/branches, cached
+// by the server). Without JS, or when the Git host cannot be reached, the field is plain text and
+// the server still checks the branch on submit.
+(function () {
+  document.querySelectorAll("input[data-branches]").forEach((input) => {
+    const list = document.getElementById(input.dataset.branches);
+    const repo = input.form && input.form.elements.repo;
+    if (!list || !repo) return;
+    const cache = {};
+    function fill(names) {
+      list.replaceChildren(...names.map((n) => { const o = document.createElement("option"); o.value = n; return o; }));
+    }
+    function load() {
+      const name = repo.value;
+      if (cache[name]) { fill(cache[name]); return; }
+      fetch("/api/repos/" + name.split("/").map(encodeURIComponent).join("/") + "/branches", { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.json() : { branches: [] }))
+        .then((data) => { cache[name] = data.branches || []; if (repo.value === name) fill(cache[name]); })
+        .catch(() => {});
+    }
+    repo.addEventListener("change", load);
+    load();
+  });
+})();
