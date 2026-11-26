@@ -121,6 +121,9 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
     extra = settings.sandbox_env_for(task.repo)
     if extra:
         plain["TASKPOD_EXTRA_ENV"] = ",".join(sorted(extra))
+    continue_branch = getattr(task, "continue_branch", None)
+    if continue_branch:  # start from this branch instead of the base branch (a revision continues its PR)
+        plain["TASKPOD_CONTINUE_BRANCH"] = continue_branch
     env += [{"name": k, "value": v} for k, v in plain.items()]
     env += [{"name": k, "value": v} for k, v in extra.items()]
 

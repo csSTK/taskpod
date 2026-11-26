@@ -93,6 +93,10 @@ class Task(Base):
     # Plan limit (BUILD_SPEC 9): a `waiting` task with `resume_at` is queued again at that time.
     resume_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     plan_limit_resumes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Branch the next attempt starts from instead of base_branch (a revision continues its PR branch).
+    continue_branch: Mapped[str | None] = mapped_column(Text)
+    # When the submitter last asked for a revision: review feedback older than this was already sent.
+    revised_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

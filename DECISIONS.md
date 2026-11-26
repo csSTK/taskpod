@@ -136,6 +136,47 @@ again by hand once the limit reset. Now it pauses and resumes on its own (BUILD_
   20 hours away) on the task page and list. Times are UTC like the rest of the UI. The live task
   page reloads when the task enters or leaves `waiting`, so the header and buttons are
   server-rendered; the log marks the stopped attempt as ended ("plan limit").
+## Revise from PR review
+
+- **A new attempt of the same task, not a new task.** A task is one PR: `work_branch` is unique
+  per task and the PR link, summary and log belong to it. A revision requeues the task as its next
+  attempt (like an answered question round) and keeps `pr_url`, so the task page shows every round
+  as an attempt. A new linked task would need a second row with the same work branch.
+- **`tasks.continue_branch`** (migration 0004) names the branch the next attempt starts from; the
+  Job passes it as `TASKPOD_CONTINUE_BRANCH`, and the runner clones it instead of the base branch
+  and pushes the work branch on top of it (a fast-forward, never forced). It is generic on purpose,
+  so other features that continue earlier work can set it. A revision sets it to `work_branch`.
+  For wavework, the local bare origin's base branch is pointed at the continued branch, so
+  wavework's own push to `origin/<baseBranch>` lands on top of it. The `claude/**` ruleset is
+  unaffected: the App only ever pushes the existing `claude/...` work branch.
+- **`tasks.revised_at`** is the cutoff for "already addressed": a revision sends only feedback
+  created after the previous revision request (GitHub's `created_at` against the orchestrator
+  clock). Feedback written while a revision runs goes into the next one. Edited old comments are
+  not sent again.
+- **Feedback is read at submit time** through the App with `pull_requests: read`, and the revision
+  request (feedback plus the submitter's text) is stored as a `revision` event: the prompt of the
+  attempt is built from it when the Job is created, as question rounds are. Pending and dismissed
+  reviews and approvals without text are left out; review comments whose `position` is null are
+  marked outdated. At most 10 pages of 100 per list, each item cut at 5,000 characters, all
+  feedback at 60,000.
+- **Only authors with write access** (`author_association` `OWNER`, `MEMBER`, `COLLABORATOR`)
+  are sent to the agent. On a public repository anyone can comment, and the run uses the
+  submitter's Claude seat and a push token: a stranger's comment must not steer it. Bots without
+  that association (for example review bots) are left out too; the submitter can paste their
+  points as instructions.
+- **Refusals:** merged (`pr_merged`) or closed (`pr_closed`) PR, a PR whose head is no longer the
+  work branch (or a fork's branch of the same name), and a request with neither new feedback nor
+  instructions (`nothing_to_revise`). Submitter only, as for Run again.
+- **Revisable states:** `done`, and `failed` or `cancelled` with a PR (a revision that failed).
+  Run again stays limited to tasks without a PR. A revision that changes nothing fails with
+  `no_changes`; the PR stays as it was.
+- **The PR comment** is posted with `pull_requests: write` (GitHub accepts either the issues or
+  the pull requests permission for issue comments on a PR; the App has no `issues` right). It
+  starts with `<!-- taskpod-revision task=<id> attempt=<n> -->`: the client checks for it before
+  posting, so a restart does not comment twice, and feedback reading skips it. If commenting
+  fails, the task fails with `pr_failed`; the commits are on the PR already.
+- **No GitHub trigger.** The cluster is LAN-only, so there is no webhook or `@taskpod` comment
+  command; only the button and `POST /api/tasks/{id}/revise`.
 
 ## No background commands in a session
 

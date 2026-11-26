@@ -18,12 +18,12 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import metrics, scope, vault
+from taskpod import metrics, revise, scope, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
                                 User)
-from taskpod.git.base import GitHost, GitHostError, PullRequestSpec
+from taskpod.git.base import GitHost, GitHostError, PullRequestSpec, pr_number
 from taskpod.k8s import jobs
 from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
 from taskpod.logs import audit
@@ -301,6 +301,8 @@ class Worker:
             return
 
         prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
+        if task.continue_branch:  # a revision: the request is the last part of the prompt
+            prompt = revise.compose(prompt, await repo.latest_event(s, task.id, revise.STAGE))
         secret = jobs.task_secret(task, settings, claude_token=claude_token, git_token=git_token,
                                   prompt=prompt, minted_at=now().isoformat())
         manifest = jobs.job_manifest(task, settings, runtime_class=isolation.runtime_class)
@@ -350,8 +352,8 @@ class Worker:
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
             # The task page shows the rest as its own step (BUILD_SPEC 10.6).
-            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "TASKPOD_STEP pr Open pull request",
-                                 Redactor())
+            step = "Update pull request" if task.pr_url else "Open pull request"
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"TASKPOD_STEP pr {step}", Redactor())
             await self._delete_sandbox(task)
         elif result.result == "needs_input":
             questions = await self._read_questions(task.id, pod.name)
@@ -416,6 +418,9 @@ class Worker:
             if task is None or task.status != TaskStatus.PUSHING:
                 return
             user = await s.get(User, task.user_id)
+            if task.pr_url:
+                await self._update_pull_request(s, task, user)
+                return
             spec = PullRequestSpec(repo=task.repo, title=pr_title(task), body=pr_body(task, user),
                                    base=task.base_branch, head=task.work_branch)
             try:
@@ -425,6 +430,21 @@ class Worker:
                 return
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url}", Redactor())
             await self._finish(s, task, TaskStatus.DONE, None, None)
+
+    async def _update_pull_request(self, s: AsyncSession, task: Task, user: User) -> None:
+        """A revision: its commits are on the PR's branch already; say what changed on the PR."""
+        number = pr_number(task.pr_url)
+        try:
+            if number is None:
+                raise GitHostError(f"{task.pr_url} is not a pull request URL")
+            await self.git.comment_on_pull_request(task.repo, number, revise.comment_body(task, user),
+                                                   revise.comment_marker(task))
+        except GitHostError as exc:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.PR_FAILED,
+                               f"The commits are on the pull request, but commenting failed: {exc}")
+            return
+        await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url} updated", Redactor())
+        await self._finish(s, task, TaskStatus.DONE, None, None)
 
     # Scoping chats (BUILD_SPEC 15.1): each agent turn is one short Job.
 

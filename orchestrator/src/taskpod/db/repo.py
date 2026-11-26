@@ -181,6 +181,28 @@ async def plan_limit_pauses(session: AsyncSession, at: datetime) -> dict[uuid.UU
     return dict(rows.all())
 
 
+async def revise_task(session: AsyncSession, task: Task, section: str, stage: str) -> None:
+    """Requeue a task with a PR as its next attempt, continuing the PR branch (BUILD_SPEC 9).
+
+    `section` is the revision part of the prompt; it is stored as an event of `stage`.
+    """
+    task.attempt += 1
+    task.continue_branch = task.work_branch
+    task.revised_at = now()
+    task.status = TaskStatus.QUEUED
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
+                  "finished_at"):
+        setattr(task, field, None)
+    await add_event(session, task.id, stage, section, Redactor())
+    await add_event(session, task.id, "orchestrator", f"revision queued as attempt {task.attempt}", Redactor())
+
+
+async def latest_event(session: AsyncSession, task_id: uuid.UUID, stage: str) -> str | None:
+    return (await session.execute(
+        select(TaskEvent.line).where(TaskEvent.task_id == task_id, TaskEvent.stage == stage)
+        .order_by(TaskEvent.id.desc()).limit(1))).scalar_one_or_none()
+
+
 async def event_lines(session: AsyncSession, task_id: uuid.UUID) -> list[tuple[datetime, str, str]]:
     """Every log line of a task, oldest first: (time, stage, line)."""
     rows = await session.execute(

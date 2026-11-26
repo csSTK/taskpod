@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import PullRequestSpec
+from taskpod.git.base import Feedback, PullRequestSpec, PullRequestState
 from taskpod.k8s.cluster import SecretInfo
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
@@ -156,6 +156,11 @@ class FakeGit:
         self.existing_branches: set[str] | None = None  # None: every branch exists
         self.merged: set[str] = set()  # PR URLs that count as merged
         self.merge_checks: list[str] = []
+        self.pr_states: dict[int, str] = {}  # number -> open, closed or merged (default open)
+        self.feedback: list[Feedback] = []  # review feedback on every PR
+        self.feedback_since: list[datetime | None] = []
+        self.comments: list[tuple[int, str]] = []
+        self.fail_comment = False
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -185,3 +190,23 @@ class FakeGit:
             return False
         self.deleted_branches.append(branch)
         return True
+
+    def _pr(self, number: int) -> PullRequestSpec:
+        return next(spec for spec, url in self.prs.values() if url.endswith(f"/pull/{number}"))
+
+    async def pull_request(self, repo: str, number: int) -> PullRequestState:
+        spec = self._pr(number)
+        return PullRequestState(number=number, state=self.pr_states.get(number, "open"), head=spec.head,
+                                url=f"https://github.com/{repo}/pull/{number}")
+
+    async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
+        self.feedback_since.append(since)
+        return [f for f in self.feedback if since is None or f.at > since]
+
+    async def comment_on_pull_request(self, repo: str, number: int, body: str, marker: str) -> None:
+        from taskpod.git.base import GitHostError
+
+        if self.fail_comment:
+            raise GitHostError("could not comment on pull request #1 (HTTP 403)")
+        if not any(marker in b for n, b in self.comments if n == number):
+            self.comments.append((number, body))

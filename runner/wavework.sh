@@ -30,11 +30,17 @@ bd_quiet() {
 run_wavework() {
   local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
 
-  # 1. Bare copy of the base branch as origin, and the working clone from it.
-  step clone "Clone ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH})"
-  log "cloning ${TASKPOD_REPO} (${TASKPOD_BASE_BRANCH}) for wavework"
-  if ! retry clone_into "$origin" --bare --single-branch --branch "$TASKPOD_BASE_BRANCH" "$REMOTE_URL"; then
-    finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${TASKPOD_BASE_BRANCH} failed"
+  # 1. Bare copy of the base branch as origin, and the working clone from it. When the attempt
+  #    continues earlier work (START_BRANCH, entrypoint.sh), the local origin's base branch is that
+  #    branch: wavework then builds and pushes on top of it.
+  step clone "Clone ${TASKPOD_REPO} (${START_BRANCH})"
+  log "cloning ${TASKPOD_REPO} (${START_BRANCH}) for wavework"
+  if ! retry clone_into "$origin" --bare --single-branch --branch "$START_BRANCH" "$REMOTE_URL"; then
+    finish clone_failed "" "git clone of ${TASKPOD_REPO} branch ${START_BRANCH} failed"
+  fi
+  if [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ]; then
+    git -C "$origin" update-ref "refs/heads/${TASKPOD_BASE_BRANCH}" "refs/heads/${START_BRANCH}"
+    git -C "$origin" symbolic-ref HEAD "refs/heads/${TASKPOD_BASE_BRANCH}"
   fi
   git clone --quiet --branch "$TASKPOD_BASE_BRANCH" "file://$origin" "$REPO_DIR" 2>&1 \
     || finish clone_failed "" "local clone failed"
