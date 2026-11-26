@@ -46,6 +46,7 @@ async def create_task(
     pipeline: str,
     ticket_key: str | None = None,
     base_branch: str = "main",
+    hold: bool = False,
 ) -> Task:
     task_id = uuid.uuid4()
     task = Task(
@@ -58,7 +59,7 @@ async def create_task(
         base_branch=base_branch or "main",
         work_branch=work_branch_for(task_id, ticket_key),
         pipeline=pipeline,
-        status=TaskStatus.QUEUED,
+        status=TaskStatus.WAITING if hold else TaskStatus.QUEUED,
         attempt=1,
     )
     session.add(task)
@@ -129,6 +130,21 @@ async def answer_task(session: AsyncSession, task: Task, answers: str, redactor:
     task.failure_reason = None
     task.failure_detail = None
     await add_event(session, task.id, "answers", answers, redactor)
+
+
+async def rerun_task(session: AsyncSession, task: Task) -> None:
+    """Requeue a failed or cancelled task from scratch as its next attempt (BUILD_SPEC 9).
+
+    It gets a new work branch: an earlier attempt may have pushed the old one, and the runner
+    never force-pushes.
+    """
+    task.attempt += 1
+    task.work_branch = f"{work_branch_for(task.id, task.ticket_key)}-r{task.attempt}"
+    task.status = TaskStatus.QUEUED
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "branch_deleted_at",
+                  "started_at", "finished_at"):
+        setattr(task, field, None)
+    await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}", Redactor())
 
 
 async def event_lines(session: AsyncSession, task_id: uuid.UUID) -> list[tuple[datetime, str, str]]:

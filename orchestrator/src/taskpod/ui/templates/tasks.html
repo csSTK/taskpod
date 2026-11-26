@@ -25,7 +25,8 @@
     <label>Title <input name="title" value="{{ form.title if form else '' }}" maxlength="300" required></label>
     <label>Ticket key <input name="ticket_key" value="{{ form.ticket_key if form else '' }}" placeholder="SHOP-142" maxlength="100"></label>
     <label class="wide">Task <textarea name="prompt" rows="8" required placeholder="Paste the ticket text or describe the change">{{ form.prompt if form else '' }}</textarea></label>
-    <div class="wide"><button type="submit" {% if not me.has_token %}disabled{% endif %}>Submit task</button></div>
+    <div class="wide"><button type="submit" {% if not me.has_token %}disabled{% endif %}>Submit task</button>
+      <button type="submit" name="hold" value="1" class="secondary" {% if not me.has_token %}disabled{% endif %}>Save for later</button></div>
   </form>
 </details>
 

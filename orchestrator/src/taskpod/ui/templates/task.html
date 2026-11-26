@@ -8,6 +8,18 @@
     <div class="run-title">
       <span class="task-icon s-{{ task.status }}" id="task-icon">{{ m.task_icon(task.status, 26) }}</span>
       <h1>{% if task.ticket_key %}{{ task.ticket_key }}: {% endif %}{{ task.title }}</h1>
+      {% if startable %}
+      <form method="post" action="/tasks/{{ task.id }}/start">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" id="start">Start now</button>
+      </form>
+      {% endif %}
+      {% if rerunnable %}
+      <form method="post" action="/tasks/{{ task.id }}/rerun">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" id="rerun">Run again</button>
+      </form>
+      {% endif %}
       {% if cancellable %}
       <form method="post" action="/tasks/{{ task.id }}/cancel">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

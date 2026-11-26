@@ -121,6 +121,7 @@ async def notice_accept(request: Request):
 # Task list filters: key, label, statuses.
 FILTERS = (
     ("all", "All", None),
+    ("waiting", "Waiting", (TaskStatus.WAITING,)),
     ("active", "Active", (TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.PUSHING)),
     ("needs_input", "Needs you", (TaskStatus.NEEDS_INPUT,)),
     ("done", "Done", (TaskStatus.DONE,)),
@@ -164,7 +165,8 @@ async def tasks_submit(request: Request):
                 task = await service.create_task(
                     s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
                     title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
-                    ticket_key=str(form.get("ticket_key", "")), base_branch=str(form.get("base_branch", "") or "main"))
+                    ticket_key=str(form.get("ticket_key", "")), base_branch=str(form.get("base_branch", "") or "main"),
+                    hold="hold" in form)
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -187,6 +189,8 @@ async def task_page(request: Request, task_id: str):
             questions = parse_questions(task.questions)
         return render(request, "task.html", user, task=task, questions=questions,
                       cancellable=task.status in service.CANCELLABLE,
+                      startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
+                      rerunnable=task.user_id == user.id and service.can_rerun(task),
                       steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
@@ -208,6 +212,22 @@ async def task_cancel(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         await service.cancel_task(s, user, task_id)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/start")
+async def task_start(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.start_task(s, request.app.state.settings, user, task_id)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/rerun")
+async def task_rerun(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.rerun_task(s, request.app.state.settings, user, task_id)
     return back(f"/tasks/{task_id}")
 
 
@@ -294,7 +314,7 @@ async def scope_task(request: Request, scope_id: str):
         task = await service.task_from_scope(
             s, request.app.state.settings, user, scope_id,
             title=str(form["title"]) if "title" in form else None,
-            prompt=str(form["prompt"]) if "prompt" in form else None)
+            prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form)
     return back(f"/tasks/{task.id}")
 
 

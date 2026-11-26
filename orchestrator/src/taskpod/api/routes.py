@@ -35,6 +35,7 @@ class TaskBody(Strict):
     prompt: str = Field(max_length=100_000)
     ticket_key: str | None = Field(default=None, max_length=100)
     base_branch: str | None = Field(default=None, max_length=200)
+    hold: bool = False
 
 
 class AnswerItem(Strict):
@@ -61,6 +62,7 @@ class MessageBody(Strict):
 class ScopeTaskBody(Strict):
     title: str | None = Field(default=None, max_length=300)
     prompt: str | None = Field(default=None, max_length=100_000)
+    hold: bool = False
 
 
 class LoginBody(Strict):
@@ -161,7 +163,7 @@ async def create_task(request: Request, body: TaskBody):
         user = await _user(request, s)
         task = await service.create_task(
             s, request.app.state.settings, user, repo_name=body.repo, title=body.title, prompt=body.prompt,
-            ticket_key=body.ticket_key, base_branch=body.base_branch)
+            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold)
         return service.task_json(task)
 
 
@@ -185,6 +187,20 @@ async def cancel_task(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         return service.task_json(await service.cancel_task(s, user, task_id))
+
+
+@router.post("/api/tasks/{task_id}/start")
+async def start_task(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.start_task(s, request.app.state.settings, user, task_id))
+
+
+@router.post("/api/tasks/{task_id}/rerun")
+async def rerun_task(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.rerun_task(s, request.app.state.settings, user, task_id))
 
 
 @router.post("/api/tasks/{task_id}/answer")
@@ -234,7 +250,7 @@ async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         task = await service.task_from_scope(s, request.app.state.settings, user, scope_id,
-                                             title=body.title, prompt=body.prompt)
+                                             title=body.title, prompt=body.prompt, hold=body.hold)
         return service.task_json(task)
 
 

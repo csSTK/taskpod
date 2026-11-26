@@ -14,7 +14,7 @@
   const search = document.getElementById("log-search");
   const expandAll = document.getElementById("expand-all");
   const TERMINAL = ["done", "failed", "cancelled"];
-  const STATUS_TEXT = { queued: "Queued", starting: "Starting", running: "Running", pushing: "Opening PR",
+  const STATUS_TEXT = { waiting: "Waiting for you to start it", queued: "Queued", starting: "Starting", running: "Running", pushing: "Opening PR",
     needs_input: "Needs your answers", done: "Done", failed: "Failed", cancelled: "Cancelled" };
 
   let taskStatus = root.dataset.status;
@@ -255,7 +255,7 @@
     const head = document.getElementById("task-icon");
     if (head) {
       const kind = { done: "done", failed: "failed", cancelled: "cancelled", needs_input: "needs_input",
-                     queued: "queued" }[status] || "running";
+                     queued: "queued", waiting: "queued" }[status] || "running";
       const svg = icon(kind);
       svg.setAttribute("width", "26");
       svg.setAttribute("height", "26");
