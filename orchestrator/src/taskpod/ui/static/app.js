@@ -94,6 +94,7 @@
     x.className = "x " + e.stage;
     x.textContent = text;
     row.append(n, t, x);
+    if (e.id) row.id = "ev-" + e.id;
     const atBottom = step.log.scrollTop + step.log.clientHeight >= step.log.scrollHeight - 20;
     step.log.append(row);
     if (search.value) filterRow(row, search.value.toLowerCase());
@@ -114,6 +115,12 @@
     if (e.stage === "revision") {
       // A revision request comes after a finished attempt; the next attempt carries it out.
       addLine(current(attempt), e, "Revision requested from the pull request's review; the task runs again.");
+      return;
+    }
+    if (e.stage === "runner" && e.line.startsWith("TASKPOD_WAVEWORK ")) {
+      // wavework progress (BUILD_SPEC 10.6): data for the wave view, not a log line. Its links
+      // point at the log line it belongs to.
+      waveAnchor(attempt, e);
       return;
     }
     const marker = /^TASKPOD_STEP (\S+) ?(.*)$/.exec(e.line);
@@ -143,6 +150,64 @@
       attempt.status = "failed";
       attempt.paused = true;
     }
+  }
+
+  // Wave view: each progress line's id maps to a row of the log. A sub-agent's line follows the
+  // "tool: Agent <description>" row of its call; anything else maps to the row before it.
+  const anchors = new Map();
+  function waveAnchor(attempt, e) {
+    const step = current(attempt);
+    const rows = step.log.children;
+    let row = rows[rows.length - 1] || null;
+    try {
+      const data = JSON.parse(e.line.slice("TASKPOD_WAVEWORK ".length));
+      if (data.k === "agent" && data.desc) {
+        for (let i = rows.length - 1; i >= Math.max(0, rows.length - 20); i--) {
+          const text = rows[i].querySelector(".x").textContent;
+          if (text.startsWith("tool: Agent " + data.desc) || text.startsWith("tool: Task " + data.desc)) { row = rows[i]; break; }
+        }
+      }
+    } catch (err) { /* keep the previous row */ }
+    anchors.set(String(e.id), { attempt, step, row });
+  }
+  const wavesEl = document.getElementById("waves");
+  const waveOpen = new Map();  // waves you opened or closed yourself, kept across updates
+  function setWaves(html) {
+    if (!wavesEl) return;
+    wavesEl.innerHTML = html;
+    wavesEl.hidden = !html.trim();
+    wavesEl.querySelectorAll("details[data-wave]").forEach((d) => {
+      if (waveOpen.has(d.dataset.wave)) d.open = waveOpen.get(d.dataset.wave);
+    });
+    tickWaves();
+  }
+  function tickWaves() {
+    if (!wavesEl) return;
+    const now = Date.now();
+    wavesEl.querySelectorAll("[data-since]").forEach((el) => { el.textContent = duration(now - Date.parse(el.dataset.since)); });
+  }
+  function reveal(id) {
+    const a = anchors.get(id);
+    if (!a) return false;
+    shown = a.attempt === attempts[attempts.length - 1] ? null : a.attempt;
+    render();
+    a.step.toggled = true;
+    setOpen(a.step, true);
+    const target = a.row || a.step.head;
+    target.scrollIntoView({ block: "center" });
+    target.classList.add("hl");
+    setTimeout(() => target.classList.remove("hl"), 2000);
+    return true;
+  }
+  if (wavesEl) {
+    wavesEl.addEventListener("click", (ev) => {
+      const summary = ev.target.closest("summary");
+      if (summary && summary.parentElement.dataset.wave) {
+        waveOpen.set(summary.parentElement.dataset.wave, !summary.parentElement.open);
+      }
+      const link = ev.target.closest("a[data-ev]");
+      if (link && reveal(link.dataset.ev)) ev.preventDefault();
+    });
   }
 
   // The task's status decides how the latest attempt's open step ends.
@@ -285,6 +350,7 @@
 
   const source = new EventSource("/api/tasks/" + taskId + "/events");
   source.addEventListener("line", (msg) => { onLine(JSON.parse(msg.data)); schedule(); });
+  source.addEventListener("waves", (msg) => { setWaves(JSON.parse(msg.data).html); });
   source.addEventListener("status", (msg) => {
     const t = JSON.parse(msg.data);
     // Paused for the plan limit, or resumed: the header text and buttons are server-rendered.
@@ -302,7 +368,7 @@
     // Summary, PR link and questions are server-rendered: reload once the run settles.
     if (live) window.location.reload();
   });
-  setInterval(() => { if (!TERMINAL.includes(taskStatus) && taskStatus !== "needs_input") render(); }, 1000);
+  setInterval(() => { if (!TERMINAL.includes(taskStatus) && taskStatus !== "needs_input") { render(); tickWaves(); } }, 1000);
 })();
 
 // Planning questions: one question at a time, then a review step. Without JS the form shows

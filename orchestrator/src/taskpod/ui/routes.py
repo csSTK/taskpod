@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from taskpod import partial, revise, usage
+from taskpod import partial, revise, usage, wavework
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.auth import local, sessions
@@ -37,6 +37,8 @@ templates.env.filters["tokens"] = usage.format_tokens
 templates.env.filters["cost"] = usage.format_cost
 templates.env.globals["TRIGGERS"] = usage.TRIGGERS
 templates.env.globals["END_REASONS"] = usage.END_REASONS
+templates.env.filters["wave_duration"] = wavework.duration
+templates.env.filters["wave_headline"] = wavework.headline
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
                 "Install gVisor or Kata Containers for stronger isolation.")
 
@@ -241,6 +243,7 @@ async def task_page(request: Request, task_id: str):
                       partial_work=partial.links(task, request.app.state.settings.git_host),
                       usage=await usage.task_usage(s, task, repo.now()),
                       steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
+                      waves=await wavework.load(s, task),
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
 

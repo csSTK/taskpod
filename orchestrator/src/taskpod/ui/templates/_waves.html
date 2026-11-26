@@ -1,0 +1,84 @@
+{# Wave view of a wavework run (BUILD_SPEC 10.6), from taskpod/wavework.py. Rendered into the
+   task page and sent again over SSE (`waves` event) while the run goes on. #}
+{% import "_macros.html" as m %}
+{% macro since(item) -%}
+<span class="step-time"{% if item.running and item.start %} data-since="{{ item.start }}"{% endif %}>{{ item.seconds|wave_duration }}</span>
+{%- endmacro %}
+{% macro log_link(ev, text) -%}
+{% if ev %}<a href="#ev-{{ ev }}" data-ev="{{ ev }}" title="Show in the log">{{ text }}</a>{% else %}{{ text }}{% endif %}
+{%- endmacro %}
+{% macro bead_row(b) -%}
+<li class="bead" data-status="{{ b.status }}">
+  <div class="bead-head">
+    <span class="step-icon">{{ m.icon(b.icon, 16) }}</span>
+    <span class="bead-name">{{ log_link(b.ev, b.id) }} {{ b.title }}</span>
+    <span class="bead-state s-text s-{{ b.icon }}">{{ b.status_text }}</span>
+    {{ since(b) }}
+  </div>
+  {% if b.agents %}
+  <ul class="agent-list">
+    {% for a in b.agents %}
+    <li><span class="step-icon">{{ m.icon(a.icon, 14) }}</span>{{ log_link(a.ev, a.role_text) }}{% if a.type %} <span class="muted">{{ a.type }}</span>{% endif %}
+      <span class="muted">· {{ a.status_text }}</span> {{ since(a) }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</li>
+{%- endmacro %}
+{% if waves %}
+<div class="steps-head">
+  <h2 id="waves-title">Waves{% if waves.epic %} <span class="muted">· {{ waves.epic.id }}{% if waves.epic.title %} {{ waves.epic.title }}{% endif %}</span>{% endif %}</h2>
+  <span class="waves-summary" id="waves-summary">{{ waves|wave_headline }}</span>
+</div>
+{% if waves.total %}<progress class="waves-meter" max="{{ waves.total }}" value="{{ waves.done }}" aria-label="Beads done">{{ waves.done }}/{{ waves.total }}</progress>{% endif %}
+<ol class="wave-list">
+  {% for w in waves.waves %}
+  <li>
+    <details class="wave" data-wave="{{ w.n }}" data-status="{{ w.status }}"{% if w.status != "done" %} open{% endif %}>
+      <summary class="wave-head">
+        <span class="step-icon">{{ m.icon(w.icon, 18) }}</span>
+        <span class="wave-name">Wave {{ w.n }}</span>
+        <span class="muted">{{ w.beads|length }} bead{{ "s" if w.beads|length != 1 }} · {{ w.commits }} committed · {{ w.status_text }}</span>
+        {{ since(w) }}
+      </summary>
+      <ul class="bead-list">{% for b in w.beads %}{{ bead_row(b) }}{% endfor %}</ul>
+    </details>
+  </li>
+  {% endfor %}
+  {% if waves.pending %}
+  <li>
+    <details class="wave future" data-wave="pending" open>
+      <summary class="wave-head">
+        <span class="step-icon">{{ m.icon("queued", 18) }}</span>
+        <span class="wave-name">Not started</span>
+        <span class="muted">{{ waves.pending|length }} bead{{ "s" if waves.pending|length != 1 }}</span>
+      </summary>
+      <ul class="bead-list">{% for b in waves.pending %}{{ bead_row(b) }}{% endfor %}</ul>
+    </details>
+  </li>
+  {% endif %}
+  {% if waves.others %}
+  <li>
+    <details class="wave" data-wave="others"{% if waves.others|selectattr("running")|list %} open{% endif %}>
+      <summary class="wave-head">
+        <span class="step-icon">{{ m.icon("running" if waves.others|selectattr("running")|list else "done", 18) }}</span>
+        <span class="wave-name">Other sub-agents</span>
+        <span class="muted">test gate, branch review and fixes</span>
+      </summary>
+      <ul class="agent-list wide">
+        {% for a in waves.others %}
+        <li><span class="step-icon">{{ m.icon(a.icon, 14) }}</span>{{ log_link(a.ev, a.desc or a.role_text) }}{% if a.type %} <span class="muted">{{ a.type }}</span>{% endif %}
+          <span class="muted">· {{ a.status_text }}</span> {{ since(a) }}</li>
+        {% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% endif %}
+  {% if waves.earlier %}
+  <li class="wave-note muted">Done before this run: {% for b in waves.earlier %}{{ b.id }}{{ ", " if not loop.last }}{% endfor %}</li>
+  {% endif %}
+  {% if waves.pushed %}
+  <li class="wave-note muted">next-task pushed the epic at {{ waves.pushed[11:19] }}; the runner then pushes the work branch.</li>
+  {% endif %}
+</ol>
+{% endif %}

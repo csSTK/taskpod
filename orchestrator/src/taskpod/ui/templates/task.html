@@ -148,6 +148,9 @@
   {% endif %}
 </section>
 {% endif %}
+  {% if task.pipeline == "wavework" %}
+  <section class="waves-card" id="waves" aria-labelledby="waves-title"{% if not waves %} hidden{% endif %}>{% include "_waves.html" %}</section>
+  {% endif %}
   <div class="run-body">
     <aside class="run-side" aria-label="Run navigation">
       <h2 class="side-title">Attempts</h2>

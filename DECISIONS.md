@@ -85,6 +85,50 @@ timeouts (wavework 6 h) can be tuned from data.
 - **Metrics:** histograms and counters are observed when an attempt ends (in the process that ends
   it), and `taskpod_attempts_last_30d` is read from Postgres at scrape time. `end_reason` labels
   are limited to the known codes (`other` for anything else).
+## Wavework progress on the task page
+
+BUILD_SPEC 10.5 and 10.6: the task page of a wavework task shows waves, beads and sub-agents.
+
+- **Where the data comes from.** wavework's dashboard (which records waves explicitly through
+  `record.mjs`) is off in pods, so nothing states the waves. The runner reads them from what it
+  already has: the `next-task` session's stream-JSON and beads. `runner/waves.jq`, included by
+  `condense.jq` (now run with `-L <lib dir>`), prints `TASKPOD_WAVEWORK <json>` lines while
+  `TASKPOD_WAVE_EPIC` is set, which `wavework.sh` does for `next-task` only. Extraction in the
+  runner keeps the full stream out of the database; the stateful part (waves, states, durations)
+  is in the orchestrator (`taskpod/wavework.py`), so it can be re-derived from stored events and
+  tested without images. No table or migration: the lines are ordinary `task_events`.
+- **Verified formats** (Claude Code 2.1.332 on this machine, by reading the CLI bundle and real
+  wavework transcripts; a live headless session was not run for this):
+  - Sub-agents are `tool_use` blocks named `Agent` (older CLIs: `Task`) with `description`,
+    `subagent_type`, `prompt`; wavework's implementer prompt starts `Implement bead <id>`
+    (next-task-plan's hand-off template), reviewers get `Bead: <id>` and a "Review <id>" description.
+  - The result is a `tool_result` for that call id; the user message's `tool_use_result` carries
+    `status` (`completed`, `async_launched`), `agentId` and `totalDurationMs`, and the text ends with
+    `agentId: <id>`. That is how an agent result is recognised without state in jq.
+  - A background agent finishes with `{"type":"system","subtype":"task_notification","task_id",
+    "tool_use_id","status","summary",...}` (stream-JSON), interactively a `<task-notification>` user
+    message with `<tool-use-id>` and `<status>`; both are handled. The sandbox sets
+    `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so agents normally run in the foreground.
+  - Review rounds go back to the implementer with `SendMessage` `{"to": <agentId>}`.
+  - next-task commits each child as `<child title> (<child-id>)` (next-task step 6), closes with
+    `bd close <id> "<reason>"` and blocks with `bd update <id> --status blocked`.
+  - beads 1.3.4 (`taskpod-runner-wavework`): `bd list --parent <epic> --all --brief --limit 0 --json`
+    returns an array of `{id, title, status, dependencies: [{depends_on_id, type}]}`; `blocks`
+    dependencies order the waves. Without `--all` closed children are left out, without `--limit 0`
+    at most 50.
+- **Only the top-level session counts** (`parent_tool_use_id` null): a sub-agent's own `git commit`
+  or `bd` call is not progress. A `git commit` command counts as the commit when it is issued, not
+  when it succeeds (the jq filter has no state); a failing commit is retried by next-task anyway.
+- **Waves are inferred**, as next-task runs them: a new wave starts with an implementer for a bead
+  in no wave once every bead of the current wave is committed, blocked or failed. The total is an
+  estimate (`~N`): waves so far plus the longest blocking chain among beads not started. File-set
+  overlaps that push a bead to a later wave are not visible, so the estimate can be low.
+- **Live updates** use the existing SSE stream: a `waves` event with the panel's HTML (same Jinja
+  template as the page, so there is one renderer) after the lines that changed it and on status
+  changes. Running durations tick in the browser (`data-since`). The progress lines are hidden in
+  the step log; links in the panel open the step and scroll to the sub-agent's `tool: Agent …` line.
+- **Privacy.** The lines carry ids, titles (cut to 160 characters), descriptions and agent types,
+  never prompts or reports, and go through the same redaction as every log line.
 
 ## Keep the work of a failed run
 

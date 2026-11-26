@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import branches, service, usage
+from taskpod import branches, service, usage, wavework
 from taskpod.auth import local, sessions
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
@@ -337,10 +337,16 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
                 select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.id > last_id)
                 .order_by(TaskEvent.id).limit(500))).scalars().all()
             task = await s.get(Task, task_id)
+            waves = None
+            if task.pipeline == "wavework" and (task.status != last_status
+                                                or any(wavework.is_progress_event(e.stage, e.line) for e in rows)):
+                waves = wavework.render(await wavework.load(s, task))
         for e in rows:
             last_id = e.id
             data = json.dumps({"id": e.id, "at": e.at.isoformat(), "stage": e.stage, "line": e.line})
             yield f"id: {e.id}\nevent: line\ndata: {data}\n\n"
+        if waves is not None:  # after the lines, so the page knows the log rows it links to
+            yield f"event: waves\ndata: {json.dumps({'html': waves})}\n\n"
         if task.status != last_status:
             last_status = task.status
             yield f"event: status\ndata: {json.dumps(service.task_json(task, with_prompt=False))}\n\n"
