@@ -46,7 +46,10 @@ run_wavework() {
     || finish clone_failed "" "local clone failed"
   cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
   base_sha="$(git rev-parse HEAD)"
+  # Both read by save_partial in entrypoint.sh, which sources this file.
+  # shellcheck disable=SC2034
   BASE_SHA="$base_sha"
+  # shellcheck disable=SC2034
   WAVEWORK_ORIGIN="$origin"  # save_partial also keeps waves already pushed there
 
   # 2. Preconditions, before any model call. Taskpod never runs `wavework init`.
@@ -134,6 +137,7 @@ answer instead of an option."
       fail_with_partial error "next-task stopped before pushing. ${SUMMARY}"
     fi
   fi
+  # shellcheck disable=SC2034  # read by save_partial in entrypoint.sh
   SAVE_ENABLED=""
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
     finish error "" "the base branch was rewritten during the run"

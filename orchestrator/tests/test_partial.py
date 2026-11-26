@@ -8,8 +8,12 @@ from conftest import make_settings
 from taskpod import service
 from taskpod.db.models import Task
 from taskpod.worker import Worker
-from test_web import TASK, csrf, web  # noqa: F401  (web is a fixture)
+import test_web
+from test_web import TASK, csrf
+
 from test_worker import events, load, ok_message, submit
+
+web = test_web.web  # the shared app fixture
 
 
 def env_of(cluster, name) -> dict:

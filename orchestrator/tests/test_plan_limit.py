@@ -11,8 +11,12 @@ from taskpod.config import ConfigError, Settings
 from taskpod.db import repo
 from taskpod.db.models import Task
 from taskpod.worker import PLAN_LIMIT_MARGIN, Worker, parse_termination_message, plan_limit_resume_at
-from test_web import TASK, csrf, web  # noqa: F401 (fixture)
+import test_web
+from test_web import TASK, csrf
+
 from test_worker import events, load, submit
+
+web = test_web.web  # the shared app fixture
 
 RESETS_AT = int((datetime.now(timezone.utc) + timedelta(hours=2)).timestamp())
 
