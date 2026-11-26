@@ -26,6 +26,29 @@
   </form>
   {% endif %}
 </section>
+<section class="card" id="usage-summary">
+  <h2>Runs in the last 30 days</h2>
+  {% if usage_summary %}
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Pipeline</th><th>Tasks</th><th>Runs</th><th>Run time median / p90</th><th>Turns median / p90</th><th>Hit max turns</th><th>Hit time limit</th><th>API-equivalent cost</th></tr></thead>
+    <tbody>
+    {% for p in usage_summary %}
+    <tr><td>{{ p.pipeline }}</td><td>{{ p.tasks }}</td><td>{{ p.runs }}</td>
+      <td>{{ p.median_seconds|duration }} / {{ p.p90_seconds|duration }}</td>
+      <td>{{ p.median_turns if p.median_turns is not none else "–" }} / {{ p.p90_turns if p.p90_turns is not none else "–" }} <span class="muted">of {{ p.max_turns }}</span></td>
+      <td>{{ "%.0f"|format(p.max_turns_share * 100) }}%</td>
+      <td>{{ "%.0f"|format(p.timeout_share * 100) }}% <span class="muted">of {{ p.timeout_seconds|duration }}</span></td>
+      <td>{{ p.cost_usd|cost }}{% if p.unknown_usage %} <span class="muted" title="Runs that ended without reporting their usage">({{ p.unknown_usage }} unknown)</span>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% set all_hints = usage_summary|map(attribute="hints")|sum(start=[]) %}
+  {% if all_hints %}<ul class="hints" id="tuning-hints">{% for h in all_hints %}<li>{{ h }}</li>{% endfor %}</ul>{% endif %}
+  <p class="muted small">Runs are attempts that got a sandbox. Run time is from the pod's start to its end. Turns of a wavework run add up its Claude Code sessions; max turns applies to each session. Cost is Claude Code's estimate at API list prices, not a bill.</p>
+  {% else %}<p class="muted">No runs in the last 30 days.</p>{% endif %}
+</section>
 <section class="card">
   <h2>All tasks</h2>
   {% include "_task_table.html" %}

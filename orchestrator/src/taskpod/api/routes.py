@@ -12,8 +12,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import branches, service
+from taskpod import branches, service, usage
 from taskpod.auth import local, sessions
+from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.service import ServiceError
 
@@ -206,14 +207,18 @@ async def list_tasks(request: Request, all: int = 0):
     async with _db(request) as s:
         user = await _user(request, s)
         tasks = await service.visible_tasks(s, user, all_users=bool(all))
-        return {"tasks": [service.task_json(t, with_prompt=False) for t in tasks]}
+        figures = await usage.list_figures(s, [t.id for t in tasks])
+        # The list carries the totals only (null before a run); GET /api/tasks/{id} has every attempt.
+        return {"tasks": [service.task_json(t, with_prompt=False, usage_data={"totals": figures.get(t.id)})
+                          for t in tasks]}
 
 
 @router.get("/api/tasks/{task_id}")
 async def get_task(request: Request, task_id: str):
     async with _db(request) as s:
         user = await _user(request, s)
-        return service.task_json(await service.get_task(s, user, task_id))
+        task = await service.get_task(s, user, task_id)
+        return service.task_json(task, usage_data=await usage.task_usage(s, task, repo.now()))
 
 
 @router.post("/api/tasks/{task_id}/cancel")

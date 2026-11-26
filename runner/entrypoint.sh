@@ -30,6 +30,8 @@ BASE_SHA=""        # the commit the work started from (base branch, or TASKPOD_C
 PARTIAL_BRANCH=""  # set once partial work is on the remote work branch
 PARTIAL_COMMIT=""
 CLAUDE_PID=""
+CLAUDE_LOG_RUNNING=""  # stream-json log of the session in progress, for its usage on SIGTERM
+USAGE_PARTS=""         # usage.jq output of each finished session, one per line
 TIMED_OUT=""
 
 RESETS_AT=""  # plan_limit: when the limit resets (epoch seconds), set by classify
@@ -38,19 +40,44 @@ log() { echo "[taskpod] $*"; }
 # line like any other; the page groups the log lines after it under this step.
 step() { echo "TASKPOD_STEP $1 $2"; }
 
+# add_usage <log file>: adds the usage figures of one Claude Code session (usage.jq).
+add_usage() {
+  local part
+  part="$(grep -F -e '"type":"result"' -e '"type":"assistant"' "$1" 2>/dev/null \
+    | jq -nR -c -f "$LIB_DIR/usage.jq" 2>/dev/null || true)"
+  [ -z "$part" ] || USAGE_PARTS="${USAGE_PARTS}${part}"$'\n'
+}
+
+# sum_usage: the usage of all sessions of this attempt as one compact object (BUILD_SPEC 10.3),
+# or nothing before the first session. `partial` when a session's figures are estimated.
+sum_usage() {
+  [ -n "$USAGE_PARTS" ] || return 0
+  printf '%s' "$USAGE_PARTS" | jq -s -c '
+    def total(f): map(f // 0) | add;
+    {sessions: total(.sessions), turns: total(.turns), peak_turns: (map(.peak_turns // 0) | max),
+     input_tokens: total(.input_tokens), output_tokens: total(.output_tokens),
+     cache_read_tokens: total(.cache_read_tokens), cache_creation_tokens: total(.cache_creation_tokens),
+     cost_usd: (map(.cost_usd | numbers) | if length > 0 then add * 10000 | round / 10000 else null end),
+     models: ([.[].models[]?] | unique | .[:4]), claude_ms: total(.claude_ms)}
+    + (if any(.[]; .partial == true or .cost_usd == null) then {partial: true} else {} end)' 2>/dev/null || true
+}
+
 # write_result <result> [commit] [summary]: writes the termination message. Truncates the summary
-# by bytes until it fits. A plan_limit result carries `resets_at` when Claude Code reported it, and
-# a failed run that pushed partial work carries `partial_branch` (BUILD_SPEC 10.3).
+# by bytes until it fits. A plan_limit result carries `resets_at` when Claude Code reported it, a
+# failed run that pushed partial work carries `partial_branch`, and once a session ran, `usage`
+# holds the attempt's turns, tokens and API-equivalent cost (BUILD_SPEC 10.3).
 write_result() {
-  local result="$1" commit="${2:-}" summary="${3:-}" limit=2000 message clipped
+  local result="$1" commit="${2:-}" summary="${3:-}" limit=2000 message clipped usage
+  usage="$(sum_usage)"
   while :; do
     # iconv -c drops a multi-byte character cut in half by head -c.
     clipped="$(printf '%s' "$summary" | head -c "$limit" | iconv -f UTF-8 -t UTF-8 -c || true)"
     message="$(jq -cn --arg r "$result" --arg c "$commit" --arg s "$clipped" --arg ra "$RESETS_AT" \
-      --arg p "$PARTIAL_BRANCH" \
+      --arg p "$PARTIAL_BRANCH" --arg u "$usage" \
       '{result: $r} + (if $c != "" then {commit: $c} else {} end) + (if $s != "" then {summary: $s} else {} end)
        + (if $r == "plan_limit" and ($ra | test("^[0-9]+$")) then {resets_at: ($ra | tonumber)} else {} end)
-       + (if $p != "" then {partial_branch: $p} else {} end)')"
+       + (if $p != "" then {partial_branch: $p} else {} end)
+       + (if $u != "" then {usage: ($u | fromjson)} else {} end)')"
     [ "$(printf '%s' "$message" | wc -c)" -le "$MAX_MESSAGE_BYTES" ] && break
     limit=$((limit / 2))
   done
@@ -114,6 +141,7 @@ run_claude() {
     < /dev/null > "$logfile" 2> "$logfile.stderr" &
   pid=$!
   CLAUDE_PID=$pid
+  CLAUDE_LOG_RUNNING="$logfile"
   tail -n +1 -f --pid="$pid" "$logfile" | jq -R -r --unbuffered -f "$LIB_DIR/condense.jq" &
   follower=$!
 
@@ -144,6 +172,8 @@ run_claude() {
   wait "$pid" 2>/dev/null || true
   wait "$follower" 2>/dev/null || true
   CLAUDE_PID=""
+  CLAUDE_LOG_RUNNING=""
+  add_usage "$logfile"
   return 0
 }
 
@@ -236,6 +266,9 @@ on_term() {
     summary="The task reached its time limit"
   fi
   log "received SIGTERM; stopping"
+  # The session in progress has no result event yet: its figures are estimated (usage.jq).
+  [ -z "$CLAUDE_LOG_RUNNING" ] || add_usage "$CLAUDE_LOG_RUNNING"
+  CLAUDE_LOG_RUNNING=""
   write_result "$code" "" "$summary"
   stop_claude
   RETRY_ATTEMPTS=1 save_partial "stopped" "$TERM_PUSH_TIMEOUT"

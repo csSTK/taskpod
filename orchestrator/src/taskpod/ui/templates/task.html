@@ -171,6 +171,7 @@
       <p class="steps-foot muted">Open a step to see its log, or <a href="/tasks/{{ task.id }}/log.txt" download>download the raw log</a>.</p>
     </section>
   </div>
+  {% include "_usage.html" %}
   <details class="card prompt" id="prompt">
     <summary>Prompt</summary>
     <pre class="summary">{{ task.prompt }}</pre>

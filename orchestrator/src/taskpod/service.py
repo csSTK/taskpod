@@ -15,7 +15,7 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskpod import branches, partial, questions, revise, scope, vault
+from taskpod import branches, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
@@ -85,7 +85,7 @@ def me(user: User, settings: Settings) -> dict:
     }
 
 
-def task_json(task: Task, *, with_prompt: bool = True) -> dict:
+def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None = None) -> dict:
     data = {
         "id": str(task.id),
         "user_id": str(task.user_id),
@@ -125,6 +125,8 @@ def task_json(task: Task, *, with_prompt: bool = True) -> dict:
     }
     if with_prompt:
         data["prompt"] = task.prompt
+    if usage_data is not None:  # time, turns, tokens and API-equivalent cost (taskpod.usage)
+        data["usage"] = usage_data
     return data
 
 
@@ -312,6 +314,7 @@ async def cancel_task(s: AsyncSession, user: User, task_id: str) -> Task:
         raise ServiceError(409, "not_cancellable", f"A task that is {task.status} cannot be cancelled.")
     task.status = TaskStatus.CANCELLED
     task.finished_at = repo.now()
+    await usage.end_attempt(s, task, "cancelled", task.finished_at)
     who = "its submitter" if task.user_id == user.id else f"admin {user.subject}"
     await repo.add_event(s, task.id, "orchestrator", f"cancelled by {who}", Redactor())
     audit(log, "task_cancelled", user_id=str(user.id), task_id=str(task.id))
@@ -346,6 +349,7 @@ async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: s
         await repo.resume_task(s, task, "started by its submitter")
     else:
         task.status = TaskStatus.QUEUED
+        await usage.mark_queued(s, task, repo.now())
         await repo.add_event(s, task.id, "orchestrator", f"started by its submitter{note}", Redactor())
     audit(log, "task_started", user_id=str(user.id), task_id=str(task.id))
     return task

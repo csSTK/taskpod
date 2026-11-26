@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -114,6 +114,37 @@ class TaskEvent(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     stage: Mapped[str] = mapped_column(Text)
     line: Mapped[str] = mapped_column(Text)
+
+
+class TaskAttempt(Base):
+    """One run of a task (BUILD_SPEC 7): when it waited, ran and ended, and what it used.
+
+    The usage figures come from the runner's termination message; they are null when the pod
+    ended without one, and `usage_partial` when the runner had to estimate them.
+    """
+    __tablename__ = "task_attempts"
+    __table_args__ = (UniqueConstraint("task_id", "attempt"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    attempt: Mapped[int] = mapped_column(Integer)
+    trigger: Mapped[str] = mapped_column(Text)  # see taskpod.usage.TRIGGERS
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # got a slot, Job created
+    pod_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    end_reason: Mapped[str | None] = mapped_column(Text)  # runner result code, or what ended it
+    max_turns: Mapped[int | None] = mapped_column(Integer)
+    sessions: Mapped[int | None] = mapped_column(Integer)
+    turns: Mapped[int | None] = mapped_column(Integer)
+    peak_turns: Mapped[int | None] = mapped_column(Integer)  # most turns of one session
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    cache_read_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    cache_creation_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    cost_usd: Mapped[float | None] = mapped_column(Float)  # API-equivalent estimate, not a bill
+    models: Mapped[str | None] = mapped_column(Text)  # comma-separated
+    usage_partial: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 class ScopeStatus:

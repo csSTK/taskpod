@@ -45,6 +45,46 @@ repository has `dev`.
   cached in memory per repository for 60 s; the forms fill a `<datalist>` from it with a few lines
   of JS when the repository changes. A cache in memory is fine here: nothing depends on it for
   correctness, and a miss only costs one more API call.
+## Usage figures per attempt
+
+Time, turns, tokens and the API-equivalent cost of every run, so `max_turns` (400) and the
+timeouts (wavework 6 h) can be tuned from data.
+
+- **Per attempt, in a new table** `task_attempts` (migration 0007), not columns on `tasks`: a task
+  has many attempts (answers, run again or continue, revise, plan limit resumes), and the tuning
+  questions are about single runs. A row is opened where `tasks.attempt` is set (`repo.py`), with
+  the trigger; the worker sets `started_at` (slot), `pod_started_at` (container start time from the
+  pod status, else when the worker saw it) and ends it once: from the runner's result, else in
+  `_finish` (reason: the failure reason or status), or on cancel. Later calls change nothing, so the
+  PR step after `ok` keeps `ok` as the end reason. Tasks running during the upgrade get a row with
+  trigger `unknown` when their attempt starts or ends.
+- **Field names verified in the CLI source** (Claude Code 2.1.332, the zod schema of the
+  `result` message; the runner pins 2.1.311, where `modelUsage` and `total_cost_usd` already
+  existed: the entrypoint's failure-sample filter strips `.modelUsage` from real results):
+  `num_turns`, `duration_ms`, `total_cost_usd` ("an estimate, not a billing statement"),
+  `usage` ("MAIN AGENT LOOP ONLY … Prefer modelUsage for token/cost accounting") and
+  `modelUsage` (per model `inputTokens`, `outputTokens`, `cacheReadInputTokens`,
+  `cacheCreationInputTokens`, `costUSD`; covers the main loop, Task sub-agents and internal
+  calls). So the runner sums `modelUsage` and takes `total_cost_usd`; `usage` is not used. A `-p`
+  run is one query, so the last result event of a session carries its totals. The kept captures in
+  `runner/tests/fixtures` had their usage removed, so `usage.from-source.jsonl` is built from that
+  schema, not captured.
+- **Sessions are summed per attempt** (wavework: text-to-task and next-task). `turns` is the sum;
+  `peak_turns` the most of one session, since `--max-turns` applies per session.
+- **Without a result event** (time limit, SIGTERM) the runner estimates from the assistant messages
+  (each `message.id` once, the last copy; sub-agent messages add tokens, only main-loop messages
+  count as turns), with no cost, and marks the figures `partial`. A pod that ends without any
+  termination message (killed, OOM) has no figures: the row's usage columns stay null and the page
+  says "unknown". A cancelled running attempt also stays unknown: the sweep deletes its pod
+  without reading a result.
+- **"API-equivalent cost"** everywhere, with a note that subscriptions are not billed per token.
+- **Run time** is pod start to end; the queue wait (queued to slot) is shown separately.
+- **Admin summary** covers attempts that got a slot and ended in the last 30 days, per pipeline,
+  computed in Python (nearest-rank percentiles). Hints: a limit hit by at least 10% of runs, or
+  headroom when at least 10 runs stayed under half of the limit.
+- **Metrics:** histograms and counters are observed when an attempt ends (in the process that ends
+  it), and `taskpod_attempts_last_30d` is read from Postgres at scrape time. `end_reason` labels
+  are limited to the known codes (`other` for anything else).
 
 ## Keep the work of a failed run
 

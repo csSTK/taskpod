@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import early_death, metrics, partial, revise, scope, vault
+from taskpod import early_death, metrics, partial, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
@@ -62,6 +62,7 @@ class RunnerResult:
     summary: str | None = None
     resets_at: datetime | None = None  # plan_limit: when the limit resets, if Claude Code said
     partial_branch: str | None = None  # a failed run pushed its partial work there (BUILD_SPEC 10.3)
+    usage: usage.Usage | None = None  # turns, tokens and API-equivalent cost of the attempt
 
 
 def parse_termination_message(message: str | None) -> RunnerResult | None:
@@ -81,7 +82,8 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
     partial_branch = data.get("partial_branch")
     return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"),
                         resets_at=resets_at,
-                        partial_branch=partial_branch if isinstance(partial_branch, str) else None)
+                        partial_branch=partial_branch if isinstance(partial_branch, str) else None,
+                        usage=usage.parse_usage(data.get("usage")))
 
 
 def plan_limit_resume_at(resets_at: datetime | None, at: datetime, retry_seconds: int) -> datetime:
@@ -204,6 +206,7 @@ class Worker:
                 what = "merged its pull request" if task.depends_pending == "merged" else "opened its pull request"
                 task.status = TaskStatus.QUEUED
                 task.depends_pending = None
+                await usage.mark_queued(s, task, now())
                 await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                      f"queued: task {task.depends_on.hex[:8]} {what}", Redactor())
                 audit(log, "task_released", task_id=str(task.id), depends_on=str(task.depends_on))
@@ -235,6 +238,7 @@ class Worker:
                     task.status = TaskStatus.STARTING
                     task.job_name = jobs.job_name(task)
                     task.started_at = task.started_at or now()
+                    await usage.start_attempt(s, task, now(), self.settings.max_turns)
                     total += 1
                     wavework += task.pipeline == "wavework"
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
@@ -262,6 +266,7 @@ class Worker:
                 await self._stream_logs(s, task, pod.name)
                 if task.status == TaskStatus.STARTING and pod.started:
                     task.status = TaskStatus.RUNNING
+                    await usage.pod_started(s, task, pod.started_at or now())
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "running", Redactor())
 
             if job.failed_reason == "DeadlineExceeded":
@@ -374,6 +379,8 @@ class Worker:
             return
         task.summary = result.summary
         task.commit_sha = result.commit
+        await usage.end_attempt(s, task, "timeout" if timed_out and result.result != "ok" else result.result,
+                                pod.finished_at or now(), result.usage, pod_started_at=pod.started_at)
         if result.result != "ok" and partial.accept_partial_branch(task, result.partial_branch):
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"partial work saved on {task.work_branch} ({result.commit or 'no commit'})", Redactor())
@@ -703,6 +710,8 @@ class Worker:
         if status in TaskStatus.TERMINAL:
             task.finished_at = now()
             metrics.observe_finished(task)
+        # Ends the attempt unless its result already did (then the reason is the runner's code).
+        await usage.end_attempt(s, task, reason or status, now())
         line = status if reason is None else f"{status}: {reason}"
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, line, Redactor())
         audit(log, "task_" + status, task_id=str(task.id), user_id=str(task.user_id), reason=reason)
