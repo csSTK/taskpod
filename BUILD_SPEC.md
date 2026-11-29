@@ -419,7 +419,7 @@ Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and
 
 Extra plain environment from chart values `sandbox.env` (all repositories) and `sandbox.repoEnv` (`"owner/name": {...}`, wins over `env`), after the variables above, plus `TASKPOD_EXTRA_ENV` with their names. Names starting with `TASKPOD_`, `ANTHROPIC_` or `CLAUDE_CODE_`, the proxy variables, `DISABLE_AUTOUPDATER`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `HOME` and `PATH` are rejected at install and at orchestrator start.
 
-The prompt is mounted as a file at `/task/prompt.md` from the same Secret.
+The prompt is mounted as a file at `/task/prompt.md` from the same Secret, and screenshots of a scoping chat as `/task/attachments/<n>.<ext>` (section 15.2).
 
 The Git token is not an environment variable. It is a GitHub App installation token for this one repository (`contents: write` only), stored under key `git-token` in the per-task Secret and mounted as the file `/secrets/git/token` through a normal volume mount, without `subPath`, so the kubelet picks up updates. The git credential helper reads that file on every git call. The orchestrator replaces the token every 45 minutes (section 9), so a push late in a long task still works.
 
@@ -629,6 +629,17 @@ A user can talk the next task through with an agent before the task exists (page
 - **Privacy.** A chat is visible only to its user, admins included.
 - **Data.** Tables `scope_sessions` (repo, base branch, status `queued|running|idle|closed`, turn, job name, draft JSON, created task) and `scope_messages` (role `user|agent|error|restart`, text, options JSON, the agent's tool lines JSON).
 - **API.** `GET/POST /api/scopes`, `GET /api/scopes/{id}`, `POST /api/scopes/{id}/messages` (`{"message"}`), `POST /api/scopes/{id}/task` (optional `{"title", "prompt", "base_branch"}`; `base_branch` replaces the chat's).
+
+### 15.2 Screenshots in scoping chats
+
+A user message of a scoping chat can carry screenshots, e.g. of a bug or a design. The agent of every later turn, and every run of the task created from the chat, can look at them. They never enter the repository and are deleted once the task is done.
+
+- **Upload.** The chat forms (new chat and each message) take up to 4 images per message (`screenshots`, multipart), and images pasted into the message box. The page shrinks large images in the browser to a long edge of 1568 px (Claude scales larger images down anyway), as PNG, else JPEG. The API takes `"screenshots": [{"name", "data"}]` (base64) on `POST /api/scopes` and `POST /api/scopes/{id}/messages`.
+- **Limits.** PNG, JPEG, GIF or WebP, recognized by their first bytes (the file name and the browser's type are ignored); at most 450 KB each, 8 and 600 KB per chat. Rejected uploads are a 422 `invalid_screenshot`; the page keeps the typed message.
+- **In the sandbox.** The images are keys `attachment-<n>.<ext>` (`data`, base64) of the per-task Secret and are mounted with the prompt as `/task/attachments/<n>.<ext>`, numbered in chat order. A scoping turn's prompt names them under their message; a task's prompt gets a section "Screenshots" with each path, its name and its message, and tells the agent to look at them with the Read tool and not to copy them into the repository. A Secret holds at most 1 MiB: images that do not fit next to the prompt are left out, oldest first, and a task's prompt says how many.
+- **Viewing.** `GET /scope/{id}/screenshots/{n}` and `GET /api/scopes/{id}/screenshots/{n}` return an image of the user's own chat, with its sniffed type, `nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and `Cache-Control: private, no-store`. The chat shows thumbnails; the task page tells its submitter how many screenshots go with the task.
+- **Deletion.** The bytes are deleted (the row stays, so the chat can show "Screenshot deleted"): when the task created from the chat becomes `done`, i.e. its pull request was opened or updated, with a task event; when the chat is closed without a task; and by housekeeping, for `failed` and `cancelled` tasks after `TASKPOD_BRANCH_RETENTION_DAYS` (until then "Run again" still has them) and for chats without a task untouched for `TASKPOD_NEEDS_INPUT_DAYS`. A revision of a done task runs without them.
+- **Data.** Table `scope_attachments` (chat, message, name, MIME type, size, bytes or NULL, deleted at).
 
 ---
 

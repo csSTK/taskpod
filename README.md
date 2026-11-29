@@ -32,6 +32,8 @@ runs with the Claude credentials of the person who submitted it. One install ser
   them on the task page and the task runs again.
 - Before submitting, you can scope the next task in a chat with an agent that reads the
   repository (page **Scope**). It keeps a task draft up to date, and **Create task** submits it.
+  You can attach or paste screenshots; the agent and the task's run see them, and they are
+  deleted once the task's pull request is opened.
 
 ## Install
 

@@ -3,6 +3,25 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Screenshots in scoping chats
+
+- **Deleted when the task is done.** The user's choice: once the pull request is opened (or a
+  revision updated it), nothing needs the screenshots. A revision of a done task therefore runs
+  without them. `failed` and `cancelled` tasks keep them for "Run again", up to the branch
+  retention; chats closed without a task delete them at once, abandoned ones after the
+  needs-input period. Both reuse existing settings instead of a new one.
+- **Postgres, not object storage.** At most 600 KB per chat, deleted soon after: a bytea column
+  needs no new component. Deleting sets `data` to NULL and keeps the row, so the chat can show
+  that a screenshot was there.
+- **Delivered through the per-task Secret.** The sandbox has no network path to the
+  orchestrator, and the prompt already comes from that Secret, which is deleted with the Job.
+  The 1 MiB Secret limit sets the size limits: 600 KB raw is about 800 KB in base64, leaving room
+  for the prompt; `attachments.fit` drops the oldest images when a long chat's prompt needs more.
+- **Shrunk in the browser.** No image library on the server: the page scales screenshots to
+  1568 px on the long edge (Claude's own limit before it scales down) and tries PNG, then JPEG.
+  The server only checks the type by its first bytes and the size.
+- **Only the submitter sees them**, like the chat itself; admins don't.
+
 ## Robust starts: early sandbox death and the base branch check
 
 Scoping chat eeb0be32 failed because its sandbox container was killed with exit 143 milliseconds

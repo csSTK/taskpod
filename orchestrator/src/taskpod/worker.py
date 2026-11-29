@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import early_death, metrics, partial, revise, scope, usage, vault
+from taskpod import attachments, early_death, metrics, partial, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
@@ -330,9 +330,15 @@ class Worker:
             prompt += partial.continue_note(task)
         elif task.continue_branch:  # a revision: the request is the last part of the prompt
             prompt = revise.compose(prompt, await repo.latest_event(s, task.id, revise.STAGE))
+        shots = await attachments.live_for_task(s, task.id)
+        if shots:  # screenshots from the scoping chat (BUILD_SPEC 15.2)
+            shots, omitted = attachments.fit(shots, prompt)
+            texts = dict((await s.execute(select(ScopeMessage.id, ScopeMessage.text).where(
+                ScopeMessage.id.in_([m.message_id for m in shots])))).all())
+            prompt += attachments.task_section(shots, texts, omitted)
         secret = jobs.task_secret(task, settings, claude_token=claude_token, git_token=git_token,
-                                  prompt=prompt, minted_at=now().isoformat())
-        manifest = jobs.job_manifest(task, settings, runtime_class=isolation.runtime_class)
+                                  prompt=prompt, minted_at=now().isoformat(), attachments=shots)
+        manifest = jobs.job_manifest(task, settings, runtime_class=isolation.runtime_class, attachments=shots)
         del claude_token, git_token
 
         await self.cluster.create_secret(secret)
@@ -602,14 +608,24 @@ class Worker:
         except (vault.VaultError, GitHostError) as exc:
             await self._end_scope_turn(s, sc, error=str(exc))
             return
-        messages = (await s.execute(select(ScopeMessage.role, ScopeMessage.text)
+        messages = (await s.execute(select(ScopeMessage.id, ScopeMessage.role, ScopeMessage.text)
                                     .where(ScopeMessage.session_id == sc.id).order_by(ScopeMessage.id))).all()
-        prompt = scope.compose_prompt(sc.repo, sc.base_branch, [tuple(m) for m in messages], scope.load_draft(sc.draft))
+        draft = scope.load_draft(sc.draft)
+        shots = await attachments.live_for_session(s, sc.id)
+        # Screenshots that do not fit next to the prompt are left out, oldest first. fit() keeps
+        # room for the few lines that name them.
+        shots, _ = attachments.fit(shots, scope.compose_prompt(sc.repo, sc.base_branch,
+                                                               [(r, t) for _, r, t in messages], draft))
+        paths: dict[int, list[str]] = {}
+        for m in shots:
+            paths.setdefault(m.message_id, []).append(m.path)
+        prompt = scope.compose_prompt(sc.repo, sc.base_branch,
+                                      [(r, t, paths.get(i, [])) for i, r, t in messages], draft)
         sc.turn += 1
         run = scope.ScopeRun(id=sc.id, user_id=sc.user_id, repo=sc.repo, base_branch=sc.base_branch, attempt=sc.turn)
         secret = jobs.task_secret(run, self.settings, claude_token=claude_token, git_token=git_token,
-                                  prompt=prompt, minted_at=now().isoformat())
-        manifest = jobs.job_manifest(run, self.settings, runtime_class=isolation.runtime_class)
+                                  prompt=prompt, minted_at=now().isoformat(), attachments=shots)
+        manifest = jobs.job_manifest(run, self.settings, runtime_class=isolation.runtime_class, attachments=shots)
         del claude_token, git_token
         sc.job_name = jobs.job_name(run)
         await self.cluster.create_secret(secret)
@@ -710,6 +726,12 @@ class Worker:
         if status in TaskStatus.TERMINAL:
             task.finished_at = now()
             metrics.observe_finished(task)
+        if status == TaskStatus.DONE:  # the PR is open: the scoping screenshots are no longer needed
+            deleted = await attachments.delete_for_task(s, task.id, now())
+            if deleted:
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                     f"deleted {deleted} screenshot{'s' if deleted != 1 else ''} from the scoping chat",
+                                     Redactor())
         # Ends the attempt unless its result already did (then the reason is the runner's code).
         await usage.end_attempt(s, task, reason or status, now())
         line = status if reason is None else f"{status}: {reason}"
@@ -747,6 +769,7 @@ class Worker:
     async def housekeeping(self) -> None:
         try:
             await self.expire_needs_input()
+            await self.delete_stale_screenshots()
             await self.delete_stale_branches()
             await self.delete_old_events()
         except Exception:
@@ -767,6 +790,11 @@ class Worker:
                 await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                      f"cancelled: no answers within {self.settings.needs_input_days} days", Redactor())
                 audit(log, "task_cancelled", task_id=str(task.id), reason="needs_input_expired")
+
+    async def delete_stale_screenshots(self) -> int:
+        async with self.sessions() as s, s.begin():
+            return await attachments.delete_stale(s, now(), failed_days=self.settings.branch_retention_days,
+                                                  idle_days=self.settings.needs_input_days)
 
     async def delete_stale_branches(self) -> None:
         """Only branches recorded in `tasks`, of failed or cancelled tasks without a PR."""

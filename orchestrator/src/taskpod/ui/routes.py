@@ -9,10 +9,12 @@ from pathlib import Path
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from starlette.datastructures import UploadFile
 
-from taskpod import partial, revise, usage, wavework
+from taskpod import attachments, partial, revise, usage, wavework
 from taskpod import scope as scope_mod
 from taskpod import service
+from taskpod.api.routes import screenshot_response
 from taskpod.auth import local, sessions
 from taskpod.db import repo
 from taskpod.db.models import ScopeStatus, TaskStatus, User
@@ -36,6 +38,7 @@ templates.env.filters["duration"] = usage.format_duration
 templates.env.filters["tokens"] = usage.format_tokens
 templates.env.filters["cost"] = usage.format_cost
 templates.env.globals["TRIGGERS"] = usage.TRIGGERS
+templates.env.globals["limits"] = attachments  # screenshot limits for _shots_input.html
 templates.env.globals["END_REASONS"] = usage.END_REASONS
 templates.env.filters["wave_duration"] = wavework.duration
 templates.env.filters["wave_headline"] = wavework.headline
@@ -232,7 +235,11 @@ async def task_page(request: Request, task_id: str):
             waiting_for_this = {t.id for t in dependents}
             overlaps = [t for t in await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
                         if t.id not in waiting_for_this]
+        shots, scope_id = [], None
+        if task.user_id == user.id:  # screenshots, like chats, are only the submitter's
+            scope_id, shots = await service.task_screenshots(s, task)
         return render(request, "task.html", user, task=task, questions=questions,
+                      screenshots=shots, scope_id=scope_id,
                       dependency=await service.dependency_of(s, task), dependents=dependents, overlaps=overlaps,
                       start_when=service.START_WHEN,
                       cancellable=task.status in service.CANCELLABLE,
@@ -320,6 +327,15 @@ async def task_answer(request: Request, task_id: str):
 
 # Scoping chats (BUILD_SPEC 15.1)
 
+async def _form_screenshots(form) -> list[tuple[str, bytes]]:
+    """The screenshots of a chat form (BUILD_SPEC 15.2); a file input left empty sends none."""
+    shots = []
+    for f in form.getlist("screenshots"):
+        if isinstance(f, UploadFile) and f.filename:
+            shots.append((f.filename, await f.read(attachments.MAX_BYTES + 1)))
+    return shots
+
+
 @router.get("/scope")
 async def scopes_page(request: Request):
     async with _db(request) as s:
@@ -337,7 +353,8 @@ async def scope_create(request: Request):
                 user = await page_user(request, s)
                 sc = await service.create_scope(s, request.app.state.settings, user,
                                                 repo_name=str(form.get("repo", "")), message=str(form.get("message", "")),
-                                                base_branch=_base_branch(form), git=request.app.state.git)
+                                                base_branch=_base_branch(form), git=request.app.state.git,
+                                                screenshots=await _form_screenshots(form))
             return back(f"/scope/{sc.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -368,6 +385,7 @@ async def _render_scope(request: Request, s, user: User, scope_id: str, *, statu
         overlaps = await service.overlapping_tasks(s, user, sc.repo, sc.base_branch)
         candidates = [t for t in await service.dependency_candidates(s, user) if t.repo == sc.repo]
     return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
+                  screenshots=await service.scope_screenshots(s, sc),
                   overlaps=overlaps, candidates=candidates,
                   readiness=scope_mod.readiness(draft), last_agent=last_agent,
                   busy=sc.status in ScopeStatus.BUSY, loads=json.loads, status=status, **extra)
@@ -376,10 +394,27 @@ async def _render_scope(request: Request, s, user: User, scope_id: str, *, statu
 @router.post("/scope/{scope_id}/messages")
 async def scope_message(request: Request, scope_id: str):
     form = await request.form()
-    async with _db(request) as s, s.begin():
-        user = await page_user(request, s)
-        await service.add_scope_message(s, user, scope_id, str(form.get("message", "")))
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                await service.add_scope_message(s, user, scope_id, str(form.get("message", "")),
+                                                await _form_screenshots(form))
+        except ServiceError as exc:
+            if exc.code != "invalid_screenshot":
+                raise
+            async with _db(request) as s2:  # keep what the user wrote
+                user = await page_user(request, s2)
+                return await _render_scope(request, s2, user, scope_id, status=exc.status,
+                                           message_error=exc.message, message_text=str(form.get("message", "")))
     return back(f"/scope/{scope_id}")
+
+
+@router.get("/scope/{scope_id}/screenshots/{attachment_id}")
+async def scope_screenshot(request: Request, scope_id: str, attachment_id: int):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return screenshot_response(await service.get_screenshot(s, user, scope_id, attachment_id))
 
 
 @router.post("/scope/{scope_id}/close")

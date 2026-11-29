@@ -286,3 +286,13 @@ button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
 .agent-list li { display: inline-flex; align-items: center; gap: 6px; }
 .wave-note { padding: 10px 20px; font-size: 13px; }
 .ln.hl { background: color-mix(in srgb, var(--log-blue) 22%, transparent); }
+
+/* Screenshots on scoping chat messages (BUILD_SPEC 15.2) */
+.composer { flex-wrap: wrap; }
+.shots-input { flex-basis: 100%; }
+.shots-input label { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin: 0; }
+.shots { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; padding: 0; white-space: normal; }
+.shots:empty { display: none; }
+.shots img { display: block; max-width: 180px; max-height: 120px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); }
+.shots-preview li { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.shot-gone { opacity: .75; font-style: italic; }

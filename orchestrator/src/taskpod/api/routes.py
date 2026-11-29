@@ -8,17 +8,26 @@ import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import branches, service, usage, wavework
+from taskpod import attachments, branches, service, usage, wavework
 from taskpod.auth import local, sessions
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.service import ServiceError
 
 router = APIRouter()
+
+
+def screenshot_response(a) -> Response:
+    """A stored screenshot. Its type was sniffed on upload; it is never shown inline as a page."""
+    return Response(a.data, media_type=a.mime, headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Disposition": "inline",
+    })
 
 
 class Strict(BaseModel):
@@ -61,14 +70,32 @@ class ReviseBody(Strict):
     instructions: str = Field(default="", max_length=20_000)
 
 
+class ScreenshotBody(Strict):
+    name: str = Field(default="", max_length=200)
+    data: str = Field(max_length=(attachments.MAX_BYTES + 2) // 3 * 4)  # base64
+
+
 class ScopeBody(Strict):
     repo: str = Field(max_length=200)
     message: str = Field(max_length=10_000)
     base_branch: str | None = Field(default=None, max_length=200)
+    screenshots: list[ScreenshotBody] = Field(default=[], max_length=attachments.MAX_PER_MESSAGE)
 
 
 class MessageBody(Strict):
     message: str = Field(max_length=10_000)
+    screenshots: list[ScreenshotBody] = Field(default=[], max_length=attachments.MAX_PER_MESSAGE)
+
+
+def _decoded(shots: list[ScreenshotBody]) -> list[tuple[str, bytes]]:
+    try:
+        return [(x.name, attachments.decode_base64(x.data)) for x in shots]
+    except attachments.AttachmentError as exc:
+        raise ServiceError(422, "invalid_screenshot", str(exc)) from None
+
+
+async def _scope_out(s, sc) -> dict:
+    return service.scope_json(sc, await service.scope_messages(s, sc), await service.scope_screenshots(s, sc))
 
 
 class ScopeTaskBody(Strict):
@@ -284,8 +311,8 @@ async def create_scope(request: Request, body: ScopeBody):
         user = await _user(request, s)
         sc = await service.create_scope(s, request.app.state.settings, user, repo_name=body.repo,
                                         message=body.message, base_branch=body.base_branch,
-                                        git=request.app.state.git)
-        return service.scope_json(sc, await service.scope_messages(s, sc))
+                                        git=request.app.state.git, screenshots=_decoded(body.screenshots))
+        return await _scope_out(s, sc)
 
 
 @router.get("/api/scopes/{scope_id}")
@@ -293,15 +320,22 @@ async def get_scope(request: Request, scope_id: str):
     async with _db(request) as s:
         user = await _user(request, s)
         sc = await service.get_scope(s, user, scope_id)
-        return service.scope_json(sc, await service.scope_messages(s, sc))
+        return await _scope_out(s, sc)
+
+
+@router.get("/api/scopes/{scope_id}/screenshots/{attachment_id}")
+async def get_screenshot(request: Request, scope_id: str, attachment_id: int):
+    async with _db(request) as s:
+        user = await _user(request, s)
+        return screenshot_response(await service.get_screenshot(s, user, scope_id, attachment_id))
 
 
 @router.post("/api/scopes/{scope_id}/messages")
 async def scope_message(request: Request, scope_id: str, body: MessageBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        sc = await service.add_scope_message(s, user, scope_id, body.message)
-        return service.scope_json(sc, await service.scope_messages(s, sc))
+        sc = await service.add_scope_message(s, user, scope_id, body.message, _decoded(body.screenshots))
+        return await _scope_out(s, sc)
 
 
 @router.post("/api/scopes/{scope_id}/task", status_code=201)

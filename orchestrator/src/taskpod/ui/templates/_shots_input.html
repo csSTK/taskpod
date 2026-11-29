@@ -1,0 +1,7 @@
+{# Screenshots for a scoping chat message (BUILD_SPEC 15.2). app.js shrinks big images and adds pasted ones. #}
+<div class="shots-input" data-max-files="{{ limits.MAX_PER_MESSAGE }}" data-max-bytes="{{ limits.MAX_BYTES }}">
+  <label class="small">Screenshots <span class="muted">(optional, up to {{ limits.MAX_PER_MESSAGE }}, PNG/JPEG/GIF/WebP)</span>
+    <input type="file" id="scope-shots" name="screenshots" multiple accept="image/png,image/jpeg,image/gif,image/webp"
+           {% if busy %}disabled{% endif %}></label>
+  <ul class="shots shots-preview" aria-live="polite"></ul>
+</div>

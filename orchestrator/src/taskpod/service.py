@@ -14,11 +14,12 @@ from datetime import timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
-from taskpod import branches, partial, questions, revise, scope, usage, vault
+from taskpod import attachments, branches, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
+from taskpod.db.models import ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
 from taskpod.git.base import GitHostError, pr_number
 from taskpod.logs import audit
 from taskpod.redact import Redactor
@@ -456,16 +457,36 @@ def _message_text(text: str) -> str:
     return text
 
 
+def _screenshots(files, *, chat_count: int = 0, chat_bytes: int = 0) -> list[attachments.Upload]:
+    try:
+        return attachments.validate(list(files or []), chat_count=chat_count, chat_bytes=chat_bytes)
+    except attachments.AttachmentError as exc:
+        raise ServiceError(422, "invalid_screenshot", str(exc)) from None
+
+
+async def _add_user_message(s: AsyncSession, sc: ScopeSession, text: str, uploads: list[attachments.Upload]) -> None:
+    msg = ScopeMessage(session_id=sc.id, role="user", text=text)
+    s.add(msg)
+    if uploads:
+        await s.flush()
+        for u in uploads:
+            s.add(ScopeAttachment(session_id=sc.id, message_id=msg.id, name=u.name, mime=u.mime,
+                                  size=len(u.data), data=u.data))
+
+
 async def create_scope(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, message: str,
-                       base_branch: str | None = None, git=None) -> ScopeSession:
+                       base_branch: str | None = None, git=None,
+                       screenshots: list[tuple[str | None, bytes]] | None = None) -> ScopeSession:
+    """`screenshots`: (file name, bytes) of images attached to the first message (BUILD_SPEC 15.2)."""
     repo_name, base_branch = _check_repo_and_branch(settings, user, repo_name, base_branch)
     text = _message_text(message)
+    uploads = _screenshots(screenshots)
     await check_base_branch(git, repo_name, base_branch)
     sc = ScopeSession(id=uuid.uuid4(), user_id=user.id, repo=repo_name, base_branch=base_branch,
                       status=ScopeStatus.QUEUED, turn=0)
     s.add(sc)
     await s.flush()
-    s.add(ScopeMessage(session_id=sc.id, role="user", text=text))
+    await _add_user_message(s, sc, text, uploads)
     audit(log, "scope_created", user_id=str(user.id), scope_id=str(sc.id), repo=repo_name)
     return sc
 
@@ -493,7 +514,8 @@ async def list_scopes(s: AsyncSession, user: User) -> list[ScopeSession]:
     return list(rows.scalars())
 
 
-async def add_scope_message(s: AsyncSession, user: User, scope_id: str, message: str) -> ScopeSession:
+async def add_scope_message(s: AsyncSession, user: User, scope_id: str, message: str,
+                            screenshots: list[tuple[str | None, bytes]] | None = None) -> ScopeSession:
     sc = await get_scope(s, user, scope_id, lock=True)
     text = _message_text(message)
     if sc.status in ScopeStatus.BUSY:
@@ -502,7 +524,8 @@ async def add_scope_message(s: AsyncSession, user: User, scope_id: str, message:
         raise ServiceError(409, "scope_closed", "This scoping chat is closed.")
     if not user.has_token:
         raise ServiceError(409, "no_token", "Save your Claude token before you continue.")
-    s.add(ScopeMessage(session_id=sc.id, role="user", text=text))
+    count, size = await attachments.chat_usage(s, sc.id)
+    await _add_user_message(s, sc, text, _screenshots(screenshots, chat_count=count, chat_bytes=size))
     sc.status = ScopeStatus.QUEUED
     sc.updated_at = repo.now()
     return sc
@@ -514,10 +537,45 @@ async def close_scope(s: AsyncSession, user: User, scope_id: str) -> ScopeSessio
         raise ServiceError(409, "scope_busy", "The agent is still answering. Wait for its reply.")
     sc.status = ScopeStatus.CLOSED
     sc.updated_at = repo.now()
+    if not sc.task_id:  # no task will need them
+        await attachments.delete_for_session(s, sc.id, repo.now())
     return sc
 
 
-def scope_json(sc: ScopeSession, messages: list[ScopeMessage]) -> dict:
+async def scope_screenshots(s: AsyncSession, sc: ScopeSession) -> dict[int, list[ScopeAttachment]]:
+    """The chat's screenshots by message id, without their bytes."""
+    rows = (await s.execute(select(ScopeAttachment).options(defer(ScopeAttachment.data))
+                            .where(ScopeAttachment.session_id == sc.id).order_by(ScopeAttachment.id))).scalars()
+    by_message: dict[int, list[ScopeAttachment]] = {}
+    for a in rows:
+        by_message.setdefault(a.message_id, []).append(a)
+    return by_message
+
+
+async def task_screenshots(s: AsyncSession, task: Task) -> tuple[uuid.UUID | None, list[ScopeAttachment]]:
+    """The chat a task was created from and its screenshots, without their bytes."""
+    sc = (await s.execute(select(ScopeSession).where(ScopeSession.task_id == task.id))).scalar()
+    if sc is None:
+        return None, []
+    return sc.id, [a for shots in (await scope_screenshots(s, sc)).values() for a in shots]
+
+
+async def get_screenshot(s: AsyncSession, user: User, scope_id: str, attachment_id: int) -> ScopeAttachment:
+    """One screenshot of the user's own chat; 404 once deleted."""
+    sc = await get_scope(s, user, scope_id)
+    a = await s.get(ScopeAttachment, attachment_id)
+    if a is None or a.session_id != sc.id or a.data is None:
+        raise ServiceError(404, "not_found", "No such screenshot. Screenshots are deleted when the task is done.")
+    return a
+
+
+def screenshot_json(a: ScopeAttachment) -> dict:
+    return {"id": a.id, "name": a.name, "mime": a.mime, "size": a.size,
+            "deleted_at": a.deleted_at.isoformat() if a.deleted_at else None}
+
+
+def scope_json(sc: ScopeSession, messages: list[ScopeMessage],
+               screenshots: dict[int, list[ScopeAttachment]] | None = None) -> dict:
     draft = scope.load_draft(sc.draft)
     return {
         "scope_id": str(sc.id), "repo": sc.repo, "base_branch": sc.base_branch, "status": sc.status,
@@ -525,7 +583,9 @@ def scope_json(sc: ScopeSession, messages: list[ScopeMessage]) -> dict:
         "draft": draft, "readiness": scope.readiness(draft),
         "messages": [{"id": m.id, "at": m.at.isoformat() if m.at else None, "role": m.role, "text": m.text,
                       "options": json.loads(m.options) if m.options else [],
-                      "tools": json.loads(m.tools) if m.tools else []} for m in messages],
+                      "tools": json.loads(m.tools) if m.tools else [],
+                      "screenshots": [screenshot_json(a) for a in (screenshots or {}).get(m.id, [])]}
+                     for m in messages],
         "created_at": sc.created_at.isoformat() if sc.created_at else None,
         "updated_at": sc.updated_at.isoformat() if sc.updated_at else None,
     }

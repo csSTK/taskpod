@@ -14,7 +14,7 @@
   <p class="error" id="no-token">You have no {{ "API key" if credential_kind == "api_key" else "Claude token" }} saved yet. <a href="/token">Save it</a> first: the agent runs on your Claude seat.</p>
   {% endif %}
   {% if error %}<p class="error" role="alert">{{ error }}{% if suggestion %} <button type="submit" form="scope-form" name="base_branch_fix" value="{{ suggestion }}" class="secondary" id="use-branch">Use <code>{{ suggestion }}</code></button>{% endif %}</p>{% endif %}
-  <form method="post" action="/scope" class="grid" id="scope-form">
+  <form method="post" action="/scope" class="grid" id="scope-form" enctype="multipart/form-data">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label>Repository
       <select name="repo" required>
@@ -24,8 +24,10 @@
     <label>Base branch <input name="base_branch" value="{{ form.base_branch if form else 'main' }}" required
       list="scope-branches" autocomplete="off" data-branches="scope-branches"><datalist id="scope-branches"></datalist></label>
     <label class="wide">What do you want to do next?
-      <textarea name="message" rows="4" required maxlength="10000" class="prose" placeholder="Next I want the on-demand transit plans from rumbo-772. Help me scope it.">{{ form.message if form else '' }}</textarea></label>
-    <p class="wide muted small">The agent runs in a short-lived sandbox on your Claude seat. It can read the repository but not push to it.</p>
+      <textarea name="message" rows="4" required maxlength="10000" class="prose" data-paste-shots="scope-shots" placeholder="Next I want the on-demand transit plans from rumbo-772. Help me scope it.">{{ form.message if form else '' }}</textarea></label>
+    <div class="wide">{% with busy=false %}{% include "_shots_input.html" %}{% endwith %}</div>
+    <p class="wide muted small">The agent runs in a short-lived sandbox on your Claude seat. It can read the repository but not push to it.
+      Screenshots are deleted when the task's pull request is opened.</p>
     <div class="wide"><button type="submit" {% if not me.has_token %}disabled{% endif %}>Start chat</button></div>
   </form>
 </section>
