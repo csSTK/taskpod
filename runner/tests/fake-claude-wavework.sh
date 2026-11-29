@@ -105,6 +105,13 @@ TASKPOD_QUESTIONS $q" ;;
       partial) echo "wave one" >> README.md && git add -A && git commit -qm "Wave 1 (e2e-x1.1)" \
                  && git push -q origin HEAD:main && echo "wave two, unfinished" > wave2.txt
                cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
+      # One wave pushed, then the next epic built in its own worktree (as wavework does): one
+      # child committed there, the next half written, then the plan limit before the epic's push.
+      worktree) echo "wave one" >> README.md && git add -A && git commit -qm "Wave 1 (e2e-x1.1)" \
+                 && git push -q origin HEAD:main && git worktree add -q -b epic/e2e-x2 ../repo-e2e-x2 \
+                 && cd ../repo-e2e-x2 && echo "child one" > child1.txt && git add -A \
+                 && git commit -qm "Child one (e2e-x2.1)" && echo "child two, unfinished" > child2.txt
+               cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
     esac ;;
   *) result "unexpected prompt" true ;;
 esac

@@ -231,6 +231,7 @@ save_partial() {
         log "warning: the pushed waves and the working tree diverged; saving the working tree only"
       fi
     fi
+    save_worktrees
   fi
   if [ "$head" = "$BASE_SHA" ]; then
     log "no new partial work to save"  # a continued run's earlier work stays on its branch
@@ -244,6 +245,37 @@ save_partial() {
   else
     log "warning: pushing the partial work failed"
   fi
+}
+
+# save_worktrees: part of save_partial. wavework builds an epic in its own git worktree (outside
+# $REPO_DIR, on an epic branch) and pushes it to the local origin only once the whole epic is
+# done, so a run that stops during an epic has its commits there. Commits what each worktree has
+# uncommitted, then merges each worktree's HEAD into $head (usually a fast-forward: the epic
+# branch is built on the local origin's base). Runs in $REPO_DIR and updates $head.
+save_worktrees() {
+  local wt wt_head
+  [ "$(git rev-parse HEAD 2>/dev/null)" = "$head" ] || git reset --quiet --hard "$head" > /dev/null 2>&1 || return 0
+  while IFS= read -r wt; do
+    [ -d "$wt" ] && [ "$wt" != "$REPO_DIR" ] || continue
+    # A rebase or merge in progress: go back to the branch's last commit; its commits stay.
+    git -C "$wt" rebase --abort > /dev/null 2>&1 || true
+    git -C "$wt" merge --abort > /dev/null 2>&1 || true
+    git -C "$wt" add -A > /dev/null 2>&1 || true
+    if ! git -C "$wt" diff --cached --quiet 2>/dev/null; then
+      git -C "$wt" commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
+        -m "Unfinished work in ${wt##*/}, saved automatically after the run stopped. No pull request was opened." \
+        -m "Task: ${TASKPOD_TASK_ID}" > /dev/null 2>&1 || log "warning: the work in ${wt##*/} could not be committed"
+    fi
+    wt_head="$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null)" || continue
+    git merge-base --is-ancestor "$wt_head" "$head" 2>/dev/null && continue
+    if git merge --quiet --no-edit --no-verify "$wt_head" > /dev/null 2>&1; then
+      head="$(git rev-parse HEAD)"
+      log "keeping the unfinished work in ${wt##*/} ($(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null))"
+    else
+      git merge --abort > /dev/null 2>&1 || true
+      log "warning: the work in ${wt##*/} conflicts with the rest; not saved"
+    fi
+  done < <(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
 }
 
 # fail_with_partial <result> <summary>: saves partial work, then finishes with the result. The
