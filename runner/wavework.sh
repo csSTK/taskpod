@@ -131,6 +131,38 @@ plan_run() {
   [ "$EPIC_ORDER" = "$top" ] || log "epics in order: ${EPIC_ORDER}"
 }
 
+# close_committed_beads <origin>: on a continued run, closes the beads an earlier attempt of this
+# task committed but never closed. wavework closes beads only once a whole epic is pushed, and a
+# stopped run pushes no beads, so they arrive open again and next-task would implement them a
+# second time. wavework names each child's commit "<title> (<bead-id>)"; the WIP commits of
+# save_partial name none, so a half-done bead stays open. Only commits on top of the real base
+# branch count. Best effort: never fails the run.
+close_committed_beads() {
+  local origin="$1" sha subject id ids closed=""
+  [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ] || return 0
+  if ! retry git -C "$origin" fetch --quiet "$REMOTE_URL" \
+       "+refs/heads/${TASKPOD_BASE_BRANCH}:refs/taskpod/base" > /dev/null 2>&1; then
+    log "warning: could not fetch ${TASKPOD_BASE_BRANCH}; not checking which beads are already committed"
+    return 0
+  fi
+  while read -r sha subject; do
+    [[ "$subject" == "WIP (taskpod)"* ]] && continue
+    [[ "$subject" =~ \(([A-Za-z0-9._-]+(,[[:space:]]*[A-Za-z0-9._-]+)*)\)[[:space:]]*$ ]] || continue
+    IFS=', ' read -ra ids <<<"${BASH_REMATCH[1]}"
+    for id in "${ids[@]}"; do
+      [ -n "$id" ] || continue
+      # Only open beads that aren't epics: an epic is done only once all its children are.
+      bead_json "$id" | jq -e '.status != "closed" and .issue_type != "epic"' > /dev/null 2>&1 || continue
+      if bd_quiet close "$id" --reason "Committed in ${sha} by an earlier attempt of this task (${START_BRANCH})" > /dev/null; then
+        closed+=" ${id}"
+      else
+        log "warning: bd close ${id} failed"
+      fi
+    done
+  done < <(git -C "$origin" log --format='%h %s' "refs/taskpod/base..refs/heads/${TASKPOD_BASE_BRANCH}" 2>/dev/null)
+  [ -z "$closed" ] || log "closed beads already committed on ${START_BRANCH}:${closed}"
+}
+
 run_wavework() {
   local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
 
@@ -225,6 +257,7 @@ answer instead of an option."
     finish error "" "text-to-task reported an epic that does not exist: ${epic}"
   fi
   log "epic ${epic}"
+  close_committed_beads "$origin"
 
   # 4. Implement and push to the local origin. next-task runs only an epic's direct children and
   #    stops on an open blocker outside the epic, so the run goes in units (plan_run): first the
