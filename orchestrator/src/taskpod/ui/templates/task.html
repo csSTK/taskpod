@@ -178,6 +178,14 @@
   <details class="card prompt" id="prompt">
     <summary>Prompt</summary>
     <pre class="summary">{{ task.prompt }}</pre>
+    {% if screenshots %}
+    <p class="muted small" id="screenshots-note">
+      {% set live = screenshots|rejectattr("deleted_at")|list %}
+      {% if live %}{{ live|length }} screenshot{{ "s" if live|length != 1 }} from the
+      <a href="/scope/{{ scope_id }}">scoping chat</a> go{{ "es" if live|length == 1 }} with this task. They are deleted when its pull request is opened.
+      {% else %}The {{ screenshots|length }} screenshot{{ "s" if screenshots|length != 1 }} from the <a href="/scope/{{ scope_id }}">scoping chat</a> {{ "were" if screenshots|length != 1 else "was" }} deleted.{% endif %}
+    </p>
+    {% endif %}
     {% if revision %}<h3>Latest revision request</h3>
     <pre class="summary">{{ revision }}</pre>{% endif %}
   </details>

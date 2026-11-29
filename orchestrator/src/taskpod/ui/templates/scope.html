@@ -12,7 +12,18 @@
     <ol class="messages" aria-live="polite">
       {% for msg in messages %}
       {% if msg.role == "user" %}
-      <li class="msg user"><span class="sr-only">You:</span>{{ msg.text }}</li>
+      <li class="msg user"><span class="sr-only">You:</span>{{ msg.text }}
+        {%- if screenshots.get(msg.id) %}<ul class="shots" aria-label="Screenshots">
+          {% for a in screenshots[msg.id] %}
+          {% if a.deleted_at %}
+          <li class="shot-gone small">Screenshot deleted: {{ a.name }}</li>
+          {% else %}
+          <li><a href="/scope/{{ scope.id }}/screenshots/{{ a.id }}" target="_blank" rel="noopener">
+            <img src="/scope/{{ scope.id }}/screenshots/{{ a.id }}" alt="Screenshot: {{ a.name }}" loading="lazy"></a></li>
+          {% endif %}
+          {% endfor %}
+        </ul>{% endif -%}
+      </li>
       {% elif msg.role == "error" %}
       <li class="msg error-msg" role="alert">{{ msg.text }}</li>
       {% elif msg.role == "restart" %}
@@ -48,14 +59,17 @@
       {% endif %}
     </ol>
     {% if scope.status != "closed" %}
-    <form method="post" action="/scope/{{ scope.id }}/messages" class="composer">
+    {% if message_error %}<p class="error" role="alert" id="message-error">{{ message_error }}</p>{% endif %}
+    <form method="post" action="/scope/{{ scope.id }}/messages" class="composer" enctype="multipart/form-data">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label for="scope-msg" class="sr-only">Message</label>
-      <textarea id="scope-msg" name="message" rows="2" required maxlength="10000" class="prose"
-                placeholder="{{ 'Wait for the agent…' if busy else 'Answer, or tell the agent what you want…' }}" {% if busy %}disabled{% endif %}></textarea>
+      <textarea id="scope-msg" name="message" rows="2" required maxlength="10000" class="prose" data-paste-shots="scope-shots"
+                placeholder="{{ 'Wait for the agent…' if busy else 'Answer, or tell the agent what you want… (paste screenshots here)' }}" {% if busy %}disabled{% endif %}>{{ message_text or '' }}</textarea>
       <button type="submit" {% if busy %}disabled{% endif %}>Send</button>
+      {% include "_shots_input.html" %}
     </form>
-    <p class="composer-note muted">Each answer runs in a short-lived sandbox on your Claude seat that can read {{ scope.repo }} but not push.</p>
+    <p class="composer-note muted">Each answer runs in a short-lived sandbox on your Claude seat that can read {{ scope.repo }} but not push.
+      Screenshots are deleted when the task's pull request is opened.</p>
     {% else %}
     <p class="composer-note muted">This chat is closed.{% if scope.task_id %} <a href="/tasks/{{ scope.task_id }}">Open the task</a>.{% endif %}</p>
     {% endif %}

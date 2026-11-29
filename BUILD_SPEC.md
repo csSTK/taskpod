@@ -419,7 +419,7 @@ Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and
 
 Extra plain environment from chart values `sandbox.env` (all repositories) and `sandbox.repoEnv` (`"owner/name": {...}`, wins over `env`), after the variables above, plus `TASKPOD_EXTRA_ENV` with their names. Names starting with `TASKPOD_`, `ANTHROPIC_` or `CLAUDE_CODE_`, the proxy variables, `DISABLE_AUTOUPDATER`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `HOME` and `PATH` are rejected at install and at orchestrator start.
 
-The prompt is mounted as a file at `/task/prompt.md` from the same Secret.
+The prompt is mounted as a file at `/task/prompt.md` from the same Secret, and screenshots of a scoping chat as `/task/attachments/<n>.<ext>` (section 15.2).
 
 The Git token is not an environment variable. It is a GitHub App installation token for this one repository (`contents: write` only), stored under key `git-token` in the per-task Secret and mounted as the file `/secrets/git/token` through a normal volume mount, without `subPath`, so the kubelet picks up updates. The git credential helper reads that file on every git call. The orchestrator replaces the token every 45 minutes (section 9), so a push late in a long task still works.
 
@@ -506,7 +506,7 @@ Preconditions, checked by the entrypoint before any model call: the repo contain
 Steps:
 
 1. Run the `text-to-task` skill headless with the prompt to create an epic with child beads. The wrapper instructs it not to wait for answers: if the request is too vague, it must output its clarifying questions and stop. The entrypoint then prints one marker line to stdout, `TASKPOD_QUESTIONS <json array>`, and exits with result `needs_input`. Each element is one decision: `{"id": "short-slug", "question": "...", "context": "...", "options": [{"label": "...", "detail": "...", "recommended": true}]}`, with 2 to 4 options and at most one recommended; an empty `options` list means a free-text answer. Plain strings (older runner images) are accepted as free-text questions. The task page shows the options one question at a time, with a "Something else" own answer for every question, and stores one answer per question id. On requeue, each round is added to the prompt as "question → chosen option (+ note)". The termination message carries only the result code, because questions can exceed its 4096-byte limit. The orchestrator reads the marker line from the pod log and stores the questions.
-2. Run the `next-task` skill for the created epic.
+2. Run the `next-task` skill for the created epic. The wrapper tells `text-to-task` to create one epic whose children are all tasks, and not to ask how to structure it. Because `next-task` runs only an epic's direct children and stops on an open blocker outside the epic, the runner first works out the units of the run from beads, without changing any bead: the open beads outside the epic that its beads depend on (directly or through each other) run first in one `next-task-beads` session; then every open sub-epic at any depth gets its own `next-task` session, each after the sub-epics its beads depend on and before its parent; then the epic itself, or, when it has only sub-epics, the runner closes it with `bd close`. Each unit builds on the earlier ones through the local origin. An open epic outside, or a dependency loop, fails with `error` before any session. A unit that ends without closing its beads stops the run with `error`, keeping the work already pushed. With more than one session the summary has one section per unit.
 3. If the run produced no commits, exit with `no_changes`, as `plain` does. Otherwise verify that all new commits are on `TASKPOD_WORK_BRANCH` and pushed. Write the termination message with the last commit and the run summary.
 
 Required changes in wavework (owner: wavework maintainers, tracked outside this repo):
@@ -629,6 +629,17 @@ A user can talk the next task through with an agent before the task exists (page
 - **Privacy.** A chat is visible only to its user, admins included.
 - **Data.** Tables `scope_sessions` (repo, base branch, status `queued|running|idle|closed`, turn, job name, draft JSON, created task) and `scope_messages` (role `user|agent|error|restart`, text, options JSON, the agent's tool lines JSON).
 - **API.** `GET/POST /api/scopes`, `GET /api/scopes/{id}`, `POST /api/scopes/{id}/messages` (`{"message"}`), `POST /api/scopes/{id}/task` (optional `{"title", "prompt", "base_branch"}`; `base_branch` replaces the chat's).
+
+### 15.2 Screenshots in scoping chats
+
+A user message of a scoping chat can carry screenshots, e.g. of a bug or a design. The agent of every later turn, and every run of the task created from the chat, can look at them. They never enter the repository and are deleted once the task is done.
+
+- **Upload.** The chat forms (new chat and each message) take up to 4 images per message (`screenshots`, multipart), and images pasted into the message box. The page shrinks large images in the browser to a long edge of 1568 px (Claude scales larger images down anyway), as PNG, else JPEG. The API takes `"screenshots": [{"name", "data"}]` (base64) on `POST /api/scopes` and `POST /api/scopes/{id}/messages`.
+- **Limits.** PNG, JPEG, GIF or WebP, recognized by their first bytes (the file name and the browser's type are ignored); at most 450 KB each, 8 and 600 KB per chat. Rejected uploads are a 422 `invalid_screenshot`; the page keeps the typed message.
+- **In the sandbox.** The images are keys `attachment-<n>.<ext>` (`data`, base64) of the per-task Secret and are mounted with the prompt as `/task/attachments/<n>.<ext>`, numbered in chat order. A scoping turn's prompt names them under their message; a task's prompt gets a section "Screenshots" with each path, its name and its message, and tells the agent to look at them with the Read tool and not to copy them into the repository. A Secret holds at most 1 MiB: images that do not fit next to the prompt are left out, oldest first, and a task's prompt says how many.
+- **Viewing.** `GET /scope/{id}/screenshots/{n}` and `GET /api/scopes/{id}/screenshots/{n}` return an image of the user's own chat, with its sniffed type, `nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and `Cache-Control: private, no-store`. The chat shows thumbnails; the task page tells its submitter how many screenshots go with the task.
+- **Deletion.** The bytes are deleted (the row stays, so the chat can show "Screenshot deleted"): when the task created from the chat becomes `done`, i.e. its pull request was opened or updated, with a task event; when the chat is closed without a task; and by housekeeping, for `failed` and `cancelled` tasks after `TASKPOD_BRANCH_RETENTION_DAYS` (until then "Run again" still has them) and for chats without a task untouched for `TASKPOD_NEEDS_INPUT_DAYS`. A revision of a done task runs without them.
+- **Data.** Table `scope_attachments` (chat, message, name, MIME type, size, bytes or NULL, deleted at).
 
 ---
 

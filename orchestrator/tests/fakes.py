@@ -47,7 +47,7 @@ class FakeCluster:
     async def create_secret(self, manifest: dict) -> None:
         name = manifest["metadata"]["name"]
         self.secrets.setdefault(name, FakeSecret(
-            manifest=manifest, data=dict(manifest["stringData"]),
+            manifest=manifest, data={**manifest.get("data", {}), **manifest["stringData"]},  # data: base64
             annotations=dict(manifest["metadata"].get("annotations", {})), created=utcnow(),
         ))
 

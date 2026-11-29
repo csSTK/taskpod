@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
+
+from taskpod.attachments import Mounted
 
 from taskpod.config import Settings
 from taskpod.db.models import Task
@@ -53,8 +57,10 @@ def labels(task: Task) -> dict[str, str]:
 
 
 def task_secret(task: Task, settings: Settings, *, claude_token: str, git_token: str,
-                prompt: str, minted_at: str) -> dict:
-    """Per-task Secret. Same name as the Job; the ownerReference is added after the Job exists."""
+                prompt: str, minted_at: str, attachments: Sequence[Mounted] = ()) -> dict:
+    """Per-task Secret. Same name as the Job; the ownerReference is added after the Job exists.
+
+    Screenshots of a scoping chat (BUILD_SPEC 15.2) are binary, so they go under `data`."""
     string_data = {
         "claude-token": claude_token,
         "git-token": git_token,
@@ -62,7 +68,7 @@ def task_secret(task: Task, settings: Settings, *, claude_token: str, git_token:
     }
     if settings.egress_proxy_url:
         string_data["proxy-url"] = settings.egress_proxy_url
-    return {
+    secret = {
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {
@@ -74,6 +80,9 @@ def task_secret(task: Task, settings: Settings, *, claude_token: str, git_token:
         "type": "Opaque",
         "stringData": string_data,
     }
+    if attachments:
+        secret["data"] = {a.key: base64.b64encode(a.data).decode() for a in attachments}
+    return secret
 
 
 def _secret_env(name: str, secret: str, key: str) -> dict:
@@ -91,7 +100,8 @@ def resources_from(settings: Settings) -> dict:
     }
 
 
-def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -> dict:
+def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
+                 attachments: Sequence[Mounted] = ()) -> dict:
     name = sandbox_name(task)
     image = settings.runner_image_wavework if task.pipeline == "wavework" else settings.runner_image
 
@@ -190,7 +200,9 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None) -
                 "defaultMode": 0o440,
             }},
             {"name": "prompt", "secret": {
-                "secretName": name, "items": [{"key": "prompt.md", "path": "prompt.md"}],
+                "secretName": name,
+                "items": [{"key": "prompt.md", "path": "prompt.md"}]
+                + [{"key": a.key, "path": f"attachments/{a.filename}"} for a in attachments],
                 "defaultMode": 0o440,
             }},
         ],

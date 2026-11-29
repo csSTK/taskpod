@@ -16,6 +16,7 @@ import json
 import uuid
 from dataclasses import dataclass
 
+from taskpod import attachments
 from taskpod.questions import MAX_LABEL, MAX_TEXT
 
 MARKER = "TASKPOD_SCOPE "
@@ -133,12 +134,16 @@ TASKPOD_SCOPE {{"reply": "your answer to the user", "options": [{{"label": "shor
 """
 
 
-def compose_prompt(repo: str, base: str, messages: list[tuple[str, str]], draft: dict) -> str:
-    """The prompt for one agent turn: instructions, the conversation so far, the current draft."""
+def compose_prompt(repo: str, base: str, messages: list[tuple], draft: dict) -> str:
+    """The prompt for one agent turn: instructions, the conversation so far, the current draft.
+
+    `messages`: (role, text) or (role, text, screenshot paths) in chat order."""
     parts = [INSTRUCTIONS.format(repo=repo, base=base), "## Conversation so far", ""]
-    for role, text in messages:
+    for role, text, *rest in messages:
         if role in ("user", "agent"):
             parts += [f"### {'User' if role == 'user' else 'You'}", "", text.strip(), ""]
+            if rest and rest[0]:
+                parts += [attachments.scope_line(rest[0]), ""]
     parts += ["## Current draft", "", json.dumps(draft, ensure_ascii=False, indent=2), ""]
     return "\n".join(parts)
 

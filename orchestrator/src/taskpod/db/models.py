@@ -5,7 +5,8 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, Text, UniqueConstraint, func
+from sqlalchemy import (BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, Text,
+                        UniqueConstraint, func)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -188,3 +189,19 @@ class ScopeMessage(Base):
     text: Mapped[str] = mapped_column(Text)
     options: Mapped[str | None] = mapped_column(Text)  # JSON list of {label, recommended}
     tools: Mapped[str | None] = mapped_column(Text)  # JSON list of the agent's tool lines this turn
+
+
+class ScopeAttachment(Base):
+    """A screenshot on a user message of a scoping chat (BUILD_SPEC 15.2). `data` is NULL once
+    deleted; the row stays so the chat can show that it was there."""
+    __tablename__ = "scope_attachments"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("scope_sessions.id", ondelete="CASCADE"), index=True)
+    message_id: Mapped[int] = mapped_column(ForeignKey("scope_messages.id", ondelete="CASCADE"))
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    name: Mapped[str] = mapped_column(Text)
+    mime: Mapped[str] = mapped_column(Text)
+    size: Mapped[int] = mapped_column(Integer)
+    data: Mapped[bytes | None] = mapped_column(LargeBinary)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

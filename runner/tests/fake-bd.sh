@@ -1,12 +1,31 @@
 #!/usr/bin/env bash
 # Stands in for beads (`bd`) in the wavework pipeline tests. Records every call.
+#
+# Two modes. With /tmp/fake-bd/ (one <id>.json per bead, with `parent`, `issue_type`, `status`
+# and `dependencies` as `bd show` prints them), show, list --parent and close work on that store.
+# Without it, the older single-epic fake: /tmp/fake-epic, /tmp/fake-epic-status, /tmp/fake-beads.json.
 echo "bd $*" >> /out/bd-calls
+store=/tmp/fake-bd
 case "$1" in
   bootstrap) [ "${FAKE_BD_BOOTSTRAP:-ok}" = ok ] || exit 1; echo "Synced database" ;;
-  show)      [ -f /tmp/fake-epic ] && [ "$2" = "$(cat /tmp/fake-epic)" ] || exit 1
+  show)      if [ -d "$store" ]; then
+               [ -f "$store/$2.json" ] || exit 1
+               jq -c '[.]' "$store/$2.json"; exit 0
+             fi
+             [ -f /tmp/fake-epic ] && [ "$2" = "$(cat /tmp/fake-epic)" ] || exit 1
              status="$(cat /tmp/fake-epic-status 2>/dev/null || echo open)"
              jq -cn --arg id "$2" --arg s "$status" '[{id:$id,title:"Discount epic",status:$s,issue_type:"epic"}]' ;;
   # `list --parent <epic> --all --brief --limit 0 --json`, shaped like beads 1.3.4's output.
-  list)      cat /tmp/fake-beads.json 2>/dev/null || echo '[]' ;;
+  list)      if [ -d "$store" ]; then
+               parent=""; shift
+               while [ $# -gt 0 ]; do [ "$1" = --parent ] && parent="$2"; shift; done
+               # bd list prints dependencies as {depends_on_id, type}, bd show as {id, dependency_type}.
+               jq -s -c --arg p "$parent" '[.[] | select(.parent == $p)
+                 | .dependencies |= map({depends_on_id: .id, type: .dependency_type})]' "$store"/*.json
+               exit 0
+             fi
+             cat /tmp/fake-beads.json 2>/dev/null || echo '[]' ;;
+  close)     [ -f "$store/$2.json" ] || exit 1
+             jq -c '.status = "closed"' "$store/$2.json" > "$store/$2.next" && mv "$store/$2.next" "$store/$2.json" ;;
   dolt)      [ "$2" = push ] && echo "Push complete." ;;
 esac

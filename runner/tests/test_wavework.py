@@ -203,6 +203,99 @@ def test_text_to_task_is_told_to_ask_with_options(sandbox):
 
 
 @needs_image
+def test_text_to_task_is_told_to_keep_one_epic_level(sandbox):
+    install_wavework(sandbox)
+    run(sandbox)
+    prompt = claude_calls(sandbox)[0][claude_calls(sandbox)[0].index("-p") + 1]
+    assert "never another epic" in prompt and "instead of sub-epics" in prompt
+
+
+def prompts(sandbox) -> list[str]:
+    return [call[call.index("-p") + 1].split("\n")[0] for call in claude_calls(sandbox)][1:]
+
+
+def pushed_log(sandbox) -> list[str]:
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    return git(*gd, "log", "--format=%s", "main..claude/task-11111111").splitlines()[::-1]
+
+
+@needs_image
+def test_sub_epics_run_in_dependency_order_then_the_parent_closes(sandbox):
+    """next-task runs only an epic's direct children: each sub-epic gets its own session,
+    e2e-x1.2 before e2e-x1.1 (whose task depends on it), and the parent, left with no tasks of
+    its own, is closed without a session."""
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="nested")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert prompts(sandbox) == ["/next-task e2e-x1.2", "/next-task e2e-x1.1"]
+    assert pushed_log(sandbox) == ["Implement e2e-x1.2", "Implement e2e-x1.1"]
+    assert "bd close e2e-x1 --reason All sub-epics are done" in bd_calls(sandbox)
+    assert "**e2e-x1.2**\nEpic e2e-x1.2 is done." in result["summary"]
+    assert "**e2e-x1.1**\nEpic e2e-x1.1 is done." in result["summary"]
+    assert "epics in order: e2e-x1.2 e2e-x1.1 e2e-x1" in proc.stdout
+    steps = [line for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP implement")]
+    assert len(steps) == 2
+
+
+@needs_image
+def test_parent_with_own_tasks_runs_after_its_sub_epics(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="mixed")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert prompts(sandbox) == ["/next-task e2e-x1.1", "/next-task e2e-x1"]
+    assert not any(c.startswith("bd close") for c in bd_calls(sandbox))
+
+
+@needs_image
+def test_stopped_sub_epic_keeps_the_earlier_work(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="nested", nt="stop-sub")
+    assert result["result"] == "error", proc.stdout
+    assert "next-task stopped before finishing e2e-x1.2, a sub-epic of e2e-x1" in result["summary"]
+    assert prompts(sandbox) == ["/next-task e2e-x1.2"]
+    assert "bd dolt push" not in bd_calls(sandbox)
+
+
+@needs_image
+def test_open_blockers_outside_the_epic_run_first(sandbox):
+    """e2e-x1.1 depends on e2e-zz.4 outside the epic, which depends on e2e-zz.3 (open) and
+    e2e-zz.2 (closed): the two open ones run with next-task-beads, then the epic."""
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="blocked")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert prompts(sandbox) == ["/next-task-beads e2e-zz.4 e2e-zz.3", "/next-task e2e-x1"]
+    assert pushed_log(sandbox) == ["Blockers (e2e-zz.4 e2e-zz.3)", "Implement e2e-x1"]
+    assert "**e2e-zz.4 e2e-zz.3** (blockers of e2e-x1)" in result["summary"]
+
+
+@needs_image
+def test_unfinished_blockers_stop_before_the_epic(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="blocked", extra_env={"FAKE_NTB": "stopped"})
+    assert result["result"] == "error", proc.stdout
+    assert "stopped before finishing e2e-zz.4, which e2e-x1 depends on" in result["summary"]
+    assert prompts(sandbox) == ["/next-task-beads e2e-zz.4 e2e-zz.3"]
+
+
+@needs_image
+def test_open_epic_outside_is_an_error_before_any_session(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, t2t="outer-epic")
+    assert result["result"] == "error"
+    assert "depends on the open epic e2e-zz outside it" in result["summary"]
+    assert prompts(sandbox) == []
+
+
+@needs_image
+def test_dependency_loop_through_an_outside_bead_is_an_error(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, t2t="loop")
+    assert result["result"] == "error"
+    assert "dependency loop: e2e-x1 depends on e2e-zz.1 outside it, which depends on e2e-x1.2" in result["summary"]
+    assert prompts(sandbox) == []
+
+
+@needs_image
 def test_empty_question_list_is_error(sandbox):
     install_wavework(sandbox)
     _, result = run(sandbox, t2t="empty")

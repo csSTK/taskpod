@@ -537,3 +537,96 @@
     load();
   });
 })();
+
+// Scoping chat screenshots (BUILD_SPEC 15.2): paste images into the message box, and shrink
+// big ones in the browser so they fit the server's limits (long edge 1568 px, as Claude scales
+// them anyway). Delegated on document: the chat page swaps its content while the agent answers.
+(function () {
+  const LONG_EDGE = 1568;
+  const busy = new WeakSet();  // inputs still shrinking images
+
+  function box(input) { return input.closest(".shots-input"); }
+
+  function load(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("not an image")); };
+      img.src = url;
+    });
+  }
+  const blob = (canvas, type, q) => new Promise((resolve) => canvas.toBlob(resolve, type, q));
+
+  async function shrink(file, maxBytes) {
+    let img;
+    try { img = await load(file); } catch (e) { return file; }  // the server says what is wrong
+    const scale = Math.min(1, LONG_EDGE / Math.max(img.naturalWidth, img.naturalHeight));
+    if (scale === 1 && file.size <= maxBytes) return file;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    const base = (file.name || "screenshot").replace(/\.[^.]*$/, "");
+    let out = await blob(canvas, "image/png");
+    if (out && out.size <= maxBytes) return new File([out], base + ".png", { type: "image/png" });
+    for (const q of [0.88, 0.75, 0.6, 0.45]) {
+      out = await blob(canvas, "image/jpeg", q);
+      if (out && out.size <= maxBytes) return new File([out], base + ".jpg", { type: "image/jpeg" });
+    }
+    return out ? new File([out], base + ".jpg", { type: "image/jpeg" }) : file;
+  }
+
+  async function prepare(input, files) {
+    const el = box(input);
+    const maxFiles = Number(el.dataset.maxFiles), maxBytes = Number(el.dataset.maxBytes);
+    const preview = el.querySelector(".shots-preview");
+    busy.add(input);
+    preview.textContent = "Preparing screenshots…";
+    const images = files.filter((f) => f.type.startsWith("image/")).slice(0, maxFiles);
+    const ready = [];
+    for (const f of images) ready.push(await shrink(f, maxBytes));
+    const dt = new DataTransfer();
+    ready.forEach((f) => dt.items.add(f));
+    input.files = dt.files;
+    preview.textContent = "";
+    ready.forEach((f) => {
+      const li = document.createElement("li");
+      const img = document.createElement("img");
+      img.src = URL.createObjectURL(f);
+      img.alt = "Screenshot to send: " + f.name;
+      li.append(img, Math.round(f.size / 1000) + " KB");
+      preview.append(li);
+    });
+    if (files.length > maxFiles) preview.append(Object.assign(document.createElement("li"),
+      { textContent: "Only the first " + maxFiles + " are sent." }));
+    busy.delete(input);
+  }
+
+  document.addEventListener("change", (e) => {
+    const input = e.target;
+    if (input.matches && input.matches(".shots-input input[type=file]")) {
+      prepare(input, Array.from(input.files));
+    }
+  });
+
+  document.addEventListener("paste", (e) => {
+    const area = e.target.closest && e.target.closest("textarea[data-paste-shots]");
+    if (!area) return;
+    const input = area.form && area.form.querySelector(".shots-input input[type=file]");
+    const pasted = Array.from((e.clipboardData && e.clipboardData.files) || []).filter((f) => f.type.startsWith("image/"));
+    if (!input || input.disabled || !pasted.length) return;
+    if (!(e.clipboardData.getData("text") || "").trim()) e.preventDefault();  // an image only, no text to paste
+    const named = pasted.map((f, i) => new File([f], f.name && f.name !== "image.png" ? f.name
+      : "pasted-" + (input.files.length + i + 1) + ".png", { type: f.type }));
+    prepare(input, Array.from(input.files).concat(named));
+  });
+
+  document.addEventListener("submit", (e) => {
+    const input = e.target.querySelector && e.target.querySelector(".shots-input input[type=file]");
+    if (input && busy.has(input)) {
+      e.preventDefault();
+      box(input).querySelector(".shots-preview").textContent = "Still preparing the screenshots. Send again in a moment.";
+    }
+  });
+})();
