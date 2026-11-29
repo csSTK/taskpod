@@ -346,6 +346,22 @@ def test_plan_limit_keeps_pushed_waves_and_the_unfinished_one(sandbox):
 
 
 @needs_image
+def test_plan_limit_keeps_the_unfinished_epic_worktree(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, nt="worktree")
+    assert result["result"] == "plan_limit", proc.stdout
+    assert result["partial_branch"] == "claude/task-11111111"
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert git(*gd, "rev-parse", "claude/task-11111111") == result["commit"]
+    subjects = git(*gd, "log", "-3", "--format=%s", "claude/task-11111111").splitlines()
+    assert subjects[0].startswith("WIP (taskpod): ")
+    assert subjects[1:] == ["Child one (e2e-x2.1)", "Wave 1 (e2e-x1.1)"]
+    assert git(*gd, "show", "claude/task-11111111:child2.txt") == "child two, unfinished"
+    assert "keeping the unfinished work in repo-e2e-x2 (epic/e2e-x2)" in proc.stdout
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "wavework"
+
+
+@needs_image
 def test_continued_run_builds_on_the_partial_work(sandbox):
     install_wavework(sandbox)
     _, first = run(sandbox, nt="partial")
