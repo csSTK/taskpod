@@ -362,6 +362,22 @@ def test_plan_limit_keeps_the_unfinished_epic_worktree(sandbox):
 
 
 @needs_image
+def test_continued_run_closes_the_beads_committed_earlier(sandbox):
+    install_wavework(sandbox)
+    _, first = run(sandbox, t2t="two", nt="commit-one")
+    assert first["result"] == "plan_limit"
+    (sandbox / "out" / "bd-calls").unlink()
+    proc, result = run(sandbox, t2t="two", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "ok", proc.stdout
+    closes = [c for c in bd_calls(sandbox) if c.startswith("bd close ")]
+    assert closes[0].startswith("bd close e2e-x1.1 --reason Committed in ")
+    assert not any(c.startswith("bd close e2e-x1.2 --reason Committed") for c in closes)
+    assert "closed beads already committed on claude/task-11111111: e2e-x1.1" in proc.stdout
+    # next-task saw only the bead that wasn't committed (the WIP commit names none).
+    assert (sandbox / "out" / "nt-open-kids").read_text().splitlines()[-1].split() == ["e2e-x1.2"]
+
+
+@needs_image
 def test_continued_run_builds_on_the_partial_work(sandbox):
     install_wavework(sandbox)
     _, first = run(sandbox, nt="partial")

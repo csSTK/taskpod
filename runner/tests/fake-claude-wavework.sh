@@ -42,6 +42,13 @@ case "$prompt" in
       e="${prompt#/next-task }"
       if [ "${FAKE_NT:-push}" = stop-sub ] && [ "$e" != e2e-x1 ]; then result "Stopped: child ${e}.1 is blocked."; exit 0; fi
       kids="$(jq -r --arg e "$e" 'select(.parent == $e and .status != "closed") | "\(.id) \(.issue_type)"' /tmp/fake-bd/*.json)"
+      cut -d' ' -f1 <<<"$kids" | tr '\n' ' ' >> /out/nt-open-kids; echo >> /out/nt-open-kids
+      if [ "${FAKE_NT:-push}" = commit-one ]; then
+        # Commits the first child in the epic's worktree as wavework does, then the plan limit.
+        git worktree add -q -b "epic/${e}" "../repo-${e}" && cd "../repo-${e}" && echo one > one.txt \
+          && git add -A && git commit -qm "Bead one (${e}.1)" && echo half > two.txt
+        cat /fixtures/plan_limit.from-source.jsonl; exit 1
+      fi
       if grep -q ' epic$' <<<"$kids"; then result "Stopped: ${e} has epics as children."; exit 0; fi
       echo "$e" >> README.md && git add -A && git commit -qm "Implement ${e}" && git push -q origin HEAD:main
       # shellcheck disable=SC2046
@@ -75,6 +82,8 @@ case "$prompt" in
                  result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
       loop)      bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open e2e-zz.1; bead e2e-x1.2 e2e-x1 task open
                  bead e2e-zz.1 e2e-zz task open e2e-x1.2
+                 result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
+      two)       bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open; bead e2e-x1.2 e2e-x1 task open
                  result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
       questions) result $'The request is unclear.\nTASKPOD_QUESTIONS ["Which PDF?","Which date format?"]' ;;
       options)   q='[{"id":"maps-app","question":"Which maps app should `mapsUrl` open?","options":[{"label":"Google Maps","recommended":true},{"label":"Apple Maps"}]},"Anything else?"]'
