@@ -11,7 +11,7 @@ from sqlalchemy import select
 from conftest import make_settings
 from taskpod import attachments, scope, service
 from taskpod.db import repo
-from taskpod.db.models import ScopeAttachment, ScopeMessage, ScopeSession, Task, TaskEvent
+from taskpod.db.models import ScopeAttachment, ScopeSession, Task, TaskEvent
 from taskpod.k8s import jobs
 from taskpod.worker import Worker
 import test_web
