@@ -3,6 +3,27 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## wavework: runs that finish without bead edits
+
+Three rumbo runs failed at `next-task`'s bead check after a full planning run: an epic whose
+children were sub-epics (01f4a404), and epics whose tasks depended on open beads outside the epic
+(71b5ddc4, bfc300c5). The user wants such runs to go through without anyone changing beads.
+
+- **The planner keeps one epic level** (the user's choice), and is told not to ask how to
+  structure the epic: 01f4a404 asked, and "one parent, five sub-epics" was the answer.
+- **The runner orders the work, `next-task` stays as it is.** wavework's skills stop on these
+  cases by design, and Taskpod does not patch them. `plan_run` reads the bead tree first: open
+  blockers outside the epic run in one `next-task-beads` session (it orders them by their own
+  dependencies), then each open sub-epic in its own `next-task` session, then the epic. One
+  session per epic keeps each context as small as a local run; `next-task-batch` would put them
+  all in one.
+- **The runner closes a parent left with only sub-epics** with `bd close`, instead of a
+  `next-task` session that would only do that.
+- **Not handled:** a dependency on an open epic outside, and loops. Both fail before any session,
+  with the beads named.
+- Blockers from another epic land in this task's pull request. They are closed in beads when the
+  run pushes, as every wavework run's beads are.
+
 ## Screenshots in scoping chats
 
 - **Deleted when the task is done.** The user's choice: once the pull request is opened (or a

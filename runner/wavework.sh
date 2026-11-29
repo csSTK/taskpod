@@ -40,6 +40,97 @@ wave_beads() {
     | sed 's/^/TASKPOD_WAVEWORK /' || true
 }
 
+# Blocking dependencies of a bead, from `bd list` (depends_on_id, type) or `bd show` (id, dependency_type).
+JQ_BLOCKERS='[.dependencies[]? | select((.type // .dependency_type) == "blocks") | (.depends_on_id // .id)]'
+
+bead_json() {  # bead_json <id>: the bead as one object, or nothing
+  bd show "$1" --json 2>/dev/null | jq -c 'if type == "array" then .[0] else . end // empty' 2>/dev/null || true
+}
+bead_status() { bead_json "$1" | jq -r '.status // empty' 2>/dev/null || true; }
+child_list() {  # child_list <epic>: its children as a JSON array
+  local out
+  out="$({ bd list --parent "$1" --all --brief --limit 0 --json 2>/dev/null || true; } \
+    | jq -c 'if type == "array" then . else [] end' 2>/dev/null || true)"
+  printf '%s' "${out:-[]}"
+}
+has_open_tasks() {  # has_open_tasks <epic>: whether a direct child that isn't an epic is still open
+  [ "$(child_list "$1" | jq '[.[] | select(.issue_type != "epic" and .status != "closed")] | length')" != 0 ]
+}
+
+# plan_run <epic>: works out the units of the run without changing any bead. Sets
+#   PREP_BEADS  open beads outside the epic that its beads depend on (directly or through each
+#               other), for one next-task-beads session before anything else
+#   EPIC_ORDER  the open sub-epics at any depth, each after the sub-epics it depends on and before
+#               its parent, then the epic itself
+#   PLAN_ERROR  set instead when no order works: a dependency loop, or an open epic outside
+plan_run() {
+  local top="$1" tree='[]' queue=("$1") visited=" " seen=" " id kids b ids n=0
+  local -a more ext
+  PLAN_ERROR="" PREP_BEADS="" EPIC_ORDER=""
+  # Every bead under the epic, each with the epic it belongs to.
+  while [ "${#queue[@]}" -gt 0 ] && [ "$n" -lt 200 ]; do
+    id="${queue[0]}"; queue=("${queue[@]:1}")
+    case "$visited" in *" $id "*) continue ;; esac
+    visited+="$id "; n=$((n + 1))
+    kids="$(child_list "$id")"
+    tree="$(jq -c --arg p "$id" --argjson k "$kids" '. + ($k | map(. + {parent: $p}))' <<<"$tree")"
+    mapfile -t more < <(jq -r '.[] | select(.issue_type == "epic" and .status != "closed") | .id' <<<"$kids")
+    queue+=("${more[@]}")
+  done
+  ids="$(jq -c --arg t "$top" '[$t] + [.[].id]' <<<"$tree")"
+
+  # Open blockers outside the epic, and theirs in turn.
+  mapfile -t ext < <(jq -r --argjson ids "$ids" ".[] | select(.issue_type != \"epic\" and .status != \"closed\")
+    | ${JQ_BLOCKERS}[] | select(. as \$d | \$ids | index(\$d) | not)" <<<"$tree" | sort -u)
+  while [ "${#ext[@]}" -gt 0 ]; do
+    id="${ext[0]}"; ext=("${ext[@]:1}")
+    case "$seen" in *" $id "*) continue ;; esac
+    seen+="$id "
+    b="$(bead_json "$id")"
+    if [ -z "$b" ]; then
+      PLAN_ERROR="${top} depends on ${id}, which beads does not know"; return
+    fi
+    [ "$(jq -r '.status' <<<"$b")" = "closed" ] && continue
+    if [ "$(jq -r '.issue_type' <<<"$b")" = "epic" ]; then
+      PLAN_ERROR="${top} depends on the open epic ${id} outside it. Implement ${id} first, then run this task again."; return
+    fi
+    PREP_BEADS+="${PREP_BEADS:+ }${id}"
+    mapfile -t more < <(jq -r '[.dependencies[]? | select((.type // .dependency_type) == "blocks" and .status != "closed")
+      | (.depends_on_id // .id)][]' <<<"$b")
+    for b in "${more[@]}"; do
+      if jq -e --arg d "$b" 'index($d)' <<<"$ids" >/dev/null; then
+        PLAN_ERROR="dependency loop: ${top} depends on ${id} outside it, which depends on ${b} inside it"; return
+      fi
+      ext+=("$b")
+    done
+  done
+
+  # Epics in dependency order: a sub-epic before its parent, and before every epic whose beads depend
+  # on its beads. Siblings without an order between them go by id.
+  EPIC_ORDER="$(jq -r --arg t "$top" "
+    (map({key: .id, value: .}) | from_entries) as \$by
+    | ([\$t] + [.[] | select(.issue_type == \"epic\" and .status != \"closed\") | .id]) as \$nodes
+    | [ (.[] | select(.issue_type == \"epic\" and .status != \"closed\") | [.parent, .id]),
+        (.[] | select(.issue_type != \"epic\" and .status != \"closed\") | . as \$b | ${JQ_BLOCKERS}[]
+          | \$by[.] | select(. != null and .status != \"closed\")
+          | (if .issue_type == \"epic\" then .id else .parent end) | select(. != \$b.parent)
+          | [\$b.parent, .]) ]
+    | map(select((.[0] as \$a | \$nodes | index(\$a)) and (.[1] as \$c | \$nodes | index(\$c)))) as \$edges
+    | {done: [], left: \$nodes, stuck: false}
+    | until(.left == [] or .stuck;
+        .done as \$d
+        | [.left[] | . as \$x | select(([\$edges[] | select(.[0] == \$x) | .[1]] - \$d) == [])] as \$ready
+        | if \$ready == [] then .stuck = true
+          else .done += (\$ready | sort_by(split(\".\") | map(tonumber? // .))) | .left -= \$ready end)
+    | if .stuck then \"LOOP \" + (.left | join(\" \")) else .done | join(\" \") end" <<<"$tree")"
+  case "$EPIC_ORDER" in
+    "LOOP "*) PLAN_ERROR="dependency loop between the epics ${EPIC_ORDER#LOOP }: no order lets next-task run them"; return ;;
+    "") PLAN_ERROR="could not work out the order of the epics under ${top}"; return ;;
+  esac
+  [ -z "$PREP_BEADS" ] || log "open blockers outside ${top}: ${PREP_BEADS}"
+  [ "$EPIC_ORDER" = "$top" ] || log "epics in order: ${EPIC_ORDER}"
+}
+
 run_wavework() {
   local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
 
@@ -91,7 +182,11 @@ run_wavework() {
 
 This is an unattended run: no human can answer questions and AskUserQuestion is not available.
 If the request is scoped well enough, create the beads, then end your final message with a line
-\`TASKPOD_EPIC <epic-id>\`. If it is not, create nothing and end your final message with one line
+\`TASKPOD_EPIC <epic-id>\`. Create exactly one epic, and make every child of it an implementable
+task with a model label, never another epic: next-task hands each direct child to one implementer,
+so it cannot run a sub-epic. However large the request, keep it to that one level, and group the
+work with priorities and dependencies instead of sub-epics. Do not ask the submitter how to
+structure the epic. If the request is not scoped well enough, create nothing and end your final message with one line
 \`TASKPOD_QUESTIONS <JSON array>\`, the JSON on that same line. The submitter answers on a web
 page by picking options, so each array element is one decision, as an object:
 {\"id\": \"short-slug\", \"question\": \"the question\", \"context\": \"why it matters (optional)\",
@@ -131,19 +226,57 @@ answer instead of an option."
   fi
   log "epic ${epic}"
 
-  # 4. next-task: implement the epic and push it to the local origin.
-  step implement "Implement ${epic} with next-task (${orch_model})"
-  log "running next-task ${epic} (model ${orch_model})"
+  # 4. Implement and push to the local origin. next-task runs only an epic's direct children and
+  #    stops on an open blocker outside the epic, so the run goes in units (plan_run): first the
+  #    open beads outside the epic that it depends on, with next-task-beads; then every open
+  #    sub-epic, dependencies first; then the epic itself. Each unit builds on the ones before it,
+  #    since each pushes to the local origin's base branch.
+  plan_run "$epic"
+  [ -z "$PLAN_ERROR" ] || finish error "" "$PLAN_ERROR"
   SAVE_ENABLED=1
-  wave_beads "$epic"
-  export TASKPOD_WAVE_EPIC="$epic"  # condense.jq then adds the wave progress lines (waves.jq)
-  run_claude "$WORKDIR/next-task.jsonl" "/next-task ${epic}" \
-    --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
-  unset TASKPOD_WAVE_EPIC
-  wave_beads "$epic"
-  classify "$WORKDIR/next-task.jsonl"
-  # A failure keeps the waves already pushed to the local origin and the working tree (BUILD_SPEC 10.3).
-  [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
+  local unit summaries="" sessions=0
+  if [ -n "$PREP_BEADS" ]; then
+    step implement "Implement ${PREP_BEADS} with next-task-beads (${orch_model})"
+    log "running next-task-beads ${PREP_BEADS} (model ${orch_model}): open beads outside ${epic} that it depends on"
+    run_claude "$WORKDIR/next-task-beads.jsonl" "/next-task-beads ${PREP_BEADS}" \
+      --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
+    classify "$WORKDIR/next-task-beads.jsonl"
+    # A failure keeps the waves already pushed to the local origin and the working tree (BUILD_SPEC 10.3).
+    [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
+    for unit in $PREP_BEADS; do
+      [ "$(bead_status "$unit")" = "closed" ] \
+        || fail_with_partial error "next-task-beads stopped before finishing ${unit}, which ${epic} depends on. ${SUMMARY}"
+    done
+    summaries="**${PREP_BEADS}** (blockers of ${epic})"$'\n'"${SUMMARY}"$'\n\n'
+    sessions=$((sessions + 1))
+  fi
+  for unit in $EPIC_ORDER; do
+    if [ "$unit" = "$epic" ] && [ "$EPIC_ORDER" != "$epic" ] && ! has_open_tasks "$epic"; then
+      # Only sub-epics, all done now: nothing left for a next-task session.
+      log "closing ${epic}: its sub-epics are done"
+      bd_quiet close "$epic" --reason "All sub-epics are done" >/dev/null || log "warning: bd close ${epic} failed"
+      wave_beads "$epic"
+      continue
+    fi
+    step implement "Implement ${unit} with next-task (${orch_model})"
+    log "running next-task ${unit} (model ${orch_model})"
+    wave_beads "$unit"
+    export TASKPOD_WAVE_EPIC="$unit"  # condense.jq then adds the wave progress lines (waves.jq)
+    run_claude "$WORKDIR/next-task-${unit}.jsonl" "/next-task ${unit}" \
+      --model "$orch_model" --disallowedTools AskUserQuestion --append-system-prompt "$UNATTENDED_PROMPT"
+    unset TASKPOD_WAVE_EPIC
+    wave_beads "$unit"
+    classify "$WORKDIR/next-task-${unit}.jsonl"
+    [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
+    if [ "$unit" != "$epic" ] && [ "$(bead_status "$unit")" != "closed" ]; then
+      fail_with_partial error "next-task stopped before finishing ${unit}, a sub-epic of ${epic}. ${SUMMARY}"
+    fi
+    summaries+="**${unit}**"$'\n'"${SUMMARY}"$'\n\n'
+    sessions=$((sessions + 1))
+  done
+  if [ "$sessions" -gt 1 ]; then
+    SUMMARY="${summaries%$'\n\n'}"
+  fi
 
   # 5. What reached the local origin? Only commits on top of the base count.
   new_sha="$(git -C "$origin" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"

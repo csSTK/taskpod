@@ -6,6 +6,49 @@ printf '%s\0' "$@" >> /out/claude-args
 result() {  # result <text> [is_error]
   jq -cn --arg r "$1" --argjson e "${2:-false}" '{type:"result",subtype:"success",is_error:$e,num_turns:3,result:$r}'
 }
+bead() {  # bead <id> <parent> <type> <status> [<blocker>...]: one bead in fake-bd.sh's store
+  local id="$1" parent="$2" type="$3" status="$4"; shift 4
+  mkdir -p /tmp/fake-bd
+  jq -cn --arg id "$id" --arg p "$parent" --arg t "$type" --arg s "$status" --args \
+    '{id:$id, title:("Bead " + $id), status:$s, issue_type:$t}
+     + (if $p == "" then {} else {parent:$p} end)
+     + {dependencies: ([$ARGS.positional[] | {id:., status:"open", dependency_type:"blocks"}]
+         + (if $p == "" then [] else [{id:$p, dependency_type:"parent-child"}] end))}' "$@" \
+    > "/tmp/fake-bd/$id.json"
+  # bd show reports each blocker's current status.
+  local f
+  for f in /tmp/fake-bd/*.json; do
+    jq -c --slurpfile all <(cat /tmp/fake-bd/*.json) \
+      '.dependencies |= map(. as $d | ($all | map(select(.id == $d.id)) | .[0].status) as $s | if $s then .status = $s else . end)' \
+      "$f" > "$f.next" && mv "$f.next" "$f"
+  done
+}
+store_close() {  # store_close <id>...: what a finished next-task(-beads) leaves in beads
+  local id
+  for id in "$@"; do jq -c '.status = "closed"' "/tmp/fake-bd/$id.json" > /tmp/fake-bd.next && mv /tmp/fake-bd.next "/tmp/fake-bd/$id.json"; done
+}
+case "$prompt" in
+  "/next-task-beads "*)
+    # Builds the given beads, unless FAKE_NTB=stopped.
+    [ "${FAKE_NTB:-push}" = push ] || { result "Stopped: ${prompt#/next-task-beads } needs a decision."; exit 0; }
+    read -ra ids <<<"${prompt#/next-task-beads }"
+    echo "${ids[*]}" >> README.md && git add -A && git commit -qm "Blockers (${ids[*]})" && git push -q origin HEAD:main
+    store_close "${ids[@]}"
+    result "Beads ${ids[*]} are done."; exit 0 ;;
+  "/next-task "*)
+    # Store mode: implements and closes the epic's open tasks, then the epic. Stops on a child epic,
+    # as the next-task skill does. FAKE_NT=stop-sub: a sub-epic (not e2e-x1) stops without closing.
+    if [ -d /tmp/fake-bd ]; then
+      e="${prompt#/next-task }"
+      if [ "${FAKE_NT:-push}" = stop-sub ] && [ "$e" != e2e-x1 ]; then result "Stopped: child ${e}.1 is blocked."; exit 0; fi
+      kids="$(jq -r --arg e "$e" 'select(.parent == $e and .status != "closed") | "\(.id) \(.issue_type)"' /tmp/fake-bd/*.json)"
+      if grep -q ' epic$' <<<"$kids"; then result "Stopped: ${e} has epics as children."; exit 0; fi
+      echo "$e" >> README.md && git add -A && git commit -qm "Implement ${e}" && git push -q origin HEAD:main
+      # shellcheck disable=SC2046
+      store_close $(cut -d' ' -f1 <<<"$kids") "$e"
+      result "Epic ${e} is done."; exit 0
+    fi ;;
+esac
 case "$prompt" in
   "/text-to-task "*)
     case "${FAKE_T2T:-epic}" in
@@ -15,6 +58,23 @@ case "$prompt" in
                           {id:"e2e-x1.3",title:"Cart discount",status:"open",
                            dependencies:[{depends_on_id:"e2e-x1.1",type:"blocks"},{depends_on_id:"e2e-x1.2",type:"blocks"}]}]' \
                    > /tmp/fake-beads.json
+                 result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
+      # Bead stores for fake-bd.sh: <id> <parent> <type> <status> [<blocker>...]
+      nested)    bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 epic open; bead e2e-x1.2 e2e-x1 epic open
+                 bead e2e-x1.1.1 e2e-x1.1 task open e2e-x1.2.1   # so e2e-x1.2 has to run first
+                 bead e2e-x1.2.1 e2e-x1.2 task open
+                 result $'Created the epics.\nTASKPOD_EPIC e2e-x1' ;;
+      mixed)     bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 epic open; bead e2e-x1.1.1 e2e-x1.1 task open
+                 bead e2e-x1.2 e2e-x1 task open e2e-x1.1.1
+                 result $'Created the epics.\nTASKPOD_EPIC e2e-x1' ;;
+      blocked)   bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open e2e-zz.4; bead e2e-x1.2 e2e-x1 task open
+                 bead e2e-zz.4 e2e-zz task open e2e-zz.3 e2e-zz.2; bead e2e-zz.3 e2e-zz task open
+                 bead e2e-zz.2 e2e-zz task closed
+                 result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
+      outer-epic) bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open e2e-zz; bead e2e-zz "" epic open
+                 result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
+      loop)      bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open e2e-zz.1; bead e2e-x1.2 e2e-x1 task open
+                 bead e2e-zz.1 e2e-zz task open e2e-x1.2
                  result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
       questions) result $'The request is unclear.\nTASKPOD_QUESTIONS ["Which PDF?","Which date format?"]' ;;
       options)   q='[{"id":"maps-app","question":"Which maps app should `mapsUrl` open?","options":[{"label":"Google Maps","recommended":true},{"label":"Apple Maps"}]},"Anything else?"]'
