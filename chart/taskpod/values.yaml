@@ -67,7 +67,7 @@ egress:
 
 postgres:
   bundled: true
-  image: { repository: postgres, tag: "16" }
+  image: { repository: postgres, tag: "19" }
   externalUrlSecretRef: ""   # existing Secret with key "url" (postgresql+asyncpg://...) when bundled=false
   storage: 20Gi              # used when the volume claim is created; grow an existing one in place
   storageClassName: ""
