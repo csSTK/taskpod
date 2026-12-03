@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import Feedback, PullRequestSpec, PullRequestState
+from taskpod.git.base import CheckStatus, Comparison, Feedback, PullRequestSpec, PullRequestState, Release
 from taskpod.k8s.cluster import SecretInfo
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
@@ -167,6 +167,19 @@ class FakeGit:
         self.branches: set[str] | None = None  # other branches; None: every one exists
         self.branches_down = False  # the Git host cannot be reached for branch lookups
         self.branch_lookups = 0
+        # Merging (BUILD_SPEC 9, "Merge")
+        self.mergeable: dict[int, str] = {}  # number -> GitHub mergeable_state (default clean)
+        self.checks = CheckStatus()
+        self.check_reads: list[str] = []
+        self.merges: list[tuple[int, str]] = []  # (number, head sha)
+        self.refuse_merge: str | None = None  # a MergeRefused message
+        # Releases: branch and tag heads, and what was done
+        self.heads: dict[str, str] = {}
+        self.comparisons: dict[tuple[str, str], Comparison] = {}
+        self.latest: Release | None = None
+        self.tags: set[str] = set()
+        self.fast_forwards: list[tuple[str, str]] = []
+        self.releases: list[tuple[str, str]] = []
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -203,7 +216,41 @@ class FakeGit:
     async def pull_request(self, repo: str, number: int) -> PullRequestState:
         spec = self._pr(number)
         return PullRequestState(number=number, state=self.pr_states.get(number, "open"), head=spec.head,
-                                url=f"https://github.com/{repo}/pull/{number}")
+                                url=f"https://github.com/{repo}/pull/{number}", head_sha=f"{number:040d}",
+                                mergeable_state=self.mergeable.get(number, "clean"))
+
+    async def check_status(self, repo: str, sha: str) -> CheckStatus:
+        self.check_reads.append(sha)
+        return self.checks
+
+    async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:
+        from taskpod.git.base import MergeRefused
+
+        if self.refuse_merge:
+            raise MergeRefused(self.refuse_merge)
+        self.merges.append((number, sha))
+        self.pr_states[number] = "merged"
+        return "f" * 40
+
+    async def compare(self, repo: str, base: str, head: str) -> Comparison:
+        cmp = self.comparisons.get((base, head))
+        if cmp is None:
+            return Comparison(status="identical", ahead_by=0, behind_by=0, head_sha=self.heads.get(head, "0" * 40))
+        return cmp
+
+    async def fast_forward(self, repo: str, branch: str, sha: str) -> None:
+        self.fast_forwards.append((branch, sha))
+
+    async def latest_release(self, repo: str) -> Release | None:
+        return self.latest
+
+    async def tag_exists(self, repo: str, tag: str) -> bool:
+        return tag in self.tags
+
+    async def create_release(self, repo: str, tag: str, sha: str) -> str:
+        self.releases.append((tag, sha))
+        self.tags.add(tag)
+        return f"https://github.com/{repo}/releases/tag/{tag}"
 
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
         self.feedback_since.append(since)

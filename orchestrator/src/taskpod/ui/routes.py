@@ -11,13 +11,13 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from starlette.datastructures import UploadFile
 
-from taskpod import attachments, partial, revise, usage, wavework
+from taskpod import attachments, partial, releases, revise, usage, wavework
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.api.routes import screenshot_response
 from taskpod.auth import local, sessions
 from taskpod.db import repo
-from taskpod.db.models import ScopeStatus, TaskStatus, User
+from taskpod.db.models import MergeState, ScopeStatus, TaskStatus, User
 from taskpod.notice import USAGE_NOTICE
 from taskpod.questions import answers_from_form, parse_questions
 from taskpod.service import ServiceError
@@ -156,6 +156,9 @@ PIPELINE_STEPS = {
               ("pr", "Open pull request")],
     "wavework": [("clone", "Clone repository"), ("beads", "Bootstrap beads"), ("plan", "Plan with text-to-task"),
                  ("implement", "Implement with next-task"), ("push", "Push work branch"), ("pr", "Open pull request")],
+    # An attempt that merges the base branch into the PR branch (BUILD_SPEC 9, "Merge").
+    "merge": [("clone", "Clone repository"), ("merge", "Merge base branch"), ("claude", "Resolve conflicts"),
+              ("push", "Commit and push"), ("pr", "Update pull request")],
 }
 
 
@@ -245,11 +248,16 @@ async def task_page(request: Request, task_id: str):
                       cancellable=task.status in service.CANCELLABLE,
                       startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
                       rerunnable=task.user_id == user.id and service.can_rerun(task),
-                      revisable=task.user_id == user.id and service.can_revise(task),
+                      revisable=task.user_id == user.id and service.can_revise(task)
+                      and task.merge_state not in MergeState.OPEN and task.merge_state != MergeState.MERGED,
+                      mergeable=user.is_admin and service.can_merge(task),
+                      merge_open=task.merge_state in MergeState.OPEN,
+                      merge_withdrawable=user.is_admin and task.merge_state in MergeState.POLLED,
                       revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
                       partial_work=partial.links(task, request.app.state.settings.git_host),
                       usage=await usage.task_usage(s, task, repo.now()),
-                      steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(task.pipeline, [])],
+                      steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(
+                          "merge" if task.merge_state == MergeState.FIXING else task.pipeline, [])],
                       waves=await wavework.load(s, task),
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 
@@ -308,6 +316,22 @@ async def task_revise(request: Request, task_id: str):
         user = await page_user(request, s)
         await service.revise_task(s, request.app.state.settings, request.app.state.git, user, task_id,
                                   str(form.get("instructions", "")))
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/merge")
+async def task_merge(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.request_merge(s, request.app.state.settings, request.app.state.git, user, task_id)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/merge/stop")
+async def task_merge_stop(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.stop_merge(s, user, task_id)
     return back(f"/tasks/{task_id}")
 
 
@@ -482,6 +506,42 @@ async def token_delete(request: Request):
         user = await page_user(request, s)
         await service.delete_token(s, request.app.state.cluster, user)
     return back("/token")
+
+
+# Releases (BUILD_SPEC 9, "Releases"): admins only
+
+async def _render_releases(request: Request, s, user: User, *, status: int = 200, **extra) -> HTMLResponse:
+    settings = request.app.state.settings
+    return render(request, "releases.html", user, status=status,
+                  overviews=await releases.overviews(settings, request.app.state.git),
+                  history=await releases.history(s), **extra)
+
+
+@router.get("/releases")
+async def releases_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s, admin=True)
+        return await _render_releases(request, s, user, created=request.query_params.get("created"))
+
+
+@router.post("/releases")
+async def releases_create(request: Request):
+    form = await request.form()
+    repo_name = str(form.get("repo", ""))
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s, admin=True)
+                release = await releases.create(s, request.app.state.settings, request.app.state.git, user,
+                                                repo_name, sha=str(form.get("sha", "")), tag=str(form.get("tag", "")))
+            return back(f"/releases?created={release.id}")
+        except ServiceError as exc:
+            if exc.code in ("csrf", "notice_not_accepted", "admin_only"):
+                raise
+            async with _db(request) as s2:
+                user = await page_user(request, s2, admin=True)
+                return await _render_releases(request, s2, user, status=exc.status, error=exc.message,
+                                              error_repo=repo_name)
 
 
 # Admin

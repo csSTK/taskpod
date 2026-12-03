@@ -614,3 +614,85 @@ def test_continue_branch_without_new_changes_is_no_changes(sandbox):
 def test_missing_continue_branch_is_clone_failed(sandbox):
     _, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/gone"})
     assert result["result"] == "clone_failed" and "claude/gone" in result["summary"]
+
+
+# A merge fix (TASKPOD_MERGE_BASE, BUILD_SPEC 9 "Merge"): the base branch is merged into the PR branch.
+
+MERGE_ENV = {"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111", "TASKPOD_MERGE_BASE": "1"}
+
+
+def push_to_main(sandbox: Path, name: str, text: str) -> str:
+    """A commit on main after the PR branch was made."""
+    work = sandbox / "seed-main"
+    if not work.exists():
+        git("clone", "-q", str(sandbox / "remote" / "repo.git"), str(work))
+    git("pull", "-q", "origin", "main", cwd=work)
+    (work / name).write_text(text)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=work)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", f"main changes {name}", cwd=work)
+    git("push", "-q", "origin", "main", cwd=work)
+    for p in (sandbox / "remote").rglob("*"):
+        p.chmod(0o777 if p.is_dir() else 0o666)
+    return git("rev-parse", "HEAD", cwd=work)
+
+
+def push_conflicting_work(sandbox: Path) -> str:
+    work = sandbox / "seed-pr"
+    git("clone", "-q", str(sandbox / "remote" / "repo.git"), str(work))
+    git("checkout", "-q", "-b", "claude/task-11111111", cwd=work)
+    (work / "README.md").write_text("# Test repo\nfrom the PR\n")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "pr work", cwd=work)
+    git("push", "-q", "origin", "claude/task-11111111", cwd=work)
+    for p in (sandbox / "remote").rglob("*"):
+        p.chmod(0o777 if p.is_dir() else 0o666)
+    return git("rev-parse", "HEAD", cwd=work)
+
+
+def parents(sandbox: Path, ref: str) -> list[str]:
+    return git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-list", "--parents", "-n", "1", ref).split()[1:]
+
+
+@needs_image
+def test_merge_fix_without_conflicts_needs_no_agent(sandbox):
+    earlier = push_earlier_work(sandbox)
+    main = push_to_main(sandbox, "main.txt", "on main\n")
+    proc, result = run_entrypoint(sandbox, "crash", extra_env=MERGE_ENV)  # claude must not run
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert not (sandbox / "out" / "claude-args").exists()
+    assert parents(sandbox, "claude/task-11111111") == [earlier, main]
+    assert result["commit"] == git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-parse", "claude/task-11111111")
+    steps = [line.split()[1] for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
+    assert steps == ["clone", "merge", "push"]
+    assert "without conflicts" in result["summary"]
+
+
+@needs_image
+@pytest.mark.parametrize("mode", ["resolve", "resolve_commit"])
+def test_merge_fix_agent_resolves_conflicts(sandbox, mode):
+    pr = push_conflicting_work(sandbox)
+    main = push_to_main(sandbox, "README.md", "# Test repo\nfrom main\n")
+    proc, result = run_entrypoint(sandbox, mode, extra_env=MERGE_ENV)
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "conflicts in: README.md" in proc.stdout
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert parents(sandbox, "claude/task-11111111") == [pr, main]
+    assert git(*gd, "show", "claude/task-11111111:README.md") == "# Test repo\nfrom main\nfrom the PR"
+    assert git(*gd, "log", "-1", "--format=%s", "main") == "main changes README.md"  # base untouched
+
+
+@needs_image
+def test_merge_fix_with_conflict_markers_left_fails(sandbox):
+    pr = push_conflicting_work(sandbox)
+    push_to_main(sandbox, "README.md", "# Test repo\nfrom main\n")
+    _, result = run_entrypoint(sandbox, "noop", extra_env=MERGE_ENV)
+    assert result["result"] == "merge_conflicts" and "README.md" in result["summary"]
+    assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-parse", "claude/task-11111111") == pr
+
+
+@needs_image
+def test_merge_fix_that_aborts_the_merge_fails(sandbox):
+    pr = push_conflicting_work(sandbox)
+    push_to_main(sandbox, "README.md", "# Test repo\nfrom main\n")
+    _, result = run_entrypoint(sandbox, "abort", extra_env=MERGE_ENV)
+    assert result["result"] == "merge_conflicts" and "was not merged" in result["summary"]
+    assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-parse", "claude/task-11111111") == pr

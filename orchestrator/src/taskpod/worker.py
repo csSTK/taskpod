@@ -18,12 +18,12 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import attachments, early_death, metrics, partial, revise, scope, usage, vault
+from taskpod import attachments, early_death, merging, metrics, partial, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import (FailureReason, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent, TaskStatus,
-                                User)
-from taskpod.git.base import GitHost, GitHostError, PullRequestSpec, pr_number
+from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
+                                TaskStatus, User)
+from taskpod.git.base import GitHost, GitHostError, MergeRefused, PullRequestSpec, pr_number
 from taskpod.k8s import jobs
 from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
 from taskpod.logs import audit
@@ -41,11 +41,13 @@ RESULT_FAILURES = {
     "timeout": FailureReason.TIMEOUT,
     "push_failed": FailureReason.PUSH_FAILED,
     "pipeline_not_installed": FailureReason.PIPELINE_NOT_INSTALLED,
+    "merge_conflicts": FailureReason.MERGE_CONFLICTS,
 }
 IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 QUESTIONS_MARKER = "TASKPOD_QUESTIONS "
 ISOLATION_TTL_SECONDS = 600
 MERGE_POLL_SECONDS = 60  # how often "start after ... is merged" asks the Git host (no webhooks)
+MERGE_ADVANCE_SECONDS = 30  # how often a requested merge reads its pull request and checks
 # Resume this long after the reset time the runner reported, against clock skew.
 PLAN_LIMIT_MARGIN = timedelta(seconds=60)
 # A reported reset further away than this is not trusted (the weekly limit resets within 7 days).
@@ -131,6 +133,7 @@ class Worker:
         self._isolation_cache: tuple[float, list[tuple[str, str]]] | None = None
         self._last_housekeeping = 0.0
         self._last_merge_poll = 0.0
+        self._last_merge_advance = 0.0
 
     # Loop
 
@@ -145,6 +148,7 @@ class Worker:
 
     async def tick(self) -> None:
         await self.release_dependents()
+        await self.advance_merges()
         await self.resume_after_plan_limit()
         await self.promote_queued()
         async with self.sessions() as s:
@@ -210,6 +214,115 @@ class Worker:
                 await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                      f"queued: task {task.depends_on.hex[:8]} {what}", Redactor())
                 audit(log, "task_released", task_id=str(task.id), depends_on=str(task.depends_on))
+
+    # Merging a task's pull request (BUILD_SPEC 9, "Merge"; taskpod.merging)
+
+    async def advance_merges(self, *, poll: bool | None = None) -> None:
+        """Moves each requested merge one step: after a fix attempt, then (every
+        MERGE_ADVANCE_SECONDS) reads the PR and its checks and merges, fixes, waits or gives up."""
+        async with self.sessions() as s, s.begin():
+            rows = await s.execute(select(Task).where(Task.merge_state == MergeState.FIXING)
+                                   .with_for_update(skip_locked=True))
+            for task in rows.scalars():
+                await self._after_fix(s, task)
+        if poll is None:
+            poll = time.monotonic() - self._last_merge_advance >= MERGE_ADVANCE_SECONDS
+        if not poll:
+            return
+        self._last_merge_advance = time.monotonic()
+        async with self.sessions() as s:
+            ids = list((await s.execute(select(Task.id).where(
+                Task.merge_state.in_(MergeState.POLLED), Task.status.in_(TaskStatus.TERMINAL)))).scalars())
+        for task_id in ids:
+            await self._guard(task_id, self._advance_merge)
+
+    async def _after_fix(self, s: AsyncSession, task: Task) -> None:
+        if task.status == TaskStatus.DONE:
+            task.merge_state = MergeState.FIXED
+            await self._merge_event(s, task, f"{task.base_branch} merged into {task.work_branch}; "
+                                             "waiting for the checks of the new head")
+        elif task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+            why = task.failure_detail or task.failure_reason or task.status
+            await self._merge_failed(s, task, f"Merging {task.base_branch} into the pull request did not "
+                                              f"finish ({task.failure_reason or task.status}): {why}")
+
+    async def _merge_event(self, s: AsyncSession, task: Task, line: str) -> None:
+        await repo.add_event(s, task.id, merging.STAGE, line, Redactor())
+
+    async def _merge_failed(self, s: AsyncSession, task: Task, detail: str) -> None:
+        task.merge_state = MergeState.FAILED
+        task.merge_detail = Redactor()(detail)[:2000]
+        await self._merge_event(s, task, f"merge stopped: {detail}")
+        audit(log, "merge_failed", task_id=str(task.id), detail=detail[:300])
+
+    async def _advance_merge(self, task_id: uuid.UUID) -> None:
+        async with self.sessions() as s, s.begin():
+            task = (await s.execute(select(Task).where(Task.id == task_id)
+                                    .with_for_update(skip_locked=True))).scalar_one_or_none()
+            if task is None or task.merge_state not in MergeState.POLLED or task.status not in TaskStatus.TERMINAL:
+                return
+            at = now()
+            if merging.settling(task, at):
+                return
+            if merging.gave_up(task, at, self.settings.merge_wait_seconds):
+                hours = self.settings.merge_wait_seconds / 3600
+                await self._merge_failed(s, task, f"Gave up after {hours:g} hours. "
+                                                  f"Last state: {task.merge_detail or 'unknown'}")
+                return
+            number = pr_number(task.pr_url)
+            if number is None:
+                await self._merge_failed(s, task, f"{task.pr_url} is not a pull request URL")
+                return
+            try:
+                pr = await self.git.pull_request(task.repo, number)
+                checks = None
+                if pr.state == "open" and pr.mergeable_state not in merging.NEEDS_FIX and pr.head_sha:
+                    checks = await self.git.check_status(task.repo, pr.head_sha)
+            except GitHostError as exc:
+                # Usually passing (or a missing App permission): keep the message, try again later.
+                task.merge_detail = Redactor()(f"Could not read the pull request: {exc}")[:2000]
+                log.warning("reading a pull request to merge failed", extra={"task_id": str(task.id), "error": str(exc)})
+                return
+            decision = merging.decide(task, pr, checks)
+            if decision.action == "wait":
+                task.merge_detail = decision.detail
+            elif decision.action == "merged":
+                await self._merged(s, task, decision.detail)
+            elif decision.action == "fail":
+                await self._merge_failed(s, task, decision.detail)
+            elif decision.action == "fix":
+                task.merge_state = MergeState.FIXING
+                task.merge_detail = decision.detail
+                await self._merge_event(s, task, decision.detail)
+                await repo.queue_merge_fix(s, task, decision.detail)
+            elif decision.action == "merge":
+                try:
+                    merge_sha = await self.git.merge_pull_request(task.repo, number, pr.head_sha)
+                except MergeRefused as exc:
+                    task.merge_detail = Redactor()(str(exc))[:2000]  # e.g. the head moved: read it again
+                    return
+                except GitHostError as exc:
+                    await self._merge_failed(s, task, str(exc))
+                    return
+                await self._merged(s, task, f"Merged pull request #{number} ({merge_sha[:12] or 'merge commit'}).")
+                await self._delete_merged_branch(s, task)
+
+    async def _merged(self, s: AsyncSession, task: Task, detail: str) -> None:
+        task.merge_state = MergeState.MERGED
+        task.merge_detail = detail
+        task.merged_at = now()
+        await self._merge_event(s, task, detail)
+        audit(log, "pull_request_merged", task_id=str(task.id), pr_url=task.pr_url)
+
+    async def _delete_merged_branch(self, s: AsyncSession, task: Task) -> None:
+        try:
+            deleted = await self.git.delete_branch(task.repo, task.work_branch)
+        except GitHostError as exc:
+            log.warning("deleting a merged branch failed", extra={"task_id": str(task.id), "error": str(exc)})
+            return
+        task.branch_deleted_at = now()
+        if deleted:
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"deleted work branch {task.work_branch}", Redactor())
 
     # Step 1: queued -> starting
 
@@ -326,7 +439,9 @@ class Worker:
             return
 
         prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
-        if partial.has_partial_work(task):  # continues on the partial work of an earlier run
+        if task.merge_state == MergeState.FIXING:  # merges the base branch into the PR branch
+            prompt = merging.fix_prompt(task, prompt, task.merge_detail or "The pull request cannot be merged")
+        elif partial.has_partial_work(task):  # continues on the partial work of an earlier run
             prompt += partial.continue_note(task)
         elif task.continue_branch:  # a revision: the request is the last part of the prompt
             prompt = revise.compose(prompt, await repo.latest_event(s, task.id, revise.STAGE))
@@ -544,7 +659,9 @@ class Worker:
         try:
             if number is None:
                 raise GitHostError(f"{task.pr_url} is not a pull request URL")
-            await self.git.comment_on_pull_request(task.repo, number, revise.comment_body(task, user),
+            heading = (f"**Taskpod merged `{task.base_branch}` into this branch**"
+                       if task.merge_state == MergeState.FIXING else None)
+            await self.git.comment_on_pull_request(task.repo, number, revise.comment_body(task, user, heading),
                                                    revise.comment_marker(task))
         except GitHostError as exc:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.PR_FAILED,

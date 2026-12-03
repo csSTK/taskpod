@@ -81,6 +81,32 @@
     </ul>
   </section>
   {% endif %}
+  {% if task.merge_state == "merged" %}
+  <p class="card" id="merge-status"><strong>Merged</strong>{% if task.merged_at %} on {{ task.merged_at.strftime("%Y-%m-%d %H:%M UTC") }}{% endif %}. {{ task.merge_detail or "" }}</p>
+  {% elif task.merge_state == "failed" %}
+  <p class="card error-card" id="merge-status"><strong>Merge stopped.</strong> {{ task.merge_detail }}</p>
+  {% elif merge_open %}
+  <section class="card" id="merge-status">
+    <p><strong>{% if task.merge_state == "fixing" %}Merging {{ task.base_branch }} into the pull request{% else %}Merge requested{% endif %}.</strong>
+      {{ task.merge_detail or "Checking the pull request." }}</p>
+    <p class="muted small">The pull request is merged with a merge commit once GitHub reports it mergeable and its checks passed. If it conflicts with or is behind {{ task.base_branch }}, one more attempt merges {{ task.base_branch }} into <code>{{ task.work_branch }}</code> first; Claude Code resolves conflicts on the submitter's Claude seat.</p>
+    {% if merge_withdrawable %}
+    <form method="post" action="/tasks/{{ task.id }}/merge/stop">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="secondary" id="merge-stop">Withdraw merge request</button>
+    </form>
+    {% endif %}
+  </section>
+  {% endif %}
+  {% if mergeable %}
+  <section class="card" id="merge">
+    <form method="post" action="/tasks/{{ task.id }}/merge">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <p class="muted">Merges the pull request into {{ task.base_branch }} with a merge commit once its checks passed. Conflicts with {{ task.base_branch }} are resolved first in one more attempt.</p>
+      <button type="submit" id="merge-submit">Merge pull request</button>
+    </form>
+  </section>
+  {% endif %}
   {% if task.summary %}<section class="card"><h2>Summary</h2><div class="summary">{{ task.summary }}</div></section>{% endif %}
   {% if revisable %}
   <details class="card revise" id="revise">

@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import attachments, branches, service, usage, wavework
+from taskpod import attachments, branches, releases, service, usage, wavework
 from taskpod.auth import local, sessions
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
@@ -105,6 +105,12 @@ class ScopeTaskBody(Strict):
     start_after: str | None = Field(default=None, max_length=64)
     start_when: Literal["done", "merged"] = "done"
     base_branch: str | None = Field(default=None, max_length=200)  # replaces the chat's base branch
+
+
+class ReleaseBody(Strict):
+    repo: str = Field(max_length=200)
+    sha: str = Field(max_length=64)  # the head of the source branch the caller saw (GET /api/releases)
+    tag: str | None = Field(default=None, max_length=100)  # for releases of type tag
 
 
 class LoginBody(Strict):
@@ -288,6 +294,22 @@ async def revise_task(request: Request, task_id: str, body: ReviseBody | None = 
             body.instructions if body else ""))
 
 
+@router.post("/api/tasks/{task_id}/merge")
+async def merge_task(request: Request, task_id: str):
+    """Admins: merge the task's pull request once mergeable (BUILD_SPEC 9, "Merge")."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.request_merge(
+            s, request.app.state.settings, request.app.state.git, user, task_id))
+
+
+@router.delete("/api/tasks/{task_id}/merge")
+async def stop_merge(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.stop_merge(s, user, task_id))
+
+
 @router.post("/api/tasks/{task_id}/answer")
 async def answer_task(request: Request, task_id: str, body: AnswerBody):
     async with _db(request) as s, s.begin():
@@ -392,6 +414,26 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
         if idle and idle % 15 == 0:
             yield ": keep-alive\n\n"
         await asyncio.sleep(1)
+
+
+# Releases (BUILD_SPEC 9, "Releases")
+
+@router.get("/api/releases")
+async def list_releases(request: Request):
+    async with _db(request) as s:
+        await _user(request, s, admin=True)
+        settings = request.app.state.settings
+        return {"repos": [ov.json() for ov in await releases.overviews(settings, request.app.state.git)],
+                "history": [releases.release_json(r) for r in await releases.history(s)]}
+
+
+@router.post("/api/releases", status_code=201)
+async def create_release(request: Request, body: ReleaseBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s, admin=True)
+        release = await releases.create(s, request.app.state.settings, request.app.state.git, user, body.repo,
+                                        sha=body.sha, tag=body.tag)
+        return releases.release_json(release)
 
 
 # Admin

@@ -43,7 +43,20 @@ class FailureReason:
     PR_FAILED = "pr_failed"
     POD_ERROR = "pod_error"
     PIPELINE_NOT_INSTALLED = "pipeline_not_installed"
+    MERGE_CONFLICTS = "merge_conflicts"
     INTERNAL = "internal"
+
+
+class MergeState:
+    """Merging a task's pull request (BUILD_SPEC 9, "Merge"). Set by an admin's request."""
+    REQUESTED = "requested"  # waiting for checks; a conflict or an outdated branch gets one fix attempt
+    FIXING = "fixing"  # an attempt merges the base branch into the PR branch and resolves conflicts
+    FIXED = "fixed"  # after the fix: waiting for checks again, no second fix
+    MERGED = "merged"
+    FAILED = "failed"  # see merge_detail
+
+    OPEN = (REQUESTED, FIXING, FIXED)
+    POLLED = (REQUESTED, FIXED)
 
 
 class User(Base):
@@ -98,6 +111,11 @@ class Task(Base):
     continue_branch: Mapped[str | None] = mapped_column(Text)
     # When the submitter last asked for a revision: review feedback older than this was already sent.
     revised_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    merge_state: Mapped[str | None] = mapped_column(Text, index=True)
+    merge_detail: Mapped[str | None] = mapped_column(Text)
+    merge_requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    merge_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -205,3 +223,19 @@ class ScopeAttachment(Base):
     size: Mapped[int] = mapped_column(Integer)
     data: Mapped[bytes | None] = mapped_column(LargeBinary)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Release(Base):
+    """A release an admin made (BUILD_SPEC 9, "Releases"): a branch moved forward or a tag created."""
+    __tablename__ = "releases"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    repo: Mapped[str] = mapped_column(Text, index=True)
+    kind: Mapped[str] = mapped_column(Text)  # promote or tag
+    ref: Mapped[str] = mapped_column(Text)  # the branch moved, or the tag created
+    sha: Mapped[str] = mapped_column(Text)
+    previous_sha: Mapped[str | None] = mapped_column(Text)
+    commits: Mapped[int] = mapped_column(Integer, default=0)
+    url: Mapped[str | None] = mapped_column(Text)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

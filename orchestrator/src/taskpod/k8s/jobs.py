@@ -100,6 +100,10 @@ def resources_from(settings: Settings) -> dict:
     }
 
 
+def _merge_fix(task: Task) -> bool:
+    return getattr(task, "merge_state", None) == "fixing"
+
+
 def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
                  attachments: Sequence[Mounted] = ()) -> dict:
     name = sandbox_name(task)
@@ -123,7 +127,8 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
         "CLAUDE_CODE_DISABLE_ARTIFACT": "1",
         "TASKPOD_TASK_ID": str(task.id),
         "TASKPOD_MODEL_AUTH": settings.model_auth,
-        "TASKPOD_PIPELINE": task.pipeline,
+        # A merge fix (BUILD_SPEC 9, "Merge") runs the plain pipeline whatever the task's pipeline.
+        "TASKPOD_PIPELINE": "plain" if _merge_fix(task) else task.pipeline,
         "TASKPOD_REPO": task.repo,
         "TASKPOD_GIT_HOST": settings.git_host,
         "TASKPOD_BASE_BRANCH": task.base_branch,
@@ -144,6 +149,8 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
     continue_branch = getattr(task, "continue_branch", None)
     if continue_branch:
         plain["TASKPOD_CONTINUE_BRANCH"] = continue_branch
+    if _merge_fix(task):
+        plain["TASKPOD_MERGE_BASE"] = "1"
     if task.pipeline != "scope":
         # Partial work (BUILD_SPEC 10.3): the runner stops the agent shortly before the Job's
         # deadline, so it can still push the agent's work.

@@ -12,6 +12,10 @@ class GitHostError(Exception):
     pass
 
 
+class MergeRefused(GitHostError):
+    """GitHub refused to merge: not mergeable (405) or the head moved (409)."""
+
+
 @dataclass(frozen=True)
 class PullRequestSpec:
     repo: str
@@ -26,6 +30,33 @@ class PullRequestState:
     number: int
     state: str  # open, closed or merged
     head: str  # head branch name
+    url: str
+    head_sha: str = ""
+    # GitHub's mergeable_state: clean, unstable, has_hooks, dirty (conflicts), behind, blocked,
+    # draft, or unknown while GitHub still computes it.
+    mergeable_state: str = "unknown"
+
+
+@dataclass(frozen=True)
+class CheckStatus:
+    """Check runs and commit statuses of one commit, by name."""
+    pending: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """`head` compared with `base`: `ahead` when head only adds commits (a fast-forward)."""
+    status: str  # ahead, behind, diverged, identical
+    ahead_by: int
+    behind_by: int
+    head_sha: str
+    commits: tuple[tuple[str, str], ...] = ()  # (sha, first line of the message), oldest first
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
     url: str
 
 
@@ -95,4 +126,32 @@ class GitHost(Protocol):
 
     async def list_branches(self, repo: str) -> list[str]:
         """Names of the repository's branches (at most MAX_PAGES pages of 100)."""
+        ...
+
+    async def check_status(self, repo: str, sha: str) -> CheckStatus:
+        """Pending and failed check runs and commit statuses of a commit."""
+        ...
+
+    async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:
+        """Merge with a merge commit, only while the head is still `sha`. Returns the merge commit.
+        Raises MergeRefused when GitHub will not merge it."""
+        ...
+
+    async def compare(self, repo: str, base: str, head: str) -> Comparison:
+        """How `head` relates to `base` (branch names, tags or commits)."""
+        ...
+
+    async def fast_forward(self, repo: str, branch: str, sha: str) -> None:
+        """Move `branch` to `sha`; GitHub refuses unless that is a fast-forward."""
+        ...
+
+    async def latest_release(self, repo: str) -> Release | None:
+        """The latest published release, if any."""
+        ...
+
+    async def tag_exists(self, repo: str, tag: str) -> bool:
+        ...
+
+    async def create_release(self, repo: str, tag: str, sha: str) -> str:
+        """Create the tag `tag` on `sha` and a release with generated notes. Returns its URL."""
         ...

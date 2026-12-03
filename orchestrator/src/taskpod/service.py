@@ -19,7 +19,8 @@ from sqlalchemy.orm import defer
 from taskpod import attachments, branches, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus, User
+from taskpod.db.models import (MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus,
+                               User)
 from taskpod.git.base import GitHostError, pr_number
 from taskpod.logs import audit
 from taskpod.redact import Redactor
@@ -118,6 +119,9 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "commit_sha": task.commit_sha,
         "continue_branch": task.continue_branch,
         "revised_at": task.revised_at.isoformat() if task.revised_at else None,
+        "merge_state": task.merge_state,
+        "merge_detail": task.merge_detail,
+        "merged_at": task.merged_at.isoformat() if task.merged_at else None,
         # The work branch holds a failed run's partial work; "Run again" continues on it by default.
         "partial_branch": task.work_branch if partial.has_partial_work(task) else None,
         "created_at": task.created_at.isoformat() if task.created_at else None,
@@ -378,6 +382,8 @@ async def revise_task(s: AsyncSession, settings: Settings, git, user: User, task
                       instructions: str = "") -> Task:
     """Queues a done task again on its PR branch, with the PR's new review feedback (BUILD_SPEC 9)."""
     task = await _own_task_to_run(s, settings, user, task_id)
+    if task.merge_state in MergeState.OPEN:
+        raise ServiceError(409, "merge_requested", "A merge of this pull request is under way; withdraw it first.")
     if not can_revise(task):
         raise ServiceError(409, "not_revisable", "Only a finished task with a pull request can be revised.")
     number = pr_number(task.pr_url)
@@ -401,6 +407,64 @@ async def revise_task(s: AsyncSession, settings: Settings, git, user: User, task
     await repo.revise_task(s, task, section, revise.STAGE)
     audit(log, "task_revised", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt,
           feedback=len(feedback))
+    return task
+
+
+def can_merge(task: Task) -> bool:
+    """Finished with a PR whose merge is not already under way."""
+    return (task.status in TaskStatus.TERMINAL and pr_number(task.pr_url) is not None
+            and task.merge_state not in MergeState.OPEN and task.merge_state != MergeState.MERGED)
+
+
+def _require_admin(user: User, what: str) -> None:
+    if not user.is_admin:
+        raise ServiceError(403, "admin_only", f"Only admins can {what}.")
+
+
+async def request_merge(s: AsyncSession, settings: Settings, git, user: User, task_id: str) -> Task:
+    """Asks the reconcile loop to merge the task's PR (BUILD_SPEC 9, "Merge"). Admins only."""
+    _require_admin(user, "merge pull requests")
+    task = await get_task(s, user, task_id, lock=True)
+    if task.merge_state in MergeState.OPEN:
+        raise ServiceError(409, "merge_requested", "A merge of this pull request is already under way.")
+    if not can_merge(task):
+        raise ServiceError(409, "not_mergeable", "Only a finished task with an open pull request can be merged.")
+    if not settings.repo_allowed(task.repo):
+        raise ServiceError(403, "repo_not_allowed", f"{task.repo} is not an allowed repository.")
+    number = pr_number(task.pr_url)
+    try:
+        pr = await git.pull_request(task.repo, number)
+    except GitHostError as exc:
+        raise ServiceError(502, "git_host_error", f"Could not read the pull request: {exc}") from None
+    if pr.state == "merged":
+        task.merge_state, task.merged_at = MergeState.MERGED, repo.now()
+        task.merge_detail = "The pull request was merged on GitHub."
+        return task
+    if pr.state != "open":
+        raise ServiceError(409, f"pr_{pr.state}", f"Pull request #{number} is {pr.state}; it cannot be merged.")
+    if pr.head != task.work_branch:
+        raise ServiceError(409, "pr_branch_changed", f"Pull request #{number} no longer uses the branch {task.work_branch}.")
+    task.merge_state = MergeState.REQUESTED
+    task.merge_detail = None
+    task.merge_requested_by = user.id
+    task.merge_requested_at = repo.now()
+    who = "its submitter" if task.user_id == user.id else f"admin {user.subject}"
+    await repo.add_event(s, task.id, "orchestrator", f"merge of pull request #{number} requested by {who}", Redactor())
+    audit(log, "merge_requested", user_id=str(user.id), task_id=str(task.id), pr=number)
+    return task
+
+
+async def stop_merge(s: AsyncSession, user: User, task_id: str) -> Task:
+    """Withdraws a merge request that is waiting for checks. A running fix attempt is cancelled
+    with Cancel task instead."""
+    _require_admin(user, "merge pull requests")
+    task = await get_task(s, user, task_id, lock=True)
+    if task.merge_state not in MergeState.POLLED:
+        raise ServiceError(409, "no_merge", "No merge of this pull request is waiting.")
+    task.merge_state = None
+    task.merge_detail = None
+    await repo.add_event(s, task.id, "orchestrator", f"merge request withdrawn by {user.subject}", Redactor())
+    audit(log, "merge_stopped", user_id=str(user.id), task_id=str(task.id))
     return task
 
 

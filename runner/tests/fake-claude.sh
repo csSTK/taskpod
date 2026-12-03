@@ -7,6 +7,13 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   edit)      echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
   commit)    echo "hello" >> README.md; git add -A; git commit -qm "agent commit"; cat /fixtures/ok.jsonl ;;
   noop)      cat /fixtures/ok.jsonl ;;
+  # A merge fix: resolve the conflict in README.md, leave concluding the merge to the runner.
+  resolve)   printf '# Test repo\nfrom main\nfrom the PR\n' > README.md; cat /fixtures/ok.jsonl ;;
+  # A merge fix: resolve and conclude the merge itself.
+  resolve_commit) printf '# Test repo\nfrom main\nfrom the PR\n' > README.md; git add -A
+             git commit -q --no-edit; cat /fixtures/ok.jsonl ;;
+  # A merge fix that gives up: aborts the merge and edits instead.
+  abort)     git merge --abort; echo "other" > other.txt; cat /fixtures/ok.jsonl ;;
   usage)     echo "hello" >> README.md; cat /fixtures/usage.from-source.jsonl ;;
   db)        psql -v ON_ERROR_STOP=1 -Atc "CREATE EXTENSION postgis" -c "SELECT postgis_lib_version()" \
                > /out/db 2>&1

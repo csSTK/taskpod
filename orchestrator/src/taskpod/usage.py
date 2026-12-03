@@ -31,6 +31,7 @@ TRIGGERS = {
     "continue": "Continue partial work",
     "revise": "Revise from review",
     "plan_limit_resume": "Plan limit resume",
+    "merge_fix": "Merge base branch",
     "unknown": "Earlier attempt",
 }
 # Why an attempt ended: the runner's result codes (BUILD_SPEC 10.3), and what the orchestrator
@@ -46,6 +47,7 @@ END_REASONS = {
     "clone_failed": "Clone failed",
     "push_failed": "Push failed",
     "pipeline_not_installed": "Pipeline not installed",
+    "merge_conflicts": "Conflicts left",
     "error": "Runner error",
     "pod_error": "Pod ended without a result",
     "cancelled": "Cancelled",
