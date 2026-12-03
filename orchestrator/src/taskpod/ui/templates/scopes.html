@@ -24,7 +24,7 @@
     <label>Base branch <input name="base_branch" value="{{ form.base_branch if form else 'main' }}" required
       list="scope-branches" autocomplete="off" data-branches="scope-branches"><datalist id="scope-branches"></datalist></label>
     <label class="wide">What do you want to do next?
-      <textarea name="message" rows="4" required maxlength="10000" class="prose" data-paste-shots="scope-shots" placeholder="Next I want the on-demand transit plans from rumbo-772. Help me scope it.">{{ form.message if form else '' }}</textarea></label>
+      <textarea name="message" rows="4" required maxlength="10000" class="prose" data-paste-shots="scope-shots" placeholder="Next I want the CSV export from issue #42. Help me scope it.">{{ form.message if form else '' }}</textarea></label>
     <div class="wide">{% with busy=false %}{% include "_shots_input.html" %}{% endwith %}</div>
     <p class="wide muted small">The agent runs in a short-lived sandbox on your Claude seat. It can read the repository but not push to it.
       Screenshots are deleted when the task's pull request is opened.</p>

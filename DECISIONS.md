@@ -5,7 +5,7 @@ Newest milestone first.
 
 ## wavework: runs that finish without bead edits
 
-Three rumbo runs failed at `next-task`'s bead check after a full planning run: an epic whose
+Three runs on a test repository failed at `next-task`'s bead check after a full planning run: an epic whose
 children were sub-epics (01f4a404), and epics whose tasks depended on open beads outside the epic
 (71b5ddc4, bfc300c5). The user wants such runs to go through without anyone changing beads.
 
