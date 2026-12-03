@@ -41,7 +41,8 @@ You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a G
 
 1. **Create a GitHub App.**
    - Repository permissions: *Contents: read and write* and *Pull requests: read and write*.
-     For merging pull requests also *Checks: read* and *Commit statuses: read*; when merged or
+     Optional: *Checks: read* and *Commit statuses: read* let a merge tell pending from failed
+     checks and name them (without them Taskpod relies on GitHub's mergeable state); when merged or
      released changes touch `.github/workflows`, also *Workflows: read and write*.
    - Turn off the webhook.
    - Install the App only on the repositories Taskpod may work on.

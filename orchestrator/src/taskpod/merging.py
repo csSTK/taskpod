@@ -31,9 +31,11 @@ class Decision:
     detail: str = ""
 
 
-def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None) -> Decision:
+def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None, checks_error: str | None = None) -> Decision:
     """What to do with a pull request whose merge was requested. `checks` is None when the PR
-    needs its base branch merged in first (checks are then not read)."""
+    needs its base branch merged in first, or when they could not be read (`checks_error`, e.g.
+    the GitHub App lacks Checks: read). Then GitHub's own state decides: `clean` means every
+    check passed, `unstable` that some are pending or failed."""
     if pr.state == "merged":
         return Decision("merged", "The pull request was merged on GitHub.")
     if pr.state != "open":
@@ -47,8 +49,15 @@ def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None) -> Deci
         if task.merge_state == MergeState.REQUESTED:
             return Decision("fix", f"The pull request {what} {task.base_branch}")
         return Decision("fail", f"The pull request still {what} {task.base_branch} after merging it in.")
-    if pr.mergeable_state == "unknown" or checks is None:
+    if pr.mergeable_state == "unknown":
         return Decision("wait", "GitHub is still checking whether the pull request can be merged.")
+    if checks is None:
+        if pr.mergeable_state in ("clean", "has_hooks"):
+            return Decision("merge")
+        why = f" Taskpod cannot read the checks ({checks_error}); give the GitHub App Checks: read and " \
+              "Commit statuses: read to see which." if checks_error else ""
+        return Decision("wait", f"GitHub reports the pull request as {pr.mergeable_state}: checks are pending "
+                                f"or failed.{why}")
     if checks.failed:
         return Decision("fail", "Checks failed: " + ", ".join(checks.failed) +
                         ". Fix them (for example with Revise) and request the merge again.")

@@ -188,6 +188,24 @@ async def test_withdraw_and_pr_closed(web, cluster, git):
     assert t["merge_state"] == "failed" and "closed" in t["merge_detail"]
 
 
+async def test_without_checks_permission_githubs_state_decides(web, cluster, git):
+    client, app, settings = web
+    admin = await client("m-admin6", admin=True, token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    task = await done_task(admin, worker, cluster)
+    url = f"/api/tasks/{task['id']}"
+    number = pr_number(task["pr_url"])
+    git.checks_forbidden = True
+    git.mergeable[number] = "unstable"
+    await admin.post(f"{url}/merge", headers=csrf(admin))
+    await worker.advance_merges(poll=True)
+    t = (await admin.get(url)).json()
+    assert t["merge_state"] == "requested" and "Checks: read" in t["merge_detail"]
+    git.mergeable[number] = "clean"
+    await worker.advance_merges(poll=True)
+    assert (await admin.get(url)).json()["merge_state"] == "merged"
+
+
 def test_decide_blocked_and_unknown():
     task = Task(work_branch="claude/x", base_branch="main", merge_state="requested")
     from taskpod.git.base import PullRequestState

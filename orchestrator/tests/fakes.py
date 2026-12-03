@@ -171,6 +171,7 @@ class FakeGit:
         self.mergeable: dict[int, str] = {}  # number -> GitHub mergeable_state (default clean)
         self.checks = CheckStatus()
         self.check_reads: list[str] = []
+        self.checks_forbidden = False  # the App lacks Checks: read
         self.merges: list[tuple[int, str]] = []  # (number, head sha)
         self.refuse_merge: str | None = None  # a MergeRefused message
         # Releases: branch and tag heads, and what was done
@@ -220,7 +221,11 @@ class FakeGit:
                                 mergeable_state=self.mergeable.get(number, "clean"))
 
     async def check_status(self, repo: str, sha: str) -> CheckStatus:
+        from taskpod.git.base import GitHostError
+
         self.check_reads.append(sha)
+        if self.checks_forbidden:
+            raise GitHostError("could not mint installation token for acme/shop (HTTP 422)")
         return self.checks
 
     async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:

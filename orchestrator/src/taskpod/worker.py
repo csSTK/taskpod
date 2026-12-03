@@ -275,15 +275,18 @@ class Worker:
                 return
             try:
                 pr = await self.git.pull_request(task.repo, number)
-                checks = None
-                if pr.state == "open" and pr.mergeable_state not in merging.NEEDS_FIX and pr.head_sha:
-                    checks = await self.git.check_status(task.repo, pr.head_sha)
             except GitHostError as exc:
-                # Usually passing (or a missing App permission): keep the message, try again later.
+                # Usually passing: keep the message, try again later.
                 task.merge_detail = Redactor()(f"Could not read the pull request: {exc}")[:2000]
                 log.warning("reading a pull request to merge failed", extra={"task_id": str(task.id), "error": str(exc)})
                 return
-            decision = merging.decide(task, pr, checks)
+            checks, checks_error = None, None
+            if pr.state == "open" and pr.mergeable_state not in merging.NEEDS_FIX and pr.head_sha:
+                try:
+                    checks = await self.git.check_status(task.repo, pr.head_sha)
+                except GitHostError as exc:  # e.g. the App lacks Checks: read; GitHub's state decides
+                    checks_error = str(exc)
+            decision = merging.decide(task, pr, checks, checks_error)
             if decision.action == "wait":
                 task.merge_detail = decision.detail
             elif decision.action == "merged":
