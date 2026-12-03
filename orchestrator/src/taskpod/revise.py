@@ -100,14 +100,15 @@ def comment_marker(task: Task) -> str:
     return f"{REVISION_MARKER} task={task.id} attempt={task.attempt} -->"
 
 
-def comment_body(task: Task, user: User) -> str:
-    """The PR comment a finished revision adds. Starts with the marker so it is never fed back."""
+def comment_body(task: Task, user: User, heading: str | None = None) -> str:
+    """The PR comment a finished revision (or merge fix) adds. Starts with the marker so it is
+    never fed back."""
     who = user.display_name or user.subject
     summary = (task.summary or "").strip() or "_No summary was returned by the session._"
     commit = f" Head is now `{task.commit_sha[:12]}`." if task.commit_sha else ""
     return (
         f"{comment_marker(task)}\n"
-        f"**Taskpod revision** (attempt {task.attempt}), requested by {who}.{commit}\n\n"
+        f"{heading or '**Taskpod revision**'} (attempt {task.attempt}), requested by {who}.{commit}\n\n"
         f"{summary}\n\n---\n\n"
         f"Taskpod task `{task.id}` · pipeline `{task.pipeline}`\n\n"
         "This change was produced by an automated Claude Code session and needs human review."

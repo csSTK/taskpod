@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Releases · Taskpod{% endblock %}
+{% block main %}
+<h1>Releases</h1>
+<p class="muted">Repositories with a release in <code>git.repoReleases</code>. A release acts on the commit shown here; if the branch moved since this page was loaded, it is refused.</p>
+{% if created %}<p class="card" id="release-created">Release created.</p>{% endif %}
+{% for ov in overviews %}
+<section class="card release" id="release-{{ ov.repo|replace('/', '-') }}">
+  <h2>{{ ov.repo }}</h2>
+  <p class="muted">
+    {% if ov.config.type == "promote" %}Fast-forwards <code>{{ ov.config.to }}</code> to <code>{{ ov.config.source }}</code>{% if ov.sha %} (<code>{{ ov.sha[:12] }}</code>){% endif %}.
+    {% else %}Tags <code>{{ ov.config.source }}</code>{% if ov.sha %} (<code>{{ ov.sha[:12] }}</code>){% endif %} and creates a GitHub release with generated notes.
+    Latest release: {% if ov.latest_tag %}<a href="{{ ov.latest_url }}">{{ ov.latest_tag }}</a>{% else %}none{% endif %}.{% endif %}
+  </p>
+  {% if error and error_repo == ov.repo %}<p class="error">{{ error }}</p>{% endif %}
+  {% if ov.problem %}
+  <p class="error">{{ ov.problem }}</p>
+  {% elif ov.pending == 0 %}
+  <p>Nothing new to release.</p>
+  {% else %}
+  {% if ov.commits %}
+  <details{% if ov.commits|length <= 10 %} open{% endif %}>
+    <summary>{{ ov.pending }} commit{{ "s" if ov.pending != 1 }} not yet released{% if ov.pending > ov.commits|length %} (latest {{ ov.commits|length }} shown){% endif %}</summary>
+    <ul class="commits">{% for sha, title in ov.commits|reverse %}<li><code>{{ sha[:7] }}</code> {{ title }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+  <form method="post" action="/releases">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="repo" value="{{ ov.repo }}">
+    <input type="hidden" name="sha" value="{{ ov.sha }}">
+    {% if ov.config.type == "tag" %}
+    <label>Tag <input name="tag" value="{{ ov.suggested_tag }}" required maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._/+\-]*"></label>
+    <button type="submit">Create release</button>
+    {% else %}
+    <button type="submit">Release: move {{ ov.config.to }} to {{ ov.sha[:7] }}</button>
+    {% endif %}
+  </form>
+  {% endif %}
+</section>
+{% else %}
+<p class="card">No repository has a release configured. Set <code>git.repoReleases</code> in the chart values.</p>
+{% endfor %}
+{% if history %}
+<section class="card" id="release-history">
+  <h2>Recent releases</h2>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>When</th><th>Repository</th><th>Release</th><th>Commit</th><th>Commits</th></tr></thead>
+    <tbody>
+    {% for r in history %}
+    <tr><td>{{ r.at.strftime("%Y-%m-%d %H:%M UTC") }}</td><td>{{ r.repo }}</td>
+      <td>{% if r.url %}<a href="{{ r.url }}">{{ r.ref }}</a>{% else %}{{ r.ref }}{% endif %} <span class="muted">{{ r.kind }}</span></td>
+      <td><code>{{ r.sha[:12] }}</code></td><td>{{ r.commits }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

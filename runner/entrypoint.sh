@@ -492,6 +492,29 @@ cd "$REPO_DIR" || finish clone_failed "" "clone directory missing"
 git checkout --quiet -B "$TASKPOD_WORK_BRANCH"
 BASE_SHA="$(git rev-parse HEAD)"
 
+# 2b. A merge fix (TASKPOD_MERGE_BASE, BUILD_SPEC 9 "Merge"): merge the base branch into the pull
+#     request's branch. A clean merge needs no agent; conflicts are left for Claude Code to resolve.
+#     Merged, not rebased: the branch is pushed without force.
+RUN_AGENT=1
+MERGE_CONFLICTS=""
+if [ "${TASKPOD_MERGE_BASE:-}" = "1" ]; then
+  step merge "Merge ${TASKPOD_BASE_BRANCH} into ${TASKPOD_WORK_BRANCH}"
+  if ! retry git fetch --quiet origin \
+      "+refs/heads/${TASKPOD_BASE_BRANCH}:refs/remotes/origin/${TASKPOD_BASE_BRANCH}" 2>&1; then
+    finish clone_failed "" "git fetch of ${TASKPOD_BASE_BRANCH} failed"
+  fi
+  if git merge --no-ff --no-edit "origin/${TASKPOD_BASE_BRANCH}" 2>&1; then
+    log "merged ${TASKPOD_BASE_BRANCH} without conflicts"
+    RUN_AGENT=""
+    SUMMARY="Merged ${TASKPOD_BASE_BRANCH} into ${TASKPOD_WORK_BRANCH} without conflicts."
+  else
+    MERGE_CONFLICTS="$(git diff --name-only --diff-filter=U)"
+    [ -n "$MERGE_CONFLICTS" ] || finish error "" "git merge of ${TASKPOD_BASE_BRANCH} failed without conflicts"
+    log "conflicts in: $(printf '%s' "$MERGE_CONFLICTS" | tr '\n' ' ')"
+  fi
+fi
+
+if [ -n "$RUN_AGENT" ]; then
 # 3. Run Claude Code headless. Fixed instructions wrap the task text.
 TASK_PROMPT="$(
   cat <<'EOF'
@@ -519,6 +542,24 @@ classify "$CLAUDE_LOG"
 # Any failure from here on keeps the agent's work on the work branch (plan_limit, max_turns, timeout).
 [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
 SAVE_ENABLED=""
+fi
+
+if [ -n "$MERGE_CONFLICTS" ]; then
+  # Every conflict resolved, and the merge concluded (the agent may have committed it already).
+  left=""
+  while IFS= read -r f; do
+    [ -f "$f" ] && grep -qE '^(<<<<<<<|>>>>>>>)( |$)' "$f" && left="${left} ${f}"
+  done <<< "$MERGE_CONFLICTS"
+  [ -z "$left" ] || finish merge_conflicts "" "Conflict markers are left in:${left}"
+  if git rev-parse -q --verify MERGE_HEAD > /dev/null; then
+    git add -A
+    git commit --quiet --no-edit || finish merge_conflicts "" "Concluding the merge failed"
+  fi
+fi
+if [ "${TASKPOD_MERGE_BASE:-}" = "1" ] \
+    && ! git merge-base --is-ancestor "origin/${TASKPOD_BASE_BRANCH}" HEAD; then
+  finish merge_conflicts "" "${TASKPOD_BASE_BRANCH} was not merged into ${TASKPOD_WORK_BRANCH}"
+fi
 
 step push "Commit and push ${TASKPOD_WORK_BRANCH}"
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.

@@ -13,6 +13,8 @@ MODEL_AUTH_VALUES = ("subscription", "api_key", "bedrock", "vertex")
 IMPLEMENTED_MODEL_AUTH = ("subscription", "api_key")
 AUTH_MODES = ("local", "oidc")
 PIPELINES = ("plain", "wavework")
+RELEASE_TYPES = ("promote", "tag")
+_BRANCH_NAME = re.compile(r"^(?!/)(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]+(?<!/)(?<!\.lock)$")
 
 # Extra task pod env (sandbox.env, sandbox.repoEnv) must not replace what the orchestrator or the
 # runner sets: credentials, the proxy, Claude Code's own switches and the TASKPOD_* contract.
@@ -82,6 +84,45 @@ def _env_vars(value: object, name: str) -> dict[str, str]:
     return out
 
 
+@dataclass(frozen=True)
+class ReleaseConfig:
+    """How a repository is released (git.repoReleases, BUILD_SPEC 9 "Releases").
+
+    `promote`: fast-forward `to` to the head of `source` (e.g. prd to dev).
+    `tag`: create a tag and a GitHub release with generated notes on the head of `source`.
+    """
+    type: str
+    source: str
+    to: str = ""
+
+
+def _releases(value: dict) -> dict[str, ReleaseConfig]:
+    name = "TASKPOD_REPO_RELEASES"
+    out: dict[str, ReleaseConfig] = {}
+    for repo, raw in value.items():
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{name}[{repo}] must be an object with a type")
+        unknown = set(raw) - {"type", "from", "to", "branch"}
+        if unknown:
+            raise ConfigError(f"{name}[{repo}]: unknown keys {', '.join(sorted(unknown))}")
+        kind = raw.get("type")
+        if kind not in RELEASE_TYPES:
+            raise ConfigError(f"{name}[{repo}].type must be one of {', '.join(RELEASE_TYPES)}")
+        if kind == "promote":
+            source, to = str(raw.get("from") or ""), str(raw.get("to") or "")
+            if not source or not to:
+                raise ConfigError(f"{name}[{repo}]: type promote needs from and to branches")
+            if source == to:
+                raise ConfigError(f"{name}[{repo}]: from and to must differ")
+        else:
+            source, to = str(raw.get("branch") or "main"), ""
+        for branch in filter(None, (source, to)):
+            if not _BRANCH_NAME.match(branch):
+                raise ConfigError(f"{name}[{repo}]: {branch!r} is not a valid branch name")
+        out[repo] = ReleaseConfig(type=kind, source=source, to=to)
+    return out
+
+
 def _required(env: Mapping[str, str], name: str) -> str:
     value = env.get(name, "")
     if not value:
@@ -115,6 +156,8 @@ class Settings:
     egress_proxy_url: str = ""
     pipeline_default: str = "plain"
     repo_pipelines: dict[str, str] = field(default_factory=dict)
+    repo_releases: dict[str, ReleaseConfig] = field(default_factory=dict)
+    merge_wait_seconds: int = 21600
     git_token_refresh_seconds: int = 2700
     reconcile_interval_seconds: int = 5
     git_author_name: str = "Taskpod"
@@ -202,6 +245,8 @@ class Settings:
             egress_proxy_url=env.get("TASKPOD_EGRESS_PROXY_URL", ""),
             pipeline_default=pipeline_default,
             repo_pipelines=repo_pipelines,
+            repo_releases=_releases(_json_object(env, "TASKPOD_REPO_RELEASES")),
+            merge_wait_seconds=_int(env, "TASKPOD_MERGE_WAIT_SECONDS", 21600),
             git_token_refresh_seconds=_int(env, "TASKPOD_GIT_TOKEN_REFRESH_SECONDS", 2700),
             reconcile_interval_seconds=_int(env, "TASKPOD_RECONCILE_INTERVAL_SECONDS", 5),
             git_author_name=env.get("TASKPOD_GIT_AUTHOR_NAME", "Taskpod") or "Taskpod",

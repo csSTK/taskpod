@@ -1,0 +1,107 @@
+"""Merging a task's pull request (BUILD_SPEC 9, "Merge").
+
+An admin asks for the merge on the task page or through the API. The reconcile loop then polls
+the pull request: it merges with a merge commit once GitHub reports it mergeable and its checks
+passed. When the PR has conflicts with its base branch, or is behind a base branch that must be
+up to date, one more attempt of the task merges the base branch into the PR branch (the runner
+does `git merge`; Claude Code resolves conflicts, if any) and pushes. The PR branch is never
+rebased: Taskpod never force-pushes. After that attempt the loop waits for the checks again.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from taskpod.db.models import MergeState, Task
+from taskpod.git.base import CheckStatus, PullRequestState
+
+STAGE = "merge"  # task_events stage of merge progress lines
+# After the fix attempt pushed, wait this long before reading the checks: GitHub needs a moment to
+# compute mergeability and to register the check runs of the new head.
+SETTLE_SECONDS = 120
+# States that need the base branch merged in; GitHub runs no PR checks while there are conflicts.
+NEEDS_FIX = ("dirty", "behind")
+MERGEABLE = ("clean", "unstable", "has_hooks")
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str  # wait, fix, merge, merged, fail
+    detail: str = ""
+
+
+def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None, checks_error: str | None = None) -> Decision:
+    """What to do with a pull request whose merge was requested. `checks` is None when the PR
+    needs its base branch merged in first, or when they could not be read (`checks_error`, e.g.
+    the GitHub App lacks Checks: read). Then GitHub's own state decides: `clean` means every
+    check passed, `unstable` that some are pending or failed."""
+    if pr.state == "merged":
+        return Decision("merged", "The pull request was merged on GitHub.")
+    if pr.state != "open":
+        return Decision("fail", f"Pull request #{pr.number} was closed.")
+    if pr.head != task.work_branch:
+        return Decision("fail", f"Pull request #{pr.number} no longer uses the branch {task.work_branch}.")
+    if pr.mergeable_state == "draft":
+        return Decision("fail", f"Pull request #{pr.number} is a draft.")
+    if pr.mergeable_state in NEEDS_FIX:
+        what = "has conflicts with" if pr.mergeable_state == "dirty" else "is behind"
+        if task.merge_state == MergeState.REQUESTED:
+            return Decision("fix", f"The pull request {what} {task.base_branch}")
+        return Decision("fail", f"The pull request still {what} {task.base_branch} after merging it in.")
+    if pr.mergeable_state == "unknown":
+        return Decision("wait", "GitHub is still checking whether the pull request can be merged.")
+    if checks is None:
+        if pr.mergeable_state in ("clean", "has_hooks"):
+            return Decision("merge")
+        why = f" Taskpod cannot read the checks ({checks_error}); give the GitHub App Checks: read and " \
+              "Commit statuses: read to see which." if checks_error else ""
+        return Decision("wait", f"GitHub reports the pull request as {pr.mergeable_state}: checks are pending "
+                                f"or failed.{why}")
+    if checks.failed:
+        return Decision("fail", "Checks failed: " + ", ".join(checks.failed) +
+                        ". Fix them (for example with Revise) and request the merge again.")
+    if checks.pending:
+        return Decision("wait", "Waiting for checks: " + ", ".join(checks.pending))
+    if pr.mergeable_state == "blocked":
+        return Decision("fail", "GitHub blocks the merge (required reviews or branch rules). "
+                                "Merge it on GitHub instead.")
+    if pr.mergeable_state in MERGEABLE:
+        return Decision("merge")
+    return Decision("wait", f"GitHub reports the pull request as {pr.mergeable_state}.")
+
+
+def settling(task: Task, now: datetime) -> bool:
+    """Right after the fix attempt pushed, GitHub may not have registered the new checks yet."""
+    return (task.merge_state == MergeState.FIXED and task.finished_at is not None
+            and now < task.finished_at + timedelta(seconds=SETTLE_SECONDS))
+
+
+def gave_up(task: Task, now: datetime, wait_seconds: int) -> bool:
+    return task.merge_requested_at is not None and now > task.merge_requested_at + timedelta(seconds=wait_seconds)
+
+
+def fix_prompt(task: Task, prompt: str, reason: str) -> str:
+    """The prompt of the fix attempt. The runner has already run `git merge`; this is only read
+    by Claude Code when that left conflicts."""
+    return "\n".join([
+        f"## Merge `{task.base_branch}` into this pull request",
+        "",
+        f"{reason}. The pull request is {task.pr_url}, on the branch `{task.work_branch}`.",
+        f"`git merge origin/{task.base_branch}` has been run in the repository and stopped with conflicts.",
+        "Your job is only to finish that merge:",
+        "",
+        "- Resolve every conflict (`git diff --name-only --diff-filter=U` lists the files). Keep the intent "
+        f"of both sides: the changes of this pull request and what changed on `{task.base_branch}` since.",
+        "- Fix what the merge broke elsewhere, for example code that calls something the other side renamed.",
+        "- Run the tests that cover the files involved and make them pass.",
+        "- Then `git add` the files and `git commit --no-edit` to conclude the merge. Do not rebase, do "
+        "not reset, and make no unrelated changes.",
+        "- In your final summary, list each conflict and how you resolved it.",
+        "",
+        "For context, this is the original task of the pull request (it is already done; do not redo it):",
+        "",
+        "<original-task>",
+        prompt.strip(),
+        "</original-task>",
+    ]) + "\n"

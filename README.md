@@ -41,10 +41,15 @@ You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a G
 
 1. **Create a GitHub App.**
    - Repository permissions: *Contents: read and write* and *Pull requests: read and write*.
+     Optional: *Checks: read* and *Commit statuses: read* let a merge tell pending from failed
+     checks and name them (without them Taskpod relies on GitHub's mergeable state); when merged or
+     released changes touch `.github/workflows`, also *Workflows: read and write*.
    - Turn off the webhook.
    - Install the App only on the repositories Taskpod may work on.
    - Protect your base branches, and add a ruleset so the App can only create and update
-     `claude/**` branches.
+     `claude/**` branches. To let admins merge and release from Taskpod, also let the App merge
+     pull requests into the base branches, update the release branches of `git.repoReleases`, and
+     create tags (for example as a bypass actor of those rules).
    - For the `wavework` pipeline, also allow `refs/dolt/data` and the `__dolt_remote_info__`
      branch (beads sync).
 2. **Store the App's private key:**
@@ -61,7 +66,7 @@ You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a G
    ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
    ```
    ```bash
-   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.10 \
+   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.11 \
      -n taskpod-system -f my-values.yaml
    ```
    Helm prints how to open the task page and how to read the generated `admin` password.
@@ -80,10 +85,10 @@ public, so no pull secret is needed. To use your own build, set `image.<name>.re
 `tag`:
 
 ```bash
-docker build -t <registry>/taskpod-orchestrator:0.1.10 orchestrator
-docker build -t <registry>/taskpod-runner:0.1.10 runner
-docker build -t <registry>/taskpod-runner-wavework:0.1.10 -f runner/Dockerfile.wavework \
-  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.10 runner   # only for the wavework pipeline
+docker build -t <registry>/taskpod-orchestrator:0.1.11 orchestrator
+docker build -t <registry>/taskpod-runner:0.1.11 runner
+docker build -t <registry>/taskpod-runner-wavework:0.1.11 -f runner/Dockerfile.wavework \
+  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.11 runner   # only for the wavework pipeline
 ```
 
 The runner image is the sandbox. Teams can extend it with their language toolchains. The contract
@@ -99,6 +104,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `modelAuth` | `subscription` | `subscription`: users save a `claude setup-token` token. `api_key`: users save an Anthropic API key |
 | `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for |
 | `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework` |
+| `git.repoReleases` | `{}` | Per repository: how admins release it (`promote` or `tag`), see [Merging and releases](#merging-and-releases) |
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
 | `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
@@ -125,6 +131,26 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
 5. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
    HH:MM UTC") and runs again by itself after the reset. Your other queued tasks wait for the reset
    too. **Start now** runs it earlier, **Cancel task** drops it.
+
+### Merging and releases
+
+Admins can finish the work from Taskpod:
+
+- **Merge pull request** on a done task's page merges its PR with a merge commit once GitHub
+  reports it mergeable and its checks passed. Failing checks or required reviews stop the merge
+  with a message. If the PR conflicts with its base branch, or is behind a base branch that must
+  be up to date, one more attempt first merges the base branch into the PR branch (no rebase:
+  Taskpod never force-pushes). Claude Code resolves the conflicts on the submitter's Claude seat,
+  then Taskpod waits for the checks again and merges. The work branch is deleted afterwards.
+- **Releases** lists the repositories in `git.repoReleases`, the commits not yet released, and
+  releases them with one button:
+  ```yaml
+  git:
+    repoReleases:
+      your-org/app: {type: promote, from: dev, to: prd}  # fast-forward prd to dev
+      your-org/lib: {type: tag, branch: main}            # tag main + GitHub release with notes
+  ```
+  The push to the release branch or the new tag starts your repository's own release workflow.
 
 The same functions are available as a JSON API (`/api/...`, session cookie plus `X-CSRF-Token`
 header). See [BUILD_SPEC.md](BUILD_SPEC.md) §8.

@@ -62,6 +62,8 @@ spec:
             - {name: TASKPOD_MODEL_AUTH, value: {{ .Values.modelAuth | quote }}}
             - {name: TASKPOD_PIPELINE_DEFAULT, value: {{ .Values.pipelineDefault | quote }}}
             - {name: TASKPOD_REPO_PIPELINES, value: {{ toJson .Values.git.repoPipelines | quote }}}
+            - {name: TASKPOD_REPO_RELEASES, value: {{ toJson .Values.git.repoReleases | quote }}}
+            - {name: TASKPOD_MERGE_WAIT_SECONDS, value: {{ .Values.git.mergeWaitSeconds | quote }}}
             - {name: TASKPOD_GIT_PROVIDER, value: {{ .Values.git.provider | quote }}}
             - {name: TASKPOD_GIT_HOST, value: {{ .Values.git.host | quote }}}
             - {name: TASKPOD_GIT_AUTHOR_NAME, value: {{ .Values.git.authorName | quote }}}

@@ -28,6 +28,12 @@ git:
     appId: ""
     privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
   repoPipelines: {}      # "owner/name": wavework
+  # Releases admins can make on the Releases page, per repository. Needs the GitHub App to update
+  # the release branch, or to create tags and releases (see README, "Merging and releases").
+  #   "owner/name": {type: promote, from: dev, to: prd}   fast-forward prd to dev
+  #   "owner/name": {type: tag, branch: main}              tag main and create a GitHub release
+  repoReleases: {}
+  mergeWaitSeconds: 21600  # a requested merge gives up when its checks have not passed by then
   allowedRepos: []
   authorName: Taskpod
   authorEmail: taskpod@users.noreply.github.com

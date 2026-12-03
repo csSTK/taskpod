@@ -208,6 +208,22 @@ async def revise_task(session: AsyncSession, task: Task, section: str, stage: st
     await add_event(session, task.id, "orchestrator", f"revision queued as attempt {task.attempt}", Redactor())
 
 
+async def queue_merge_fix(session: AsyncSession, task: Task, reason: str) -> None:
+    """Requeue a task with a PR as its next attempt, which merges the base branch into the PR
+    branch and resolves conflicts (BUILD_SPEC 9, "Merge"). Same branch, like a revision."""
+    task.attempt += 1
+    task.continue_branch = task.work_branch
+    task.status = TaskStatus.QUEUED
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
+                  "finished_at", "resume_at"):
+        setattr(task, field, None)
+    task.plan_limit_resumes = 0
+    await usage.open_attempt(session, task, "merge_fix", now())
+    await add_event(session, task.id, "orchestrator",
+                    f"{reason}: merging {task.base_branch} into {task.work_branch} as attempt {task.attempt}",
+                    Redactor())
+
+
 async def latest_event(session: AsyncSession, task_id: uuid.UUID, stage: str) -> str | None:
     return (await session.execute(
         select(TaskEvent.line).where(TaskEvent.task_id == task_id, TaskEvent.stage == stage)
