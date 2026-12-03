@@ -105,7 +105,7 @@ def test_work_branch_names():
     assert work_branch_for(tid, "SHOP-142") == "claude/SHOP-142-12345678"
     assert work_branch_for(tid, None) == "claude/task-12345678"
     assert work_branch_for(tid, "  ") == "claude/task-12345678"
-    assert work_branch_for(tid, "weird key/../x") == "claude/weird-key-..-x-12345678"
+    assert work_branch_for(tid, "weird key/../x") == "claude/weird-key-x-12345678"
 
 
 # Job manifest
@@ -142,7 +142,7 @@ def test_job_manifest_follows_spec():
     env = {e["name"]: e for e in c["env"]}
     assert "ANTHROPIC_API_KEY" not in env
     assert "GIT_TOKEN" not in env  # the Git token is a mounted file
-    assert env["CLAUDE_CODE_OAUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["key"] == "claude-token"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env  # the Claude credential is a mounted file
     assert env["HTTPS_PROXY"]["valueFrom"]["secretKeyRef"]["key"] == "proxy-url"
     assert env["NO_PROXY"]["value"] == "localhost,127.0.0.1,::1"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]["value"] == "1"
@@ -151,7 +151,7 @@ def test_job_manifest_follows_spec():
     assert not any("--bare" in str(v) for v in env.values())
 
     mounts = {v["mountPath"]: v for v in c["volumeMounts"]}
-    assert set(mounts) == {"/work", "/secrets/git", "/task"}
+    assert set(mounts) == {"/work", "/secrets/git", "/secrets/claude", "/task"}
     assert all("subPath" not in v for v in c["volumeMounts"])
     labels = m["metadata"]["labels"]
     assert labels["taskpod/task-id"] == "12345678-0000-0000-0000-000000000000"
@@ -205,7 +205,7 @@ def test_continue_note_names_branch_and_base():
 def test_job_manifest_api_key_mode_sets_only_the_api_key():
     m = jobs.job_manifest(_task(), make_settings(model_auth="api_key"), runtime_class=None)
     env = {e["name"]: e for e in m["spec"]["template"]["spec"]["containers"][0]["env"]}
-    assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"]["key"] == "claude-token"
+    assert "ANTHROPIC_API_KEY" not in env
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
     assert env["TASKPOD_MODEL_AUTH"]["value"] == "api_key"
 

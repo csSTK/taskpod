@@ -1,5 +1,8 @@
 {{- if .Values.egress.networkPolicies }}
-# Sandbox: deny all ingress and egress, except DNS and the egress proxy (BUILD_SPEC 13).
+# Sandbox: deny all ingress and egress, except the egress proxy (BUILD_SPEC 13). No DNS either:
+# a lookup of <data>.attacker.example would carry data past the proxy's allowlist. The
+# orchestrator resolves the proxy's name itself and gives task pods a hostAliases entry for it;
+# everything else goes through the proxy by name (HTTP CONNECT), so needs no DNS in the pod.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -13,7 +16,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-dns-and-egress-proxy
+  name: allow-egress-proxy
   namespace: {{ .Values.sandbox.namespace }}
   labels: {{- include "taskpod.labels" . | nindent 4 }}
 spec:
@@ -24,10 +27,6 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}}
           podSelector: {matchLabels: {app.kubernetes.io/component: egress-proxy, app.kubernetes.io/instance: {{ .Release.Name }}}}
       ports: [{protocol: TCP, port: {{ .Values.egress.proxy.port }}}]
-    - to:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
-          podSelector: {matchLabels: {k8s-app: kube-dns}}
-      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
 ---
 # The proxy only accepts connections from the sandbox namespace, and from its own namespace
 # for the preflight checks.

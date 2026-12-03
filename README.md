@@ -77,6 +77,34 @@ class. A pre-install hook also checks the Kubernetes version, DNS for the Git ho
 HTTPS to `api.anthropic.com`. The orchestrator then runs the full preflight, which adds sandbox
 permissions, NetworkPolicy enforcement and the egress proxy. The results appear on the Admin page.
 
+An ingress without `ingress.tls` is refused, because sign-in and saved tokens would cross the network
+unencrypted. If TLS ends in front of the ingress (for example at a load balancer), set
+`ingress.externalTls: true`; for a throwaway test setup, `ingress.allowInsecure: true`.
+
+### Generated secrets, `helm template` and GitOps
+
+The chart generates the master key (it encrypts users' saved tokens), the session secret, the
+`admin` password and the Postgres password once, into the Secret `taskpod-generated`, and reads them
+back from the cluster on every `helm upgrade`. `helm uninstall` keeps this Secret, so a reinstall
+under the same release name keeps them too.
+
+`helm template | kubectl apply`, Argo CD and other tools that render without cluster access cannot
+read them back: every render would make a new master key, and all saved tokens would become
+unreadable. With those tools, create the Secret yourself and set `secrets.existingSecret`:
+
+```bash
+pg="$(openssl rand -hex 24)"
+kubectl -n taskpod-system create secret generic taskpod-secrets \
+  --from-literal=master-key="$(openssl rand -base64 32)" \
+  --from-literal=session-secret="$(openssl rand -hex 32)" \
+  --from-literal=admin-password="$(openssl rand -hex 12)" \
+  --from-literal=postgres-password="$pg" \
+  --from-literal=database-url="postgresql+asyncpg://taskpod:$pg@taskpod-postgres:5432/taskpod"
+```
+
+`postgres-password` and `database-url` are only needed with the bundled Postgres, `admin-password`
+only with `auth.mode: local`.
+
 ### Images
 
 The chart pulls the published images from `ghcr.io/csstk` at the chart's `appVersion`:
@@ -203,7 +231,7 @@ For a Java build, the image needs a JDK and Maven or Gradle (a custom image), an
   namespace enforces the `restricted` Pod Security Standard.
 - **Isolation.** Taskpod uses Kata Containers or gVisor when a RuntimeClass for them exists. Without
   one, sandboxes share the node kernel, and the task page says so.
-- **Network.** Sandboxes can reach only DNS and the egress proxy. The proxy allows HTTPS `CONNECT` to
+- **Network.** Sandboxes can reach only the egress proxy (no DNS: the proxy's address is injected as a `hostAliases` entry, so DNS cannot be used to smuggle data out). The proxy allows HTTPS `CONNECT` to
   `api.anthropic.com`, `platform.claude.com`, the Git host and its API host, plus
   `egress.extraHosts`, and nothing else. This needs a network plugin that enforces NetworkPolicy;
   preflight checks it.
@@ -214,12 +242,20 @@ For a Java build, the image needs a JDK and Maven or Gradle (a custom image), an
 ### Known limitation
 
 The agent inside the sandbox can read its own environment and mounted secrets. That means it can see
-the submitting user's Claude token and the Git token while the task runs. The exposure is bounded by:
+the submitting user's Claude token and the Git token while the task runs. An agent that follows
+injected instructions (from an issue, a file in the repository, a web page it fetched) can send
+them out.
 
-- the egress allowlist;
-- the Git token's limits: one repository, `contents: write` only, refreshed only while the task
-  runs, and the `claude/**` ruleset;
-- the pod's lifetime.
+- **The egress allowlist does not stop this.** The allowed hosts accept data from anyone: the agent
+  can, for example, create a gist or an issue on `api.github.com` with an attacker's own GitHub
+  token, or write the secret into a commit or pull request on the task's branch. Treat the user's
+  Claude token as readable by anyone who can put text in front of the agent. A leaked subscription
+  token stays valid until it is revoked, long after the pod is gone; if a task behaved
+  suspiciously, the user should revoke the token and save a new one.
+- **The Git token is narrower:** one repository, `contents: write` only, refreshed only while the
+  task runs, expiring within an hour, and limited by the `claude/**` ruleset.
+- Only let Taskpod work on repositories, issues and inputs whose authors you trust as much as the
+  people who submit tasks.
 
 The `wavework` pipeline pushes from inside the agent container, so the Git token is always present
 there.
@@ -236,10 +272,12 @@ there.
   deletes the log lines of tasks that finished more than `sandbox.eventRetentionDays` (30) ago;
   the tasks themselves stay.
 - **Upgrades:** `helm upgrade` keeps the generated master key, session secret and passwords, so saved
-  tokens and sessions keep working.
+  tokens and sessions keep working. With GitOps, use `secrets.existingSecret` (see
+  [Generated secrets](#generated-secrets-helm-template-and-gitops)).
 - **Uninstall:** `helm uninstall taskpod -n taskpod-system` removes everything, including users'
-  token Secrets, except the Postgres volume claim. To delete the data too, run
-  `kubectl -n taskpod-system delete pvc -l app.kubernetes.io/component=postgres`.
+  token Secrets, except the Postgres volume claim and the Secret `taskpod-generated`. To delete
+  them too, run `kubectl -n taskpod-system delete pvc -l app.kubernetes.io/component=postgres` and
+  `kubectl -n taskpod-system delete secret taskpod-generated`.
   If the install itself failed in its pre-install check (status `failed`), nothing ran yet and the
   cleanup hook has no service account to run with: remove the release with
   `helm uninstall taskpod -n taskpod-system --no-hooks`, then delete the leftover Jobs

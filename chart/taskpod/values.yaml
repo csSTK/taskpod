@@ -6,7 +6,27 @@ image:
   orchestrator: { repository: ghcr.io/csstk/taskpod-orchestrator, tag: "", pullPolicy: IfNotPresent }
   runner:       { repository: ghcr.io/csstk/taskpod-runner, tag: "" }
   runnerWavework: { repository: ghcr.io/csstk/taskpod-runner-wavework, tag: "" }
+  # Registry Secrets (type kubernetes.io/dockerconfigjson) for private images, as names ("regcred") or
+  # {name: regcred}. Used by every pod of the chart and passed to the orchestrator
+  # (TASKPOD_IMAGE_PULL_SECRETS) for task pods. Create them in the release namespace. Task pods run
+  # in sandbox.namespace, which the chart creates: copyPullSecretsToSandbox copies them there at
+  # install and upgrade (needs `helm install/upgrade` against the cluster; with `helm template` or
+  # GitOps, create them in the sandbox namespace yourself).
   pullSecrets: []
+  copyPullSecretsToSandbox: true
+
+# Master key (encrypts saved user tokens), session secret, admin password and Postgres password.
+# By default the chart generates them once into the Secret "taskpod-generated" and reads them back on
+# `helm upgrade` (lookup). The Secret has helm.sh/resource-policy: keep, so `helm uninstall` leaves it
+# and a reinstall under the same release name reuses it.
+# `helm template | kubectl apply`, Argo CD and other GitOps tools cannot read the cluster: they would
+# generate new values on every render, and a new master key makes all saved tokens unreadable. There,
+# create the Secret yourself and set existingSecret. Keys: master-key (base64 of 32 random bytes,
+# e.g. `openssl rand -base64 32`), session-secret, admin-password (auth.mode=local), and with the
+# bundled Postgres postgres-password (letters and digits) and
+# database-url (postgresql+asyncpg://taskpod:<postgres-password>@taskpod-postgres:5432/taskpod).
+secrets:
+  existingSecret: ""
 
 auth:
   mode: local            # local | oidc
@@ -54,7 +74,7 @@ sandbox:
   # Plan limit: a task that hits it waits until the reset Claude Code reports and then resumes.
   planLimitRetrySeconds: 3600  # wait this long when no reset time is reported
   planLimitMaxResumes: 6       # automatic resumes per task; 0 fails it at once
-  resources: {}          # requests/limits for task pods; defaults: 500m/1Gi requests, 2/4Gi/10Gi limits
+  resources: {}          # requests/limits for task pods; defaults: 500m/1Gi/2Gi requests (cpu/memory/ephemeral-storage), 2/4Gi/10Gi limits; merged key by key, null drops a default
   # Extra environment variables for task pods, e.g. a switch that points a project's tests at the
   # sandbox's PostgreSQL (README: "Tests with a database"). Not secret: visible in the Job spec.
   # Names starting with TASKPOD_, ANTHROPIC_ or CLAUDE_CODE_, the proxy variables, HOME and PATH
@@ -67,13 +87,16 @@ egress:
   allowedHosts: [api.anthropic.com, platform.claude.com, cdn.playwright.dev, playwright.download.prss.microsoft.com]
   extraHosts: []         # e.g. registry.npmjs.org, pypi.org
   proxy:
-    image: { repository: ubuntu/squid, tag: "6.13-25.04_beta" }
+    # Pinned by digest (multi-arch index); Renovate updates tag and digest.
+    image: { repository: ubuntu/squid, tag: "6.13-25.04_beta@sha256:3de2e64f0ca6efdac3e98557607dc0f23050037f3885016d5d5bfcf9950501b8" }
     port: 3128
+  # The sandbox NetworkPolicies, plus policies that admit only the orchestrator to Postgres and
+  # only the HTTP port to the orchestrator.
   networkPolicies: true
 
 postgres:
   bundled: true
-  image: { repository: postgres, tag: "16" }
+  image: { repository: postgres, tag: "16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a" }  # digest-pinned, Renovate updates it
   externalUrlSecretRef: ""   # existing Secret with key "url" (postgresql+asyncpg://...) when bundled=false
   storage: 20Gi              # used when the volume claim is created; grow an existing one in place
   storageClassName: ""
@@ -92,7 +115,14 @@ ingress:
   host: ""
   className: ""
   tls: {}                # e.g. { secretName: taskpod-tls }
+  externalTls: false     # TLS ends in front of the ingress (e.g. a load balancer): the public URL is https
+  # With neither tls nor externalTls the install fails: the task page, sign-in and OIDC redirects
+  # would use plain http://. Set allowInsecure: true only for test setups (with auth.cookieSecure: false).
+  allowInsecure: false
   annotations: {}
+  # Proxies whose X-Forwarded-* headers are trusted (TASKPOD_FORWARDED_ALLOW_IPS): IPs or CIDRs,
+  # e.g. the ingress controller's pod CIDR. Empty: only 127.0.0.1; logs then show the ingress's IP.
+  forwardedAllowIps: ""
 
 preflight:
   enabled: true

@@ -27,6 +27,17 @@ class PodState:
     ran_seconds: float | None = None  # terminated: how long the container ran, if Kubernetes says
     started_at: datetime | None = None  # when the runner container started
     finished_at: datetime | None = None  # when it terminated
+    # Pod-level status.reason and status.message, e.g. "Evicted" and "The node was low on resource:
+    # ephemeral-storage." Set when the kubelet ended the whole pod, not just the container.
+    reason: str | None = None
+    message: str | None = None
+
+    def pod_note(self) -> str:
+        """" Pod <reason>: <message>." for failure details, "" when Kubernetes gave no reason."""
+        if not self.reason:
+            return ""
+        message = (self.message or "").strip().rstrip(".")
+        return f" Pod {self.reason}" + (f": {message}." if message else ".")
 
 
 @dataclass(frozen=True)
@@ -51,6 +62,7 @@ def job_state_from(obj) -> JobState:
 
 def pod_state_from(obj, container: str) -> PodState:
     status = obj.status
+    pod = {"reason": getattr(status, "reason", None) or None, "message": getattr(status, "message", None) or None}
     for cs in status.container_statuses or []:
         if cs.name != container:
             continue
@@ -64,14 +76,15 @@ def pod_state_from(obj, container: str) -> PodState:
                 name=obj.metadata.name, phase=status.phase, started=True, terminated=True,
                 exit_code=t.exit_code, termination_message=t.message, terminated_reason=t.reason,
                 ran_seconds=ran,
-                started_at=t.started_at, finished_at=t.finished_at,
+                started_at=t.started_at, finished_at=t.finished_at, **pod,
             )
         if state and state.running:
             return PodState(name=obj.metadata.name, phase=status.phase, started=True,
-                            started_at=state.running.started_at)
+                            started_at=state.running.started_at, **pod)
         if state and state.waiting:
-            return PodState(name=obj.metadata.name, phase=status.phase, waiting_reason=state.waiting.reason)
-    return PodState(name=obj.metadata.name, phase=status.phase or "Pending")
+            return PodState(name=obj.metadata.name, phase=status.phase, waiting_reason=state.waiting.reason,
+                            **pod)
+    return PodState(name=obj.metadata.name, phase=status.phase or "Pending", **pod)
 
 
 def parse_log(raw: str) -> list[LogLine]:

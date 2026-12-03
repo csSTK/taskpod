@@ -591,7 +591,7 @@ The chart does not try to install a node runtime. That requires node-level acces
 Standard Kubernetes NetworkPolicy filters by IP and port, not by host name. A host allowlist therefore needs a proxy.
 
 - `taskpod-sandbox` gets a default-deny policy for ingress and egress.
-- One allow rule: egress from sandbox pods to the egress proxy pods in `taskpod-system` on the proxy port, plus DNS to the cluster DNS service.
+- One allow rule: egress from sandbox pods to the egress proxy pods in `taskpod-system` on the proxy port. No DNS: the orchestrator resolves the proxy and injects it as `hostAliases` (DNS lookups would be an exfiltration channel).
 - The egress proxy is a forward proxy (for example Squid or tinyproxy) that permits `CONNECT` only to hosts in `egress.allowedHosts`.
 - Default `egress.allowedHosts`: `api.anthropic.com`, `cdn.playwright.dev` and `playwright.download.prss.microsoft.com` (browser downloads), the configured Git host and its API host. Confirm the complete list of hosts Claude Code needs in subscription mode against its network documentation during M3, and add them.
 - Teams can add hosts (package registries) in chart values.

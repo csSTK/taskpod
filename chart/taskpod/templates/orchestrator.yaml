@@ -1,4 +1,5 @@
 {{- $image := include "taskpod.image" (list .Values.image.orchestrator "orchestrator" $) }}
+{{- $secret := include "taskpod.secretName" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,9 +20,7 @@ spec:
         checksum/config: {{ toJson .Values | sha256sum | trunc 16 }}
     spec:
       serviceAccountName: taskpod
-      {{- with .Values.image.pullSecrets }}
-      imagePullSecrets: {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- with include "taskpod.imagePullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -36,17 +35,17 @@ spec:
               valueFrom:
                 secretKeyRef:
                   {{- if .Values.postgres.bundled }}
-                  {name: taskpod-generated, key: database-url}
+                  {name: {{ $secret }}, key: database-url}
                   {{- else }}
                   {name: {{ .Values.postgres.externalUrlSecretRef }}, key: url}
                   {{- end }}
             - name: TASKPOD_MASTER_KEY
-              valueFrom: {secretKeyRef: {name: taskpod-generated, key: master-key}}
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: master-key}}
             - name: TASKPOD_SESSION_SECRET
-              valueFrom: {secretKeyRef: {name: taskpod-generated, key: session-secret}}
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: session-secret}}
             {{- if eq .Values.auth.mode "local" }}
             - name: TASKPOD_LOCAL_ADMIN_PASSWORD
-              valueFrom: {secretKeyRef: {name: taskpod-generated, key: admin-password}}
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: admin-password}}
             {{- else }}
             - {name: TASKPOD_OIDC_ISSUER, value: {{ .Values.auth.oidc.issuer | quote }}}
             - {name: TASKPOD_OIDC_CLIENT_ID, value: {{ .Values.auth.oidc.clientId | quote }}}
@@ -57,6 +56,12 @@ spec:
               valueFrom: {secretKeyRef: {name: {{ .Values.git.githubApp.privateKeySecretRef }}, key: private-key}}
             - {name: TASKPOD_GITHUB_APP_ID, value: {{ .Values.git.githubApp.appId | quote }}}
             - {name: TASKPOD_AUTH_MODE, value: {{ .Values.auth.mode | quote }}}
+            {{- if and (eq .Values.auth.mode "oidc") (not .Values.ingress.host) }}
+            {{- fail "auth.mode oidc needs ingress.host: the OIDC redirect URI is built only from the public URL" }}
+            {{- end }}
+            {{- with .Values.ingress.forwardedAllowIps }}
+            - {name: TASKPOD_FORWARDED_ALLOW_IPS, value: {{ . | quote }}}
+            {{- end }}
             - {name: TASKPOD_ALLOWED_EMAIL_DOMAINS, value: {{ join "," .Values.auth.allowedEmailDomains | quote }}}
             - {name: TASKPOD_COOKIE_SECURE, value: {{ .Values.auth.cookieSecure | quote }}}
             - {name: TASKPOD_MODEL_AUTH, value: {{ .Values.modelAuth | quote }}}
@@ -76,6 +81,10 @@ spec:
             - {name: TASKPOD_RUNNER_IMAGE_WAVEWORK, value: {{ include "taskpod.image" (list .Values.image.runnerWavework "runnerWavework" $) | quote }}}
             {{- end }}
             - {name: TASKPOD_RUNTIME_CLASS, value: {{ .Values.sandbox.runtimeClass | quote }}}
+            {{- with include "taskpod.pullSecretNames" . }}
+            # Names of the registry Secrets for task pods; they must exist in the sandbox namespace.
+            - {name: TASKPOD_IMAGE_PULL_SECRETS, value: {{ . | quote }}}
+            {{- end }}
             - {name: TASKPOD_TASK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.timeoutSeconds | quote }}}
             - {name: TASKPOD_WAVEWORK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.waveworkTimeoutSeconds | quote }}}
             - {name: TASKPOD_MAX_TURNS, value: {{ .Values.sandbox.maxTurns | quote }}}
@@ -99,10 +108,13 @@ spec:
             {{- end }}
             - {name: TASKPOD_EGRESS_PROXY_URL, value: {{ include "taskpod.proxyUrl" . | quote }}}
             - {name: TASKPOD_EGRESS_PROXY_HOSTS, value: {{ include "taskpod.allowedHosts" . | replace "\n" "," | quote }}}
-            - {name: TASKPOD_PUBLIC_URL, value: {{ if .Values.ingress.host }}{{ printf "%s://%s" (ternary "https" "http" (not (empty .Values.ingress.tls))) .Values.ingress.host | quote }}{{ else }}""{{ end }}}
+            - {name: TASKPOD_PUBLIC_URL, value: {{ if .Values.ingress.host }}{{ printf "%s://%s" (ternary "https" "http" (or (not (empty .Values.ingress.tls)) .Values.ingress.externalTls)) .Values.ingress.host | quote }}{{ else }}""{{ end }}}
           securityContext: &sc
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
+          volumeMounts: &mounts
+            - {name: tmp, mountPath: /tmp}  # uploads spooled by the web framework
       containers:
         - name: orchestrator
           image: {{ $image }}
@@ -118,6 +130,9 @@ spec:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 20
           resources: {{- toYaml .Values.orchestrator.resources | nindent 12 }}
+          volumeMounts: *mounts
+      volumes:
+        - {name: tmp, emptyDir: {}}
 ---
 apiVersion: v1
 kind: Service

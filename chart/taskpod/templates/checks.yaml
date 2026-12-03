@@ -12,6 +12,9 @@ message naming the check and the fix. Cluster checks only run against a live clu
 {{- $_ := required "auth.oidc.clientId is required with auth.mode=oidc" .Values.auth.oidc.clientId -}}
 {{- $_ := required "auth.oidc.clientSecretRef is required with auth.mode=oidc" .Values.auth.oidc.clientSecretRef -}}
 {{- end -}}
+{{- if and .Values.ingress.enabled (not .Values.ingress.tls) (not .Values.ingress.externalTls) (not .Values.ingress.allowInsecure) -}}
+{{- fail "ingress.enabled without ingress.tls would serve the task page, sign-in and OIDC redirects over plain http://. Set ingress.tls.secretName, ingress.externalTls=true (TLS ends in front of the ingress), or ingress.allowInsecure=true for a test setup" -}}
+{{- end -}}
 {{- if and (not .Values.postgres.bundled) (not .Values.postgres.externalUrlSecretRef) }}{{ fail "postgres.externalUrlSecretRef is required when postgres.bundled=false" }}{{ end -}}
 {{- /* Same rule as the orchestrator's config check (config.py), so a bad name fails here, not in a crash loop. */ -}}
 {{- $envSets := dict "sandbox.env" (.Values.sandbox.env | default dict) -}}
@@ -32,6 +35,20 @@ message naming the check and the fix. Cluster checks only run against a live clu
 {{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q does not exist in namespace %q.\n  Fix: kubectl -n %s create secret generic %s --from-file=private-key=<app>.pem\n" .Values.git.githubApp.privateKeySecretRef $ns $ns .Values.git.githubApp.privateKeySecretRef) -}}
 {{- else if not (hasKey $app.data "private-key") -}}
 {{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q has no key \"private-key\".\n" .Values.git.githubApp.privateKeySecretRef) -}}
+{{- end -}}
+{{- with .Values.secrets.existingSecret -}}
+{{- $sec := lookup "v1" "Secret" $ns . -}}
+{{- if not $sec -}}
+{{- fail (printf "\n\nPreflight check failed: secrets.existingSecret\n  The Secret %q does not exist in namespace %q.\n" . $ns) -}}
+{{- end -}}
+{{- $keys := list "master-key" "session-secret" -}}
+{{- if eq $.Values.auth.mode "local" }}{{ $keys = append $keys "admin-password" }}{{ end -}}
+{{- if $.Values.postgres.bundled }}{{ $keys = concat $keys (list "postgres-password" "database-url") }}{{ end -}}
+{{- range $keys -}}
+{{- if not (hasKey (default dict $sec.data) .) -}}
+{{- fail (printf "\n\nPreflight check failed: secrets.existingSecret\n  The Secret %q has no key %q (values.yaml lists the keys).\n" $.Values.secrets.existingSecret .) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if eq .Values.auth.mode "oidc" -}}
 {{- if not (lookup "v1" "Secret" $ns .Values.auth.oidc.clientSecretRef) -}}

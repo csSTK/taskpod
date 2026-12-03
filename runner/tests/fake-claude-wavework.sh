@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Stands in for `claude -p` in the wavework pipeline tests. The first argument after -p is the
-# prompt; FAKE_T2T and FAKE_NT pick what text-to-task and next-task do.
-prompt="$2"
-printf '%s\0' "$@" >> /out/claude-args
+# Stands in for `claude -p` in the wavework pipeline tests. The prompt comes in on stdin, never
+# as an argument; /out/claude-args records it after -p, as the tests read it. FAKE_T2T and
+# FAKE_NT pick what text-to-task and next-task do.
+[ "$1" = -p ] && [ "${2:0:2}" = -- ] || { echo "fake claude: the prompt must come on stdin" >&2; exit 2; }
+prompt="$(cat)"
+printf '%s\0' "$1" "$prompt" "${@:2}" >> /out/claude-args
 result() {  # result <text> [is_error]
   jq -cn --arg r "$1" --argjson e "${2:-false}" '{type:"result",subtype:"success",is_error:$e,num_turns:3,result:$r}'
 }

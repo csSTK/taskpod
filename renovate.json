@@ -1,6 +1,22 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "packageRules": [
+    {
+      "description": "ubuntu/squid tags look like 6.13-25.04_beta: version, then the Ubuntu base",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["ubuntu/squid"],
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)-(?<compatibility>.*)$"
+    },
+    {
+      "description": "Keep the bundled Postgres and the CI service on major 16: a new major needs a data migration",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
+      "allowedVersions": "<17"
+    }
   ]
 }

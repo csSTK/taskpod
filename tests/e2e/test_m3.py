@@ -236,6 +236,8 @@ def test_7_uninstall_leaves_only_the_postgres_volume_claim():
         leftover = kubectl("-n", NS_SYSTEM, "get",
                            "deploy,sts,svc,cm,secret,netpol,role,rolebinding,sa,job",
                            "-l", "app.kubernetes.io/name=taskpod", "-o", "name")
+        # taskpod-generated is kept on purpose (helm.sh/resource-policy: keep): it holds the master key.
+        leftover = "\n".join(l for l in leftover.splitlines() if l != "secret/taskpod-generated")
         assert leftover.strip() == "", leftover
         managed = kubectl("-n", NS_SYSTEM, "get", "secret,cm", "-l", "app.kubernetes.io/managed-by=taskpod",
                           "-o", "name")

@@ -50,6 +50,7 @@ spec:
         checksum/config: {{ print (include "taskpod.allowedHosts" .) (include "taskpod.squidConf" .) | sha256sum | trunc 16 }}
     spec:
       automountServiceAccountToken: false
+      {{- with include "taskpod.imagePullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 13
@@ -60,8 +61,11 @@ spec:
           image: {{ printf "%s:%s" .Values.egress.proxy.image.repository .Values.egress.proxy.image.tag }}
           command: ["squid", "-N", "-f", "/etc/squid/taskpod/squid.conf"]
           ports: [{name: proxy, containerPort: {{ .Values.egress.proxy.port }}}]
+          # Read-only root: with the logs on stdout/stderr, no PID file and no disk cache, squid writes
+          # only the mounts below (checked with this image: start, allowed and denied CONNECT).
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
           readinessProbe:
             tcpSocket: {port: proxy}

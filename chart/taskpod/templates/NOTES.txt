@@ -9,7 +9,12 @@ Usage restrictions:
 
 Open the task page:
 {{- if .Values.ingress.enabled }}
-  {{ if .Values.ingress.tls }}https{{ else }}http{{ end }}://{{ .Values.ingress.host }}
+  {{ if or .Values.ingress.tls .Values.ingress.externalTls }}https{{ else }}http{{ end }}://{{ .Values.ingress.host }}
+{{- if not (or .Values.ingress.tls .Values.ingress.externalTls) }}
+
+WARNING: ingress.allowInsecure is set and the ingress has no TLS. Passwords, session cookies and
+users' Claude tokens cross the network in plain text. Use this only for a test setup.
+{{- end }}
 {{- else }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/taskpod 8080:8080
   then open http://localhost:8080
@@ -17,7 +22,7 @@ Open the task page:
 {{- if eq .Values.auth.mode "local" }}
 
 Log in as "admin". Read the generated password with:
-  kubectl -n {{ .Release.Namespace }} get secret taskpod-generated -o jsonpath='{.data.admin-password}' | base64 -d; echo
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "taskpod.secretName" . }} -o jsonpath='{.data.admin-password}' | base64 -d; echo
 {{- else }}
 
 Users log in through {{ .Values.auth.oidc.issuer }}. The first user to log in becomes an admin.
@@ -26,5 +31,21 @@ Users log in through {{ .Values.auth.oidc.issuer }}. The first user to log in be
 Cluster checks (preflight): see the Admin page, or
   kubectl -n {{ .Release.Namespace }} get configmap taskpod-preflight -o jsonpath='{.data.report\.json}'
 
-`helm uninstall` removes everything except the Postgres volume claim. To remove it too:
+`helm uninstall` removes everything except the Postgres volume claim
+{{- if not .Values.secrets.existingSecret }} and the Secret
+taskpod-generated (master key and passwords, reused by a reinstall under the same release name)
+{{- end }}. To remove them too:
   kubectl -n {{ .Release.Namespace }} delete pvc -l app.kubernetes.io/component=postgres
+{{- if not .Values.secrets.existingSecret }}
+  kubectl -n {{ .Release.Namespace }} delete secret taskpod-generated
+{{- end }}
+{{- if and (not .Values.secrets.existingSecret) (not (include "taskpod.live" .)) }}
+
+NOTE: rendered without access to the cluster (helm template, GitOps). The generated master key and
+passwords change on every render; set secrets.existingSecret (see values.yaml).
+{{- end }}
+{{- if and .Values.image.pullSecrets (or (not .Values.image.copyPullSecretsToSandbox) (not (include "taskpod.live" .))) }}
+
+NOTE: task pods pull images in namespace {{ .Values.sandbox.namespace }}. Create the Secrets
+{{ include "taskpod.pullSecretNames" . }} there as well.
+{{- end }}

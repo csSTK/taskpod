@@ -17,6 +17,10 @@ HERE = Path(__file__).parent
 RUNNER = HERE.parent
 FIXTURES = HERE / "fixtures"
 IMAGE = os.environ.get("TASKPOD_TEST_RUNNER_IMAGE", "taskpod-runner:dev")
+# "tree" (default): run this checkout's entrypoint.sh, wavework.sh and jq files in the image, so
+# the tests cover the working tree without a rebuild. "image": the image's own copies.
+SCRIPTS = os.environ.get("TASKPOD_TEST_RUNNER_SCRIPTS", "tree")
+LIB_FILES = ("condense.jq", "waves.jq", "result.jq", "resets.jq", "usage.jq", "wavework.sh")
 
 
 def map_result(fixture: str) -> tuple[str, str]:
@@ -157,7 +161,6 @@ def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, se
         "TASKPOD_TITLE": "Add hello to README",
         "TASKPOD_MAX_TURNS": "7",
         "TASKPOD_TERMINATION_LOG": "/out/termination-log",
-        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test",
         "FAKE_CLAUDE_MODE": mode,
         "PATH": "/fake:/usr/local/bin:/usr/bin:/bin",
         # The bind-mounted remote belongs to the host user. git only honours safe.directory from
@@ -175,10 +178,17 @@ def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, se
             "-v", f"{sandbox / 'out'}:/out",
             "-v", f"{sandbox / 'task'}:/task:ro",
             "-v", f"{sandbox / 'secrets'}:/secrets/git" + ("" if secrets_writable else ":ro"),
+            "-v", f"{sandbox / 'claude-secrets'}:/secrets/claude:ro",
             "-v", f"{FIXTURES}:/fixtures:ro",
             "-v", f"{HERE / fake_claude}:/fake/claude:ro"]
     if fake_bd:
         args += ["-v", f"{HERE / fake_bd}:/fake/bd:ro"]
+    if SCRIPTS == "tree":
+        entrypoint = sandbox / "entrypoint.sh"  # executable, as the image installs it
+        shutil.copyfile(RUNNER / "entrypoint.sh", entrypoint)
+        entrypoint.chmod(0o755)
+        args += ["-v", f"{entrypoint}:/entrypoint.sh:ro"]
+        args += [x for f in LIB_FILES for x in ("-v", f"{RUNNER / f}:/usr/local/lib/taskpod/{f}:ro")]
     for k, v in env.items():
         args += ["-e", f"{k}={v}"]
     name = f"taskpod-test-{os.getpid()}-{time.monotonic_ns()}"
@@ -569,7 +579,8 @@ def test_only_one_credential_may_be_set(sandbox):
     _, result = run_entrypoint(sandbox, "edit", extra_env={"ANTHROPIC_API_KEY": "sk-ant-api03-test"})
     assert result["result"] == "error" and "subscription mode" in result["summary"]
     _, result = run_entrypoint(sandbox, "edit", extra_env={
-        "TASKPOD_MODEL_AUTH": "api_key", "ANTHROPIC_API_KEY": "sk-ant-api03-test"})
+        "TASKPOD_MODEL_AUTH": "api_key", "ANTHROPIC_API_KEY": "sk-ant-api03-test",
+        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test"})
     assert result["result"] == "error" and "CLAUDE_CODE_OAUTH_TOKEN" in result["summary"]
 
 

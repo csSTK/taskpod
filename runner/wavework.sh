@@ -320,18 +320,19 @@ answer instead of an option."
       fail_with_partial error "next-task stopped before pushing. ${SUMMARY}"
     fi
   fi
-  # shellcheck disable=SC2034  # read by save_partial in entrypoint.sh
-  SAVE_ENABLED=""
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
     finish error "" "the base branch was rewritten during the run"
   fi
 
-  # 6. Push the result to GitHub as the work branch, then publish the beads.
+  # 6. Push the result to GitHub as the work branch, then publish the beads. Until the push is
+  #    done, a SIGTERM still saves the work as partial work (SAVE_ENABLED).
   step push "Push ${TASKPOD_WORK_BRANCH}"
   log "pushing ${TASKPOD_WORK_BRANCH} (${new_sha})"
   if ! retry git -C "$origin" push --quiet "$REMOTE_URL" "${new_sha}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
     finish push_failed "$new_sha" "git push of ${TASKPOD_WORK_BRANCH} failed"
   fi
+  # shellcheck disable=SC2034  # read by save_partial in entrypoint.sh
+  SAVE_ENABLED=""
   log "pushing beads"
   if ! retry bd_quiet dolt push; then
     log "warning: bd dolt push failed; the code is pushed, the beads are not"

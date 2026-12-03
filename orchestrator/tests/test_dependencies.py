@@ -76,7 +76,7 @@ async def test_after_merge_polls_the_git_host(web, cluster, git):
     assert (await _get(c, second["id"]))["status"] == "queued"
 
 
-async def test_failed_dependency_keeps_the_task_waiting(web, cluster, git):
+async def test_failed_dependency_cancels_the_task(web, cluster, git):
     client, app, settings = web
     c = await client("dep-f", token=True)
     worker = Worker(settings, app.state.sessions, cluster, git)
@@ -85,13 +85,17 @@ async def test_failed_dependency_keeps_the_task_waiting(web, cluster, git):
     held = (await c.post("/api/tasks", json={**TASK, "hold": True}, headers=csrf(c))).json()
     await _set(app, first["id"], status="failed", failure_reason="timeout")
     await worker.tick()
-    assert (await _get(c, second["id"]))["status"] == "waiting"
+    got = await _get(c, second["id"])
+    assert (got["status"], got["depends_pending"], got["depends_on"]) == ("cancelled", None, first["id"])
+    assert f"Task {first['id'][:8]}, which this task was set to start after, failed" in got["failure_detail"]
     assert (await _get(c, held["id"]))["status"] == "waiting"  # waiting without a dependency: left alone
-    page = (await c.get(f"/tasks/{second['id']}")).text
-    assert "which failed. It will not start by itself" in page and "Start now" in page
-    assert "(it failed)" in (await c.get("/")).text
-    got = (await c.post(f"/api/tasks/{second['id']}/start", headers=csrf(c))).json()
-    assert (got["status"], got["depends_pending"]) == ("queued", None)
+    async with app.state.sessions() as s:
+        lines = (await s.execute(select(TaskEvent.line).where(TaskEvent.task_id == uuid.UUID(second["id"])))).scalars()
+        assert f"cancelled: task {first['id'][:8]} it starts after failed" in list(lines)
+    assert "which this task was set to start after, failed" in (await c.get(f"/tasks/{second['id']}")).text
+    # Like any cancelled task without a PR, it can run again.
+    got = (await c.post(f"/api/tasks/{second['id']}/rerun", headers=csrf(c))).json()
+    assert got["status"] == "queued"
 
 
 async def test_dependency_rules_and_cycles(web, cluster, git):

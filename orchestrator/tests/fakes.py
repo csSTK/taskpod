@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import CheckStatus, Comparison, Feedback, PullRequestSpec, PullRequestState, Release
+from taskpod.git.base import CheckStatus, Comparison, Feedback, PullRequestSpec, PullRequestState, PushRules, Release
 from taskpod.k8s.cluster import SecretInfo
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
@@ -71,7 +71,7 @@ class FakeCluster:
         job = self.jobs.get(job_name)
         return job.pod if job else None
 
-    async def pod_logs(self, pod_name: str) -> list[LogLine]:
+    async def pod_logs(self, pod_name: str, since: datetime | None = None) -> list[LogLine]:
         for job in self.jobs.values():
             if job.pod and job.pod.name == pod_name:
                 return list(job.logs)
@@ -181,6 +181,10 @@ class FakeGit:
         self.tags: set[str] = set()
         self.fast_forwards: list[tuple[str, str]] = []
         self.releases: list[tuple[str, str]] = []
+        self.fail_release: str | None = None  # a GitHostError message for fast_forward / create_release
+        # The claude/** ruleset check: repo -> PushRules (default: a correct ruleset)
+        self.push_rule_sets: dict[str, PushRules] = {}
+        self.installed: list[str] = []
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -218,7 +222,7 @@ class FakeGit:
         spec = self._pr(number)
         return PullRequestState(number=number, state=self.pr_states.get(number, "open"), head=spec.head,
                                 url=f"https://github.com/{repo}/pull/{number}", head_sha=f"{number:040d}",
-                                mergeable_state=self.mergeable.get(number, "clean"))
+                                mergeable_state=self.mergeable.get(number, "clean"), base=spec.base)
 
     async def check_status(self, repo: str, sha: str) -> CheckStatus:
         from taskpod.git.base import GitHostError
@@ -244,6 +248,10 @@ class FakeGit:
         return cmp
 
     async def fast_forward(self, repo: str, branch: str, sha: str) -> None:
+        from taskpod.git.base import GitHostError
+
+        if self.fail_release:
+            raise GitHostError(self.fail_release)
         self.fast_forwards.append((branch, sha))
 
     async def latest_release(self, repo: str) -> Release | None:
@@ -253,6 +261,10 @@ class FakeGit:
         return tag in self.tags
 
     async def create_release(self, repo: str, tag: str, sha: str) -> str:
+        from taskpod.git.base import GitHostError
+
+        if self.fail_release:
+            raise GitHostError(self.fail_release)
         self.releases.append((tag, sha))
         self.tags.add(tag)
         return f"https://github.com/{repo}/releases/tag/{tag}"
@@ -286,3 +298,11 @@ class FakeGit:
             raise GitHostError("GET /repos/x/installation: ConnectError")
         self.branch_lookups += 1
         return sorted(self.branches if self.branches is not None else {"main"})
+
+    async def push_rules(self, repo: str) -> PushRules:
+        return self.push_rule_sets.get(repo) or PushRules(
+            repo=repo, default_branch="main", default_branch_rules=frozenset({"pull_request"}),
+            other_branch_rules=frozenset({"creation", "update", "deletion"}))
+
+    async def installed_repos(self) -> list[str]:
+        return list(self.installed)

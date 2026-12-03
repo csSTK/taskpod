@@ -35,6 +35,23 @@ class PullRequestState:
     # GitHub's mergeable_state: clean, unstable, has_hooks, dirty (conflicts), behind, blocked,
     # draft, or unknown while GitHub still computes it.
     mergeable_state: str = "unknown"
+    base: str = ""  # base branch name; "" when unknown
+
+
+@dataclass(frozen=True)
+class PushRules:
+    """What GitHub enforces on pushes to one repository, as far as a read-only token can see it.
+
+    The sandbox token has `contents: write` on the whole repository; only a ruleset keeps it on
+    `claude/**`. Rule types are GitHub's ruleset rule types (creation, update, deletion,
+    pull_request, ...). Bypass actors are not visible to Taskpod's token.
+    """
+    repo: str
+    default_branch: str
+    default_branch_rules: frozenset[str] = frozenset()
+    default_branch_protected: bool = False  # classic branch protection
+    other_branch_rules: frozenset[str] = frozenset()  # a new branch outside claude/**
+    work_branch_rules: frozenset[str] = frozenset()  # a new branch under claude/**
 
 
 @dataclass(frozen=True)
@@ -71,6 +88,25 @@ class Feedback:
     line: int | None = None
     outdated: bool = False  # a review comment whose line has changed since it was written
     state: str | None = None  # a review's state: approved, changes_requested, commented
+
+
+# git check-ref-format: characters that may never appear in a ref name.
+_REF_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+
+
+def valid_ref_name(name: str) -> bool:
+    """Whether `name` (a branch or tag name, without refs/heads/ or refs/tags/) is a valid Git ref
+    name under the rules of `git check-ref-format`, plus: no leading '-' (it reads as an option).
+
+    Rejects `.` and `..` components, so a ref can never move an API URL path to another endpoint.
+    """
+    if not name or len(name) > 255 or name == "@":
+        return False
+    if _REF_FORBIDDEN.search(name) or ".." in name or "@{" in name:
+        return False
+    if name.startswith(("-", "/")) or name.endswith(("/", ".")) or "//" in name:
+        return False
+    return all(part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/"))
 
 
 # Taskpod's own revision comments start with this, so they are never fed back as review feedback.
@@ -129,7 +165,15 @@ class GitHost(Protocol):
         ...
 
     async def check_status(self, repo: str, sha: str) -> CheckStatus:
-        """Pending and failed check runs and commit statuses of a commit."""
+        """Pending and failed check runs and commit statuses of a commit (every page of both)."""
+        ...
+
+    async def push_rules(self, repo: str) -> PushRules:
+        """The branch rules and protection that apply to pushes (read-only calls)."""
+        ...
+
+    async def installed_repos(self) -> list[str]:
+        """owner/name of every repository the App is installed on (bounded)."""
         ...
 
     async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:

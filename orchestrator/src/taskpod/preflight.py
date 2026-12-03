@@ -9,7 +9,9 @@ Secret, default StorageClass, IngressClass) run in the chart templates (`checks.
   exists, directly before the first install).
 - phase `full`: run by the orchestrator at startup and from the admin page. Adds access to the
   sandbox namespace and a probe Job in the sandbox that shows whether NetworkPolicy is enforced
-  and whether the egress proxy allows exactly what it should.
+  and whether the egress proxy allows exactly what it should. From the orchestrator
+  (`run_async`) it also checks, with read-only GitHub calls, that each allowed repository has the
+  ruleset that keeps the sandbox token on `claude/**` branches (check `branch_ruleset`).
 
 The report goes to ConfigMap `taskpod-preflight` (key `report.json`).
 """
@@ -18,15 +20,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import socket
 import ssl
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from urllib.parse import urlparse
+
+from taskpod.config import pull_secret_names
+from taskpod.k8s import jobs
+
+log = logging.getLogger("taskpod.preflight")
 
 PASS, WARN, FAIL = "pass", "warn", "fail"
 CONFIGMAP = "taskpod-preflight"
@@ -49,6 +57,7 @@ class Env:
     proxy_url: str
     runner_image: str
     runtime_class: str
+    image_pull_secrets: list[str] = field(default_factory=list)
 
     @classmethod
     def from_environ(cls) -> "Env":
@@ -60,6 +69,7 @@ class Env:
             proxy_url=e.get("TASKPOD_EGRESS_PROXY_URL", ""),
             runner_image=e.get("TASKPOD_RUNNER_IMAGE", ""),
             runtime_class=e.get("TASKPOD_RUNTIME_CLASS", "auto"),
+            image_pull_secrets=pull_secret_names(e.get("TASKPOD_IMAGE_PULL_SECRETS", "")),
         )
 
 
@@ -175,14 +185,34 @@ PROBE_SCRIPT = r"""
 p() { echo "TASKPOD_PROBE $1 $2"; }
 for i in $(seq 1 20); do curl -s -o /dev/null -m 2 -x "$PROXY" https://api.anthropic.com/ && break; sleep 1; done
 sleep 2
-if curl -s -o /dev/null -m 5 --noproxy '*' "http://taskpod.$SYSTEM_NS.svc.cluster.local:8080/healthz"; then p direct open; else p direct blocked; fi
+if curl -s -o /dev/null -m 5 --noproxy '*' "$DIRECT_URL"; then p direct open; else p direct blocked; fi
 if curl -s -o /dev/null -m 10 -x "$PROXY" https://api.anthropic.com/; then p anthropic ok; else p anthropic fail; fi
 if curl -s -o /dev/null -m 10 -x "$PROXY" https://example.com/; then p other open; else p other denied; fi
 """
 
 
+def direct_url(env: Env) -> str:
+    """The orchestrator's health URL for the probe's "direct" check. Sandboxes have no DNS, so the
+    Service name is resolved here; otherwise a failed lookup would pass for a NetworkPolicy block."""
+    host = f"taskpod.{env.system_ns}.svc.cluster.local"
+    ip = jobs.resolve_host(host)
+    addr = (f"[{ip}]" if ":" in ip else ip) if ip else host
+    return f"http://{addr}:8080/healthz"
+
+
 def probe_job(env: Env, name: str) -> dict:
     """A short-lived Job in the sandbox namespace, under the same NetworkPolicies as task pods."""
+    spec = _probe_job(env, name)
+    pod = spec["spec"]["template"]["spec"]
+    aliases = jobs.proxy_host_aliases(env.proxy_url)
+    if aliases:
+        pod["hostAliases"] = aliases
+    if env.image_pull_secrets:
+        pod["imagePullSecrets"] = [{"name": n} for n in env.image_pull_secrets]
+    return spec
+
+
+def _probe_job(env: Env, name: str) -> dict:
     return {
         "apiVersion": "batch/v1", "kind": "Job",
         "metadata": {"name": name, "namespace": env.sandbox_ns,
@@ -200,7 +230,8 @@ def probe_job(env: Env, name: str) -> dict:
                         "name": "probe", "image": env.runner_image, "imagePullPolicy": "IfNotPresent",
                         "command": ["bash", "-c", PROBE_SCRIPT],
                         "env": [{"name": "PROXY", "value": env.proxy_url},
-                                {"name": "SYSTEM_NS", "value": env.system_ns}],
+                                {"name": "SYSTEM_NS", "value": env.system_ns},
+                                {"name": "DIRECT_URL", "value": direct_url(env)}],
                         "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}},
                         "resources": {"limits": {"cpu": "200m", "memory": "128Mi"}},
                     }],
@@ -252,6 +283,86 @@ def probe_checks(results: dict[str, str]) -> list[Check]:
         checks.append(Check("egress_proxy", FAIL, "the proxy allowed a host that is not on the allowlist",
                             "Check egress.allowedHosts and the proxy configuration."))
     return checks
+
+
+# The claude/** ruleset (README, Install step 1). The sandbox token has `contents: write` on the
+# whole repository; only a ruleset on GitHub's side keeps it to `claude/**` branches.
+
+BRANCH_RULES_CHECK = "branch_ruleset"
+MAX_RULE_REPOS = 30
+# A new branch outside claude/** must be covered by rules that stop the App creating and updating it.
+OUTSIDE_RULES = frozenset({"creation", "update"})
+# The default branch must not take direct pushes: an update restriction or a required pull request.
+BASE_RULES = frozenset({"update", "pull_request"})
+BRANCH_RULES_FIX = ("Add a ruleset that targets all branches except claude/** with 'Restrict creations', "
+                    "'Restrict updates' and 'Restrict deletions', and do not make the Taskpod GitHub App a "
+                    "bypass actor for pushes (README, Install step 1).")
+
+
+def repos_to_check(settings, installed: list[str] | None) -> list[str]:
+    """Allowed repositories: the exact entries of git.allowedRepos and git.repoReleases, and the
+    App's installed repositories that match a wildcard entry."""
+    exact = {p for p in settings.allowed_repos if not any(ch in p for ch in "*?[")}
+    exact |= {r for r in settings.repo_releases if settings.repo_allowed(r)}
+    exact |= {r for r in installed or [] if settings.repo_allowed(r)}
+    return sorted(exact)
+
+
+def push_rules_problems(rules) -> list[str]:
+    """What is missing in one repository's `PushRules` (git.base)."""
+    problems = []
+    missing = sorted(OUTSIDE_RULES - rules.other_branch_rules)
+    if missing:
+        problems.append(f"branches outside claude/** are not restricted ({', '.join(missing)})")
+    if not (BASE_RULES & rules.default_branch_rules) and not rules.default_branch_protected:
+        problems.append(f"the default branch {rules.default_branch} is not protected")
+    blocked = sorted(OUTSIDE_RULES & rules.work_branch_rules)
+    if blocked:
+        problems.append(f"claude/** branches are restricted too ({', '.join(blocked)}), so tasks cannot push")
+    return problems
+
+
+async def check_branch_rulesets(git, settings) -> Check:
+    """Whether every allowed repository restricts pushes outside claude/**. Never raises."""
+    installed: list[str] | None = None
+    notes: list[str] = []
+    if any(any(ch in p for ch in "*?[") for p in settings.allowed_repos):
+        try:
+            installed = await git.installed_repos()
+        except Exception as exc:
+            notes.append(f"could not list the App's repositories: {type(exc).__name__}: {exc}")
+    repos = repos_to_check(settings, installed)
+    if not repos:
+        return Check(BRANCH_RULES_CHECK, WARN, "; ".join(notes) or "no repository to check", BRANCH_RULES_FIX)
+    if len(repos) > MAX_RULE_REPOS:
+        notes.append(f"checked the first {MAX_RULE_REPOS} of {len(repos)} repositories")
+        repos = repos[:MAX_RULE_REPOS]
+    bad: list[str] = []
+    for name in repos:
+        try:
+            problems = push_rules_problems(await git.push_rules(name))
+        except Exception as exc:
+            problems = [f"could not read its rules: {type(exc).__name__}: {exc}"]
+        if problems:
+            bad.append(f"{name}: {'; '.join(problems)}")
+    if bad:
+        return Check(BRANCH_RULES_CHECK, WARN,
+                     "the sandbox Git token is not limited to claude/** branches in: " + " | ".join(bad + notes),
+                     BRANCH_RULES_FIX)
+    detail = (f"{len(repos)} repositories restrict branches outside claude/** "
+              "(bypass actors are not visible to Taskpod; keep the App off them for pushes)")
+    if notes:
+        return Check(BRANCH_RULES_CHECK, WARN, detail + "; " + "; ".join(notes), BRANCH_RULES_FIX)
+    return Check(BRANCH_RULES_CHECK, PASS, detail)
+
+
+def branch_rules_warning(report: dict | None) -> str | None:
+    """Banner text when the last report found repositories without the claude/** ruleset."""
+    for check in (report or {}).get("checks", []):
+        if check.get("name") == BRANCH_RULES_CHECK and check.get("status") != PASS:
+            return ("Not every allowed repository has a ruleset that keeps the sandbox Git token on claude/** "
+                    "branches, so a task could push to other branches. See the preflight report on the admin page.")
+    return None
 
 
 def run(phase: str, env: Env | None = None) -> dict:
@@ -318,5 +429,27 @@ def format_report(report: dict) -> str:
     return "\n".join(lines)
 
 
-async def run_async(phase: str, env: Env | None = None) -> dict:
-    return await asyncio.to_thread(partial(run, phase, env))
+async def run_async(phase: str, env: Env | None = None, *, git=None, settings=None) -> dict:
+    """`run` in a thread; the `full` phase adds the GitHub ruleset check. Without `git` and
+    `settings` they come from the orchestrator's environment; when that is not configured, the
+    ruleset check is left out."""
+    report = await asyncio.to_thread(partial(run, phase, env))
+    if phase != "full":
+        return report
+    own_git = None
+    try:
+        if settings is None:
+            from taskpod.config import Settings
+            settings = Settings.from_env()
+        if git is None:
+            from taskpod.git.github import GitHubApp
+            git = own_git = GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host)
+    except Exception as exc:
+        log.warning("skipping the ruleset check", extra={"error": f"{type(exc).__name__}: {exc}"})
+        return report
+    try:
+        report["checks"].append(asdict(await check_branch_rulesets(git, settings)))
+    finally:
+        if own_git is not None:
+            await own_git.aclose()
+    return report

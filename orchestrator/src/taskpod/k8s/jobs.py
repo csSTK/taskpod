@@ -1,16 +1,25 @@
-"""Job and per-task Secret manifests (BUILD_SPEC section 10.2). Pure functions, no API calls."""
+"""Job and per-task Secret manifests (BUILD_SPEC section 10.2). No API calls; the one lookup is
+the egress proxy's address (proxy_host_aliases), cached."""
 
 from __future__ import annotations
 
 import base64
+import ipaddress
+import logging
+import socket
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from taskpod.attachments import Mounted
 
-from taskpod.config import Settings
+from taskpod.config import Settings, parse_quantity
 from taskpod.db.models import Task
+
+log = logging.getLogger(__name__)
 
 LABEL_TASK = "taskpod/task-id"
 LABEL_USER = "taskpod/user-id"
@@ -21,6 +30,7 @@ ANNOTATION_GIT_TOKEN_MINTED = "taskpod/git-token-minted-at"
 CONTAINER = "runner"
 RUNNER_UID = 10001
 GIT_TOKEN_DIR = "/secrets/git"
+CLAUDE_TOKEN_DIR = "/secrets/claude"
 PROMPT_DIR = "/task"
 TERMINATION_GRACE_SECONDS = 20
 
@@ -31,6 +41,9 @@ class Resources:
     requests_memory: str = "1Gi"
     limits_cpu: str = "2"
     limits_memory: str = "4Gi"
+    # A request as well as a limit: with only a limit the scheduler counts the pod's disk as
+    # zero, packs too many task pods on a node and the kubelet evicts them under disk pressure.
+    requests_ephemeral: str = "2Gi"
     limits_ephemeral: str = "10Gi"
 
 
@@ -89,15 +102,102 @@ def _secret_env(name: str, secret: str, key: str) -> dict:
     return {"name": name, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
 
 
-def resources_from(settings: Settings) -> dict:
-    """Task pod resources: chart value sandbox.resources, else the spec defaults (10.2)."""
-    if settings.sandbox_resources:
-        return settings.sandbox_resources
+def default_resources() -> dict:
     r = Resources()
     return {
-        "requests": {"cpu": r.requests_cpu, "memory": r.requests_memory},
+        "requests": {"cpu": r.requests_cpu, "memory": r.requests_memory, "ephemeral-storage": r.requests_ephemeral},
         "limits": {"cpu": r.limits_cpu, "memory": r.limits_memory, "ephemeral-storage": r.limits_ephemeral},
     }
+
+
+def resources_from(settings: Settings) -> dict:
+    """Task pod resources: the spec defaults (10.2) with chart value sandbox.resources merged over
+    them key by key, so setting only cpu or memory keeps the disk request and limit. A null value
+    drops a default. A default request above a configured limit (or a default limit below a
+    configured request) follows the configured value, so the pod stays valid."""
+    defaults = default_resources()
+    user = settings.sandbox_resources or {}
+    merged: dict[str, dict] = {}
+    for section in ("requests", "limits"):
+        values = dict(defaults[section])
+        for key, value in (user.get(section) or {}).items():
+            if value is None:
+                values.pop(key, None)
+            else:
+                values[key] = str(value)
+        merged[section] = values
+    requests, limits = merged["requests"], merged["limits"]
+    user_requests, user_limits = user.get("requests") or {}, user.get("limits") or {}
+    for key in set(requests) & set(limits):
+        if parse_quantity(requests[key]) <= parse_quantity(limits[key]):
+            continue
+        if key not in user_requests:
+            requests[key] = limits[key]
+        elif key not in user_limits:
+            limits[key] = requests[key]
+        # both configured: config validation has already rejected request > limit
+    return {section: values for section, values in merged.items() if values}
+
+
+# The egress proxy's address, resolved by the orchestrator: sandboxes get no DNS (the
+# NetworkPolicy admits only the proxy, so DNS lookups cannot carry data out), so the proxy's
+# host name reaches them as a hostAliases entry. Cached; a Service keeps its ClusterIP. A failed
+# lookup is cached briefly, and a lookup that hangs is given up after a few seconds, so Job
+# creation never waits long on DNS.
+PROXY_ADDRESS_TTL_SECONDS = 300
+PROXY_ADDRESS_FAILED_TTL_SECONDS = 30
+PROXY_RESOLVE_TIMEOUT_SECONDS = 3
+_proxy_address_cache: dict[str, tuple[float, str | None]] = {}
+_resolver_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="taskpod-resolve")
+
+
+def resolve_host(host: str) -> str | None:
+    """The host's IPv4 (else IPv6) address, or None."""
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return None
+    for family in (socket.AF_INET, socket.AF_INET6):
+        for info in infos:
+            if info[0] == family:
+                return str(info[4][0])
+    return None
+
+
+def _resolve_with_timeout(host: str) -> str | None:
+    try:
+        return _resolver_pool.submit(resolve_host, host).result(timeout=PROXY_RESOLVE_TIMEOUT_SECONDS)
+    except FutureTimeout:
+        return None
+
+
+def proxy_host_aliases(proxy_url: str) -> list[dict]:
+    """A hostAliases entry that maps the proxy URL's host name to its address, or [] for no
+    proxy, an IP literal, or a name that does not resolve (then the pod needs cluster DNS:
+    fine with egress.networkPolicies off, a failing task with them on, so it is logged)."""
+    host = urlparse(proxy_url).hostname if proxy_url else None
+    if not host:
+        return []
+    try:
+        ipaddress.ip_address(host)
+        return []
+    except ValueError:
+        pass
+    now = time.monotonic()
+    cached = _proxy_address_cache.get(host)
+    if cached is not None:
+        ttl = PROXY_ADDRESS_TTL_SECONDS if cached[1] else PROXY_ADDRESS_FAILED_TTL_SECONDS
+        if now - cached[0] > ttl:
+            cached = None
+    if cached is None:
+        cached = (now, _resolve_with_timeout(host))
+        _proxy_address_cache[host] = cached
+        if cached[1] is None:
+            log.warning("egress proxy %s does not resolve; task pods need cluster DNS to reach it", host)
+    address = cached[1]
+    if address is None:
+        return []
+    return [{"ip": address, "hostnames": [host]}]
 
 
 def _merge_fix(task: Task) -> bool:
@@ -109,9 +209,10 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
     name = sandbox_name(task)
     image = settings.runner_image_wavework if task.pipeline == "wavework" else settings.runner_image
 
-    # Exactly one credential: with both set, Claude Code prefers ANTHROPIC_API_KEY.
-    credential_var = "ANTHROPIC_API_KEY" if settings.model_auth == "api_key" else "CLAUDE_CODE_OAUTH_TOKEN"
-    env = [_secret_env(credential_var, name, "claude-token")]
+    # The Claude credential is a mounted file, not an environment variable (TASKPOD_MODEL_AUTH says
+    # which kind): the runner hands it to the claude process alone, through a file descriptor, so
+    # it is not inherited by every process in the pod.
+    env: list[dict] = []
     if settings.egress_proxy_url:
         env += [
             _secret_env("HTTPS_PROXY", name, "proxy-url"),
@@ -161,6 +262,12 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
     env += [{"name": k, "value": v} for k, v in plain.items()]
     env += [{"name": k, "value": v} for k, v in extra.items()]
 
+    resources = resources_from(settings)
+    work_volume: dict = {}
+    if "ephemeral-storage" in resources.get("limits", {}):
+        # /work holds the clone, the build caches and the test database: the bulk of the disk.
+        work_volume["sizeLimit"] = resources["limits"]["ephemeral-storage"]
+
     pod_spec: dict = {
         "restartPolicy": "Never",
         # On SIGTERM the runner pushes partial work (one push of at most 10 s), then exits. A
@@ -190,20 +297,25 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
                     "runAsUser": RUNNER_UID,
                     "seccompProfile": {"type": "RuntimeDefault"},
                 },
-                "resources": resources_from(settings),
+                "resources": resources,
                 # Whole-directory Secret mounts, never subPath: the kubelet only refreshes
                 # those, and the Git token is replaced while the task runs.
                 "volumeMounts": [
                     {"name": "work", "mountPath": "/work"},
                     {"name": "git-token", "mountPath": GIT_TOKEN_DIR, "readOnly": True},
+                    {"name": "claude-token", "mountPath": CLAUDE_TOKEN_DIR, "readOnly": True},
                     {"name": "prompt", "mountPath": PROMPT_DIR, "readOnly": True},
                 ],
             }
         ],
         "volumes": [
-            {"name": "work", "emptyDir": {}},
+            {"name": "work", "emptyDir": work_volume},
             {"name": "git-token", "secret": {
                 "secretName": name, "items": [{"key": "git-token", "path": "token"}],
+                "defaultMode": 0o440,
+            }},
+            {"name": "claude-token", "secret": {
+                "secretName": name, "items": [{"key": "claude-token", "path": "token"}],
                 "defaultMode": 0o440,
             }},
             {"name": "prompt", "secret": {
@@ -216,6 +328,11 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
     }
     if runtime_class:
         pod_spec["runtimeClassName"] = runtime_class
+    aliases = proxy_host_aliases(settings.egress_proxy_url)
+    if aliases:
+        pod_spec["hostAliases"] = aliases
+    if settings.image_pull_secrets:
+        pod_spec["imagePullSecrets"] = [{"name": n} for n in settings.image_pull_secrets]
 
     return {
         "apiVersion": "batch/v1",

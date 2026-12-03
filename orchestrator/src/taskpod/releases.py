@@ -6,6 +6,13 @@ a GitHub release with generated notes on the head of a branch; the tag push star
 
 Both act on the commit the admin saw: the form carries its SHA, and the release is refused when
 the source branch has moved since the page was loaded.
+
+Releases of one repository are serialised with a Postgres advisory lock held by the caller's
+transaction, so two admins cannot tag or promote the same repository at once (this holds across
+replicas too). The history row is committed in its own transaction before Taskpod acts on GitHub,
+with an empty `url`, and completed afterwards: if Taskpod dies in between, the row stays without a
+link, so the history still shows that a release was attempted. It is deleted again when GitHub
+refuses the release.
 """
 
 from __future__ import annotations
@@ -14,19 +21,19 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskpod.config import ReleaseConfig, Settings
 from taskpod.db import repo
 from taskpod.db.models import Release, User
-from taskpod.git.base import Comparison, GitHostError
+from taskpod.git.base import Comparison, GitHostError, valid_ref_name
 from taskpod.logs import audit
 from taskpod.service import ServiceError
 
 log = logging.getLogger("taskpod.releases")
 
-_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+-]{0,99}$")
+_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+-]{0,99}$")  # and valid_ref_name (no `..`, `.lock`, ...)
 _SEMVER = re.compile(r"^(v?)(\d+)\.(\d+)\.(\d+)$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 SHOWN_COMMITS = 50
@@ -67,6 +74,10 @@ def next_tag(tag: str | None) -> str:
         return ""
     prefix, major, minor, patch = m.groups()
     return f"{prefix}{major}.{minor}.{int(patch) + 1}"
+
+
+def valid_tag(tag: str) -> bool:
+    return bool(_TAG.match(tag)) and valid_ref_name(tag)
 
 
 def _require_admin(user: User) -> None:
@@ -137,8 +148,11 @@ async def create(s: AsyncSession, settings: Settings, git, user: User, repo_name
     if not _SHA.match(sha):
         raise ServiceError(422, "invalid_release", "The release needs the full commit SHA shown on the page.")
     tag = (tag or "").strip()
-    if config.type == "tag" and not _TAG.match(tag):
+    if config.type == "tag" and not valid_tag(tag):
         raise ServiceError(422, "invalid_tag", "Give a tag name such as v1.2.3 (letters, digits, . _ / + -).")
+    # One release per repository at a time; released when the caller's transaction ends.
+    await s.execute(text("SELECT pg_advisory_xact_lock(hashtext('taskpod.release'), hashtext(:repo))"),
+                    {"repo": repo_name})
     current = await overview(git, repo_name, config)
     if current.problem:
         raise ServiceError(409, "not_releasable", current.problem)
@@ -150,19 +164,32 @@ async def create(s: AsyncSession, settings: Settings, git, user: User, repo_name
     try:
         if config.type == "promote":
             previous = (await git.compare(repo_name, config.source, config.to)).head_sha
-            await git.fast_forward(repo_name, config.to, sha)
-            ref, url = config.to, f"https://{settings.git_host}/{repo_name}/tree/{config.to}"
+            ref = config.to
         else:
             if await git.tag_exists(repo_name, tag):
                 raise ServiceError(409, "tag_exists", f"The tag {tag} already exists.")
-            previous = None
-            url = await git.create_release(repo_name, tag, sha)
-            ref = tag
+            previous, ref = None, tag
     except GitHostError as exc:
         raise ServiceError(502, "git_host_error", f"The release failed: {exc}") from None
+
+    # The history row first, in its own transaction, so it survives whatever happens next.
     release = Release(repo=repo_name, kind=config.type, ref=ref, sha=sha, previous_sha=previous,
-                      commits=current.pending, url=url, user_id=user.id, at=repo.now())
-    s.add(release)
-    await s.flush()
+                      commits=current.pending, url=None, user_id=user.id, at=repo.now())
+    async with AsyncSession(s.bind, expire_on_commit=False) as own:
+        own.add(release)
+        await own.commit()
+        audit(log, "release_started", user_id=str(user.id), repo=repo_name, kind=config.type, ref=ref, sha=sha)
+        try:
+            if config.type == "promote":
+                await git.fast_forward(repo_name, config.to, sha)
+                url = f"https://{settings.git_host}/{repo_name}/tree/{config.to}"
+            else:
+                url = await git.create_release(repo_name, tag, sha)
+        except GitHostError as exc:
+            await own.delete(release)
+            await own.commit()
+            raise ServiceError(502, "git_host_error", f"The release failed: {exc}") from None
+        release.url = url
+        await own.commit()
     audit(log, "release_created", user_id=str(user.id), repo=repo_name, kind=config.type, ref=ref, sha=sha)
     return release

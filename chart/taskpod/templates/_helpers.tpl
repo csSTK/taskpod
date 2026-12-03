@@ -44,3 +44,30 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- $_ := set $out "postgres-password" (get $data "postgres-password" | default (randAlphaNum 32 | b64enc)) -}}
 {{- toYaml $out -}}
 {{- end }}
+
+{{/* The Secret with master-key, session-secret, admin-password, postgres-password and database-url:
+  the pre-created secrets.existingSecret, or the generated taskpod-generated. */}}
+{{- define "taskpod.secretName" -}}
+{{- .Values.secrets.existingSecret | default "taskpod-generated" -}}
+{{- end }}
+
+{{/* image.pullSecrets as names; entries may be "name" or {name: name}. */}}
+{{- define "taskpod.pullSecretNames" -}}
+{{- $names := list -}}
+{{- range .Values.image.pullSecrets -}}
+{{- if kindIs "map" . }}{{ $names = append $names (required "image.pullSecrets: every entry needs a name" .name) }}{{ else }}{{ $names = append $names (toString .) }}{{ end -}}
+{{- end -}}
+{{- join "," $names -}}
+{{- end }}
+
+{{/* The imagePullSecrets field of a pod spec; empty without image.pullSecrets.
+  Use as: with include "taskpod.imagePullSecrets" . -> nindent 6 (see orchestrator.yaml). */}}
+{{- define "taskpod.imagePullSecrets" -}}
+{{- $names := include "taskpod.pullSecretNames" . -}}
+{{- if $names -}}
+imagePullSecrets:
+{{- range splitList "," $names }}
+  - name: {{ . }}
+{{- end }}
+{{- end -}}
+{{- end }}

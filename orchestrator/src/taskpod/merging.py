@@ -17,9 +17,12 @@ from taskpod.db.models import MergeState, Task
 from taskpod.git.base import CheckStatus, PullRequestState
 
 STAGE = "merge"  # task_events stage of merge progress lines
-# After the fix attempt pushed, wait this long before reading the checks: GitHub needs a moment to
-# compute mergeability and to register the check runs of the new head.
+# After a merge request, and after the fix attempt pushed, wait this long before merging: GitHub
+# needs a moment to compute mergeability and to register the check runs of a new head. Until a
+# check run is registered it is neither pending nor failed, so it would count as passed.
 SETTLE_SECONDS = 120
+HEAD_MOVED = ("The pull request's head moved since the merge was requested; review it and request the "
+              "merge again.")
 # States that need the base branch merged in; GitHub runs no PR checks while there are conflicts.
 NEEDS_FIX = ("dirty", "behind")
 MERGEABLE = ("clean", "unstable", "has_hooks")
@@ -42,6 +45,10 @@ def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None, checks_
         return Decision("fail", f"Pull request #{pr.number} was closed.")
     if pr.head != task.work_branch:
         return Decision("fail", f"Pull request #{pr.number} no longer uses the branch {task.work_branch}.")
+    if pr.base and pr.base != task.base_branch:  # "" when the Git host does not report it
+        return Decision("fail", f"Pull request #{pr.number} now targets {pr.base}, not {task.base_branch}.")
+    if not task.merge_head_sha or pr.head_sha != task.merge_head_sha:
+        return Decision("fail", HEAD_MOVED)
     if pr.mergeable_state == "draft":
         return Decision("fail", f"Pull request #{pr.number} is a draft.")
     if pr.mergeable_state in NEEDS_FIX:
@@ -75,6 +82,13 @@ def settling(task: Task, now: datetime) -> bool:
     """Right after the fix attempt pushed, GitHub may not have registered the new checks yet."""
     return (task.merge_state == MergeState.FIXED and task.finished_at is not None
             and now < task.finished_at + timedelta(seconds=SETTLE_SECONDS))
+
+
+def too_soon(task: Task, now: datetime) -> bool:
+    """Whether a merge must still wait: within SETTLE_SECONDS of the request or of the last push
+    Taskpod knows of (the end of the task's last attempt), CI may not have registered its checks."""
+    last = max((at for at in (task.merge_requested_at, task.finished_at) if at is not None), default=None)
+    return last is not None and now < last + timedelta(seconds=SETTLE_SECONDS)
 
 
 def gave_up(task: Task, now: datetime, wait_seconds: int) -> bool:

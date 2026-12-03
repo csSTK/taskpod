@@ -131,8 +131,7 @@ def error(status: int, code: str, message: str) -> JSONResponse:
 
 
 async def _user(request: Request, s, *, notice: bool = True, admin: bool = False) -> User:
-    uid = sessions.session_user_id(request)
-    user = await s.get(User, uid) if uid else None
+    user = await sessions.current_user(request, s)
     if user is None:
         raise ServiceError(401, "not_logged_in", "Log in first.")
     if not await sessions.csrf_ok(request):
@@ -158,7 +157,7 @@ async def local_login(request: Request, body: LoginBody):
         user = await local.authenticate(s, body.username, body.password)
         if user is None:
             return error(401, "bad_credentials", "Wrong user name or password.")
-        sessions.login(request, user.id)
+        sessions.login(request, user)
         return {"user": service.me(user, request.app.state.settings), "csrf_token": sessions.csrf_token(request)}
 
 
@@ -166,7 +165,8 @@ async def local_login(request: Request, body: LoginBody):
 async def logout(request: Request):
     if not await sessions.csrf_ok(request):
         return error(403, "csrf", "Missing or wrong CSRF token.")
-    sessions.logout(request)
+    async with _db(request) as s, s.begin():
+        await sessions.logout(request, s)
     return {"ok": True}
 
 
@@ -379,7 +379,9 @@ async def task_events(request: Request, task_id: str, after: int = 0):
         task = await service.get_task(s, user, task_id)
     tid: uuid.UUID = task.id
     header = request.headers.get("last-event-id", "")
-    last_id = int(header) if header.isdigit() else max(after, 0)
+    # isascii: "²".isdigit() is True but int() rejects it; the length bound keeps int() cheap.
+    last_id = int(header) if header.isascii() and header.isdigit() and len(header) <= 18 \
+        else min(max(after, 0), 2**63 - 1)
     return StreamingResponse(_event_stream(request, tid, last_id), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 

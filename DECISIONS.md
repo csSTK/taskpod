@@ -297,9 +297,9 @@ function, and their PRs conflicted. A task can now wait for another one (BUILD_S
   60 s and only while some task waits for a merge, once per PR. Polling, since the cluster has no
   inbound webhooks. A PR closed without merging is not detected: the task keeps waiting and the
   user starts or cancels it.
-- **A failed or cancelled dependency** leaves the task `waiting` and the task page says it will
-  not start by itself. If the dependency is run again and opens a PR, the task is released after
-  all.
+- **A failed or cancelled dependency** cancels the waiting task with an explanation (changed from
+  "leaves it waiting", which left tasks stuck forever with no event). Run the dependency again,
+  then run the task again.
 - **Cycles** can only arise when a dependency is set on an existing task
   (`POST /api/tasks/{id}/start-after`); the chain from the chosen task is walked and a cycle is
   rejected with 422 `dependency_cycle`. A new task cannot be part of a cycle.
@@ -685,7 +685,7 @@ available.
   together; §9 allows one replica in v1. `taskpod worker` still runs only the loop.
 - **Model auth: subscription and `api_key`** (decided with the project owner). In `api_key`
   mode, users save an Anthropic API key (`sk-ant-api…`) instead of a setup token
-  (`sk-ant-oat…`), and the pod gets `ANTHROPIC_API_KEY` instead of `CLAUDE_CODE_OAUTH_TOKEN`.
+  (`sk-ant-oat…`), and the runner hands the claude process `ANTHROPIC_API_KEY` instead of `CLAUDE_CODE_OAUTH_TOKEN` (since the security fixes: read from the mounted file `/secrets/claude/token` and passed through a file descriptor, not an env var of the pod).
   The entrypoint refuses to run with both set or with the wrong one. API keys have no
   `token_expires_at`; setup tokens get 365 days. An invalid key ends in `token_rejected`, which
   the e2e test checks with the real CLI. `bedrock` and `vertex` still fail at startup with "not
@@ -937,3 +937,19 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   sandbox namespace enforces the `restricted` Pod Security Standard already.
 - `tests/e2e/kind-up.sh` builds both images, loads them into kind, generates the master key
   and Postgres password once (kept across re-runs), and seeds one user.
+
+## Security fixes (2026-12-03)
+
+- **Merges are pinned to the approved head.** `request_merge` stores `merge_head_sha`; the merge
+  fails with "head moved, request again" if the PR's head or base changed, and passes the SHA to
+  GitHub. Only Taskpod's own fix attempt may move the pin (to its own commit). Every merge waits
+  120 s after the request or the last push so GitHub can register new checks.
+- **Generated secrets are kept** (`helm.sh/resource-policy: keep`) and `secrets.existingSecret`
+  can replace them, so GitOps / `helm template` installs don't regenerate the master key.
+- **Ingress without TLS fails** unless `ingress.externalTls` or `ingress.allowInsecure` is set.
+- **System NetworkPolicies:** Postgres accepts only the orchestrator; the orchestrator only port 8080.
+- **Claude CLI** is installed as a checksum-verified binary of a pinned version instead of
+  `curl install.sh | bash`.
+- **Not done:** keeping the Claude credential out of the sandbox entirely (it needs a proxy that
+  terminates TLS and adds the header) and narrowing the orchestrator's Secrets rights (it needs
+  user token Secrets in their own namespace).
