@@ -52,9 +52,11 @@ spec:
             - name: TASKPOD_OIDC_CLIENT_SECRET
               valueFrom: {secretKeyRef: {name: {{ .Values.auth.oidc.clientSecretRef }}, key: client-secret}}
             {{- end }}
+            {{- if .Values.git.githubApp.appId }}
             - name: TASKPOD_GITHUB_APP_PRIVATE_KEY
               valueFrom: {secretKeyRef: {name: {{ .Values.git.githubApp.privateKeySecretRef }}, key: private-key}}
             - {name: TASKPOD_GITHUB_APP_ID, value: {{ .Values.git.githubApp.appId | quote }}}
+            {{- end }}
             - {name: TASKPOD_AUTH_MODE, value: {{ .Values.auth.mode | quote }}}
             {{- if and (eq .Values.auth.mode "oidc") (not .Values.ingress.host) }}
             {{- fail "auth.mode oidc needs ingress.host: the OIDC redirect URI is built only from the public URL" }}

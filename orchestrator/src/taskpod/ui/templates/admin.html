@@ -53,10 +53,36 @@
   <h2>All tasks</h2>
   {% include "_task_table.html" %}
 </section>
+{% set ga = github_app %}
+<section class="card" id="github-app">
+  <h2>GitHub App</h2>
+  {% if request.query_params.get("app_created") %}<p class="notice">The GitHub App was created. Now install it on the repositories Taskpod may work on (step 1 under <a href="#add-repository">Add a repository</a>).</p>{% endif %}
+  {% if app_error %}<p class="error">{{ app_error }}</p>{% endif %}
+  {% if ga.configured %}
+    {% if ga.stored and ga.stored.source == "database" %}
+    <p><a href="{{ ga.stored.html_url }}">{{ ga.stored.slug }}</a> (App ID {{ ga.stored.app_id }}{% if ga.stored.owner %}, owned by {{ ga.stored.owner }}{% endif %}), created on this page. Its private key is stored encrypted in the database.
+      <a href="{{ ga.stored.html_url }}/installations/new">Install it on more repositories</a>.</p>
+    {% else %}
+    <p>{% if repositories.app %}<a href="{{ repositories.app.html_url }}">{{ repositories.app.slug }}</a> (App ID {{ repositories.app.id }}){% else %}App ID {{ ga.stored.app_id if ga.stored else "?" }}{% endif %}, from the Helm values (<code>git.githubApp</code>).</p>
+    {% endif %}
+  {% else %}
+  <p>Taskpod needs a GitHub App to clone repositories, push <code>claude/**</code> branches and open pull requests. Each Taskpod installation uses its own App: create it here in two clicks. GitHub then gives Taskpod the App's key directly.</p>
+  <form method="post" action="/admin/github-app" class="grid">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Owner <input name="owner" placeholder="your personal account" autocomplete="off">
+      <small class="muted">An organization name, or leave it empty for your own account.</small></label>
+    <label>Name <input name="name" placeholder="{{ ga.default_name }}" maxlength="34">
+      <small class="muted">Must be unique on GitHub.</small></label>
+    <label class="check wide"><input type="checkbox" name="workflows"> Let tasks change <code>.github/workflows</code> (Workflows: write)</label>
+    <p class="muted small wide">Leave this off unless tasks need it: a sandbox could then push a workflow to a <code>claude/**</code> branch, and that workflow runs with the repository's Actions secrets. You can add the permission on GitHub later.</p>
+    <div class="wide"><button type="submit">Create GitHub App</button></div>
+  </form>
+  {% endif %}
+</section>
 {% set r = repositories %}
 <section class="card" id="repositories">
   <h2>Repositories</h2>
-  {% if r.error %}<p class="error">{{ r.error }}</p>{% endif %}
+  {% if not ga.configured %}<p class="muted">Create the GitHub App above first.</p>{% elif r.error %}<p class="error">{{ r.error }}</p>{% endif %}
   {% if r.rows %}
   <div class="table-scroll">
   <table>

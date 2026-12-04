@@ -205,9 +205,9 @@ class Cluster:
         from taskpod import preflight
         return await asyncio.to_thread(preflight.read_report, self.system_ns)
 
-    async def run_preflight(self) -> dict:
+    async def run_preflight(self, *, git=None, settings=None) -> dict:
         from taskpod import preflight
-        report = await preflight.run_async("full")
+        report = await preflight.run_async("full", git=git, settings=settings)
         await asyncio.to_thread(preflight.write_report, report, self.system_ns)
         return report
 

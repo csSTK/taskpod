@@ -254,6 +254,12 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
         env = os.environ if env is None else env
 
+        # Optional: without them an admin creates the App on the admin page (git/app_setup.py).
+        github_app_id = env.get("TASKPOD_GITHUB_APP_ID", "").strip()
+        github_app_key = env.get("TASKPOD_GITHUB_APP_PRIVATE_KEY", "")
+        if bool(github_app_id) != bool(github_app_key):
+            raise ConfigError("TASKPOD_GITHUB_APP_ID and TASKPOD_GITHUB_APP_PRIVATE_KEY go together: set both or neither")
+
         model_auth = env.get("TASKPOD_MODEL_AUTH", "subscription")
         if model_auth not in MODEL_AUTH_VALUES:
             raise ConfigError(
@@ -293,8 +299,8 @@ class Settings:
             database_url=_required(env, "TASKPOD_DATABASE_URL"),
             master_key=_required(env, "TASKPOD_MASTER_KEY"),
             git_host=env.get("TASKPOD_GIT_HOST", "github.com") or "github.com",
-            github_app_id=_required(env, "TASKPOD_GITHUB_APP_ID"),
-            github_app_private_key=_required(env, "TASKPOD_GITHUB_APP_PRIVATE_KEY"),
+            github_app_id=github_app_id,
+            github_app_private_key=github_app_key,
             allowed_repos=allowed_repos,
             runner_image=_required(env, "TASKPOD_RUNNER_IMAGE"),
             model_auth=model_auth,

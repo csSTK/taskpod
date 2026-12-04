@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,10 +20,13 @@ from taskpod.api.routes import screenshot_response
 from taskpod.auth import local, sessions
 from taskpod.db import repo
 from taskpod.db.models import MergeState, ScopeStatus, TaskStatus, User
+from taskpod.git import app_setup
+from taskpod.logs import audit
 from taskpod.notice import USAGE_NOTICE
 from taskpod.questions import answers_from_form, parse_questions
 from taskpod.service import ServiceError
 
+log = logging.getLogger("taskpod.ui")
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 templates.env.filters["draft"] = scope_mod.load_draft
@@ -564,7 +568,20 @@ async def _render_admin(request: Request, s, user: User, *, refresh: bool = Fals
                   task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                   usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
                   preflight=report, repositories=await request.app.state.repos.overview(report, refresh=refresh),
-                  git_host=request.app.state.settings.git_host, status=status, **extra)
+                  git_host=request.app.state.settings.git_host, github_app=_github_app(request),
+                  status=status, **extra)
+
+
+def _github_app(request: Request) -> dict:
+    git = request.app.state.git
+    configured = getattr(git, "configured", True)
+    return {"configured": configured, "stored": getattr(git, "stored", None),
+            "default_name": app_setup.default_name(_base_url(request))}
+
+
+def _base_url(request: Request) -> str:
+    """Where GitHub sends the admin's browser back to: TASKPOD_PUBLIC_URL, else this request's URL."""
+    return request.app.state.settings.public_url or str(request.base_url).rstrip("/")
 
 
 @router.get("/admin")
@@ -590,6 +607,50 @@ async def admin_create_user(request: Request):
                 user = await page_user(request, s2, admin=True)
                 return await _render_admin(request, s2, user, error=str(exc), status=422)
     return back("/admin")
+
+
+# GitHub App setup (git/app_setup.py): the admin page posts here, this page posts the manifest to
+# GitHub, and GitHub sends the browser back to the callback with a one-time code.
+
+@router.post("/admin/github-app")
+async def admin_github_app_start(request: Request):
+    form = await _form(request)
+    async with _db(request) as s:
+        user = await page_user(request, s, admin=True)
+        if getattr(request.app.state.git, "configured", True):
+            raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
+        base = _base_url(request)
+        try:
+            url = app_setup.create_url(request.app.state.settings.git_host, str(form.get("owner", "")),
+                                       app_setup.new_state(request.session))
+        except app_setup.SetupError as exc:
+            return await _render_admin(request, s, user, app_error=str(exc), status=422)
+        manifest = app_setup.manifest(base, str(form.get("name", "")), workflows=form.get("workflows") == "on")
+        return render(request, "github_app.html", user, create_url=url, manifest=manifest,
+                      manifest_json=app_setup.manifest_json(manifest), owner=str(form.get("owner", "")).strip())
+
+
+@router.get("/admin/github-app/callback")
+async def admin_github_app_callback(request: Request, code: str = "", state: str = ""):
+    async with _db(request) as s:
+        async with s.begin():
+            user = await page_user(request, s, admin=True)
+            if not app_setup.take_state(request.session, state):
+                raise ServiceError(400, "bad_state", "This link does not belong to a GitHub App you started "
+                                                     "creating here. Start again from the admin page.")
+            git = request.app.state.git
+            if getattr(git, "configured", True):
+                raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
+            try:
+                created = await app_setup.convert(request.app.state.settings.git_host, code,
+                                                  getattr(request.app.state, "github_http", None))
+            except app_setup.SetupError as exc:
+                raise ServiceError(502, "app_setup_failed", str(exc)) from None
+            await git.save(s, app_id=created["app_id"], slug=created["slug"], html_url=created["html_url"],
+                           owner=created["owner"], pem=created["pem"], user_id=user.id)
+        audit(log, "github_app_created", user_id=str(user.id), app_id=created["app_id"], slug=created["slug"])
+    request.app.state.repos.reset()
+    return back("/admin?app_created=1#github-app")
 
 
 @router.get("/admin/repositories/{owner}/{name}/{ruleset}.json")

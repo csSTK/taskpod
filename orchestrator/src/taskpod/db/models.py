@@ -245,3 +245,17 @@ class Release(Base):
     url: Mapped[str | None] = mapped_column(Text)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class GitHubAppRow(Base):
+    """The GitHub App created on the admin page (manifest flow). One row at most; Helm values win."""
+    __tablename__ = "github_app"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    app_id: Mapped[str] = mapped_column(Text)
+    slug: Mapped[str] = mapped_column(Text)
+    html_url: Mapped[str] = mapped_column(Text)
+    owner: Mapped[str] = mapped_column(Text)
+    private_key: Mapped[str] = mapped_column(Text)  # encrypted, see taskpod.git.app_setup
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -1,6 +1,6 @@
 # Taskpod chart values (BUILD_SPEC section 16). Install into the namespace that becomes the
 # system namespace, e.g.:  helm install taskpod ./chart/taskpod -n taskpod-system --create-namespace -f my-values.yaml
-# Required: git.githubApp.appId, git.githubApp.privateKeySecretRef, git.allowedRepos. Images default to ghcr.io/csstk at the chart appVersion.
+# Required: git.allowedRepos. Images default to ghcr.io/csstk at the chart appVersion.
 
 image:
   orchestrator: { repository: ghcr.io/csstk/taskpod-orchestrator, tag: "", pullPolicy: IfNotPresent }
@@ -44,6 +44,8 @@ git:
   provider: github
   host: github.com
   apiHost: ""            # default: api.github.com for github.com, otherwise the Git host
+  # Optional: leave both empty to create the App on the admin page (its key is then stored
+  # encrypted in Postgres). Set both to use an App you created yourself; these win.
   githubApp:
     appId: ""
     privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
