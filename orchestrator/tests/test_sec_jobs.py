@@ -142,6 +142,14 @@ def test_admin_resources_merge_over_the_defaults():
     assert next(v for v in pod["volumes"] if v["name"] == "work")["emptyDir"] == {"sizeLimit": "30Gi"}
 
 
+def test_runner_gets_the_disk_limit_for_its_guard():
+    def disk_env(pod):
+        return {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}.get("TASKPOD_DISK_LIMIT_BYTES")
+    assert disk_env(_pod(make_settings())) == str(10 * 2**30)
+    assert disk_env(_pod(make_settings(sandbox_resources={"limits": {"ephemeral-storage": "30G"}}))) == str(30 * 10**9)
+    assert disk_env(_pod(make_settings(sandbox_resources={"limits": {"ephemeral-storage": None}}))) is None
+
+
 def test_null_drops_a_default():
     res = jobs.resources_from(make_settings(sandbox_resources={"limits": {"cpu": None, "ephemeral-storage": None}}))
     assert res["limits"] == {"memory": "4Gi"}
