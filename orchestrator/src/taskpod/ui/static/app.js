@@ -13,9 +13,10 @@
   const attemptTitle = document.getElementById("attempt-title");
   const search = document.getElementById("log-search");
   const expandAll = document.getElementById("expand-all");
-  const TERMINAL = ["done", "failed", "cancelled"];
+  // "stopped": failed for a soft reason (the agent handed over, work saved), shown as a warning.
+  const TERMINAL = ["done", "failed", "stopped", "cancelled"];
   const STATUS_TEXT = { waiting: "Waiting for you to start it", queued: "Queued", starting: "Starting", running: "Running", pushing: "Opening PR",
-    needs_input: "Needs your answers", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+    needs_input: "Needs your answers", done: "Done", failed: "Failed", stopped: "Stopped, work saved", cancelled: "Cancelled" };
 
   let taskStatus = root.dataset.status;
   const attempts = [];
@@ -227,7 +228,7 @@
   }
 
   function stepKind(step) {
-    return { running: "running", done: "done", failed: "failed", cancelled: "cancelled",
+    return { running: "running", done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled",
              needs_input: "needs_input" }[step.status] || "queued";
   }
 
@@ -239,7 +240,7 @@
     // Steps of the attempt, then (latest attempt, still going) the steps still to come.
     const items = attempt.steps.map((s) => s.li);
     const pending = attempt === latest && !TERMINAL.includes(taskStatus) && taskStatus !== "needs_input";
-    const ended = attempt === latest && ["failed", "cancelled"].includes(taskStatus);
+    const ended = attempt === latest && ["failed", "stopped", "cancelled"].includes(taskStatus);
     if (pending || ended) {
       const seen = new Set(attempt.steps.map((s) => s.id));
       planned.filter((p) => !seen.has(p.id)).forEach((p) => {
@@ -285,7 +286,7 @@
       b.type = "button";
       b.className = "attempt";
       if (a === active) b.setAttribute("aria-current", "true");
-      const kind = { running: "running", done: "done", failed: "failed", cancelled: "cancelled",
+      const kind = { running: "running", done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled",
                      needs_input: "needs_input" }[a.status] || "running";
       const label = document.createElement("span");
       label.textContent = "Attempt " + a.n;
@@ -331,7 +332,7 @@
     badge.className = "s-text s-" + status;
     const head = document.getElementById("task-icon");
     if (head) {
-      const kind = { done: "done", failed: "failed", cancelled: "cancelled", needs_input: "needs_input",
+      const kind = { done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled", needs_input: "needs_input",
                      queued: "queued", waiting: "queued" }[status] || "running";
       const svg = icon(kind);
       svg.setAttribute("width", "26");
@@ -359,8 +360,8 @@
       window.location.reload();
       return;
     }
-    taskStatus = t.status;
-    updateHeader(t.status);
+    taskStatus = t.display_status || t.status;
+    updateHeader(taskStatus);
     schedule();
   });
   source.addEventListener("end", () => {

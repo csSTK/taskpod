@@ -19,7 +19,7 @@ from sqlalchemy.orm import defer
 from taskpod import attachments, branches, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import (MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus,
+from taskpod.db.models import (FailureReason, MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus,
                                User)
 from taskpod.git.base import GitHostError, pr_number, valid_ref_name
 from taskpod.logs import audit
@@ -109,6 +109,14 @@ def me(user: User, settings: Settings) -> dict:
     }
 
 
+def display_status(task: Task) -> str:
+    """The status the UI shows: a failed task that ended for a soft reason (the agent stopped on
+    purpose and handed over) shows as `stopped`, a warning instead of a failure."""
+    if task.status == TaskStatus.FAILED and task.failure_reason in FailureReason.SOFT:
+        return "stopped"
+    return task.status
+
+
 def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None = None) -> dict:
     data = {
         "id": str(task.id),
@@ -120,6 +128,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "work_branch": task.work_branch,
         "pipeline": task.pipeline,
         "status": task.status,
+        "display_status": display_status(task),
         "failure_reason": task.failure_reason,
         "failure_detail": task.failure_detail,
         "isolation": task.isolation,

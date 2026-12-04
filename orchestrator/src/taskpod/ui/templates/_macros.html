@@ -1,11 +1,12 @@
 {# Status icons shared by the task list, the run page and app.js (via <template> copies). #}
 {% macro icon(kind, size=18) -%}
 {%- set label = {"done": "Done", "failed": "Failed", "running": "Running", "queued": "Waiting",
-                 "needs_input": "Needs your answers", "cancelled": "Cancelled", "skipped": "Not run"}.get(kind, kind) -%}
+                 "needs_input": "Needs your answers", "cancelled": "Cancelled", "skipped": "Not run",
+                 "stopped": "Stopped"}.get(kind, kind) -%}
 <svg class="icon icon-{{ kind }}" width="{{ size }}" height="{{ size }}" viewBox="0 0 24 24" fill="none" role="img" aria-label="{{ label }}">
 {%- if kind == "done" -%}
 <circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M7.5 12.5l3 3 6-6.5" stroke="var(--on-status)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-{%- elif kind == "failed" -%}
+{%- elif kind in ("failed", "stopped") -%}
 <circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7" stroke="var(--on-status)" stroke-width="2.2" stroke-linecap="round"/>
 {%- elif kind == "running" -%}
 <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path class="spin" d="M12 3a9 9 0 0 1 9 9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
@@ -21,15 +22,16 @@
 
 {# Task status -> icon kind. #}
 {% macro task_icon(status, size=20) -%}
-{{ icon({"done": "done", "failed": "failed", "cancelled": "cancelled", "needs_input": "needs_input",
+{{ icon({"done": "done", "failed": "failed", "stopped": "stopped", "cancelled": "cancelled", "needs_input": "needs_input",
          "queued": "queued", "waiting": "queued"}.get(status, "running"), size) }}
 {%- endmacro %}
 
 {# Status line of a task: STATUS_TEXT, or the plan limit pause (BUILD_SPEC 9). #}
 {% macro status_text(t) -%}
 {%- if t.status == "waiting" and t.resume_at -%}Paused: plan limit, resumes at {{ t.resume_at|resume_time }}
-{%- else -%}{{ STATUS_TEXT.get(t.status, t.status) }}{%- endif -%}
+{%- else -%}{%- set st = t|display_status -%}{{ STATUS_TEXT.get(st, st) }}{%- endif -%}
 {%- endmacro %}
 
 {% set STATUS_TEXT = {"waiting": "Waiting for you to start it", "queued": "Queued", "starting": "Starting", "running": "Running", "pushing": "Opening PR",
-                      "needs_input": "Needs your answers", "done": "Done", "failed": "Failed", "cancelled": "Cancelled"} %}
+                      "needs_input": "Needs your answers", "done": "Done", "failed": "Failed",
+                      "stopped": "Stopped, work saved", "cancelled": "Cancelled"} %}

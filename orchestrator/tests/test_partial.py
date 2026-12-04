@@ -238,3 +238,46 @@ async def test_api_rerun_fresh(web, cluster, git):
     assert again["work_branch"] == task["work_branch"] + "-r2" and again["partial_branch"] is None
     page = (await c.get(f"/tasks/{task['id']}")).text
     assert "Start fresh" not in page
+
+
+async def test_agent_stopped_on_purpose_shows_as_a_warning(web, cluster, git):
+    """A wavework run whose agent stopped before finishing (result `stopped`) fails softly: the
+    task stays `failed` so Continue works, but the UI shows a yellow "Stopped" instead of red."""
+    client, app, settings = web
+    c = await client("partial-c", token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    url, branch = f"/api/tasks/{task['id']}", task["work_branch"]
+    await worker.tick()
+    name = next(iter(cluster.jobs))
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({"result": "stopped", "commit": "wip1", "partial_branch": branch,
+                                        "summary": "next-task stopped before pushing. A must-fix is left."}),
+                      exit_code=1)
+    await worker.tick()
+    data = (await c.get(url)).json()
+    assert (data["status"], data["failure_reason"], data["display_status"]) == ("failed", "stopped", "stopped")
+    assert data["partial_branch"] == branch
+
+    page = (await c.get(f"/tasks/{task['id']}")).text
+    assert 'class="task-icon s-stopped"' in page and 'aria-label="Stopped"' in page
+    assert 'id="stopped-note"' in page and "error-card" not in page
+    assert "Stopped, work saved" in page and ">Continue</button>" in page
+    listing = (await c.get("/")).text
+    assert 's-stopped' in listing and "<code>stopped</code>" not in listing
+
+
+async def test_other_failures_stay_red(web, cluster, git):
+    client, app, settings = web
+    c = await client("partial-d", token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    await worker.tick()
+    name = next(iter(cluster.jobs))
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({"result": "max_turns", "summary": "limit"}), exit_code=1)
+    await worker.tick()
+    data = (await c.get(f"/api/tasks/{task['id']}")).json()
+    assert data["display_status"] == "failed"
+    page = (await c.get(f"/tasks/{task['id']}")).text
+    assert 'class="task-icon s-failed"' in page and 'id="stopped-note"' not in page

@@ -45,6 +45,7 @@ templates.env.filters["cost"] = usage.format_cost
 templates.env.globals["TRIGGERS"] = usage.TRIGGERS
 templates.env.globals["limits"] = attachments  # screenshot limits for _shots_input.html
 templates.env.globals["END_REASONS"] = usage.END_REASONS
+templates.env.filters["display_status"] = service.display_status
 templates.env.filters["wave_duration"] = wavework.duration
 templates.env.filters["wave_headline"] = wavework.headline
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "

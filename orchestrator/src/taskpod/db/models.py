@@ -45,7 +45,11 @@ class FailureReason:
     POD_ERROR = "pod_error"
     PIPELINE_NOT_INSTALLED = "pipeline_not_installed"
     MERGE_CONFLICTS = "merge_conflicts"
+    STOPPED = "stopped"  # the agent ended the run on purpose and handed over; work is saved
     INTERNAL = "internal"
+
+    # Not an error of the run: the task page shows these as a warning (yellow), not a failure.
+    SOFT = (STOPPED,)
 
 
 class MergeState:
