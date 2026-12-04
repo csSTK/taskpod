@@ -1,7 +1,7 @@
 # Taskpod runner image (BUILD_SPEC 10.1).
 # Contract for custom images: provide `git`, `claude` and `/entrypoint.sh` behaving like this one.
 # Base pinned by digest (multi-arch index); Renovate updates tag and digest.
-FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 # Claude Code native build, pinned by version and SHA-256 per architecture. The checksums are in
 # https://downloads.claude.ai/claude-code-releases/<version>/manifest.json (platforms.linux-x64 and
