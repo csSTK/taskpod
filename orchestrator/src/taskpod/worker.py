@@ -43,6 +43,7 @@ RESULT_FAILURES = {
     "push_failed": FailureReason.PUSH_FAILED,
     "pipeline_not_installed": FailureReason.PIPELINE_NOT_INSTALLED,
     "merge_conflicts": FailureReason.MERGE_CONFLICTS,
+    "stopped": FailureReason.STOPPED,
 }
 IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 QUESTIONS_MARKER = "TASKPOD_QUESTIONS "

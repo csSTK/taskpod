@@ -49,6 +49,7 @@ END_REASONS = {
     "push_failed": "Push failed",
     "pipeline_not_installed": "Pipeline not installed",
     "merge_conflicts": "Conflicts left",
+    "stopped": "Stopped by the agent",
     "error": "Runner error",
     "pod_error": "Pod ended without a result",
     "cancelled": "Cancelled",

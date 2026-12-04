@@ -6,7 +6,7 @@
   <div class="run-head-inner">
     <nav aria-label="Breadcrumb" class="crumbs"><a href="/">Tasks</a> / {{ task.repo }}</nav>
     <div class="run-title">
-      <span class="task-icon s-{{ task.status }}" id="task-icon">{{ m.task_icon(task.status, 26) }}</span>
+      <span class="task-icon s-{{ task|display_status }}" id="task-icon">{{ m.task_icon(task|display_status, 26) }}</span>
       <h1>{% if task.ticket_key %}{{ task.ticket_key }}: {% endif %}{{ task.title }}</h1>
       {% if startable %}
       <form method="post" action="/tasks/{{ task.id }}/start">
@@ -35,7 +35,7 @@
       {% endif %}
     </div>
     <p class="run-facts">
-      <span><strong class="s-text s-{{ task.status }}" id="task-status" data-status="{{ task.status }}">{% if task.status == "waiting" and task.depends_pending %}Waiting for another task{% else %}{{ m.status_text(task) }}{% endif %}</strong>{% if task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
+      <span><strong class="s-text s-{{ task|display_status }}" id="task-status" data-status="{{ task|display_status }}">{% if task.status == "waiting" and task.depends_pending %}Waiting for another task{% else %}{{ m.status_text(task) }}{% endif %}</strong>{% if task.failure_reason and task.failure_reason != "stopped" %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
       <span>{{ task.base_branch }} → <code>{{ task.work_branch }}</code></span>
       <span>{{ task.pipeline }} pipeline</span>
       <span>{{ task.isolation or "not started" }}{% if task.isolation %} sandbox{% endif %}</span>
@@ -45,7 +45,8 @@
 </div>
 <main class="run">
   {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
-  {% if task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
+  {% if task.failure_reason == "stopped" %}<p class="card warn-card" id="stopped-note">The agent stopped on purpose before finishing and saved its work on <code>{{ task.work_branch }}</code>. Read why in the summary below, then continue the task.</p>
+  {% elif task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
   {% if partial_work %}<p class="card" id="partial-work">The unfinished work of this run is saved on
     <a href="{{ partial_work.tree }}"><code>{{ partial_work.branch }}</code></a>
     (<a href="{{ partial_work.compare }}">compare with {{ task.base_branch }}</a>). No pull request was opened.
@@ -189,7 +190,7 @@
     </aside>
     <section class="steps-card" aria-labelledby="steps-title" id="steps"
              data-task="{{ task.id }}" data-live="{{ 'yes' if live else 'no' }}" data-pipeline="{{ task.pipeline }}"
-             data-status="{{ task.status }}" data-steps='{{ steps|tojson }}'>
+             data-status="{{ task|display_status }}" data-steps='{{ steps|tojson }}'>
       <div class="steps-head">
         <h2 id="steps-title"><span id="attempt-title">{{ task.pipeline }} · attempt {{ task.attempt }}</span></h2>
         <label class="search"><span class="sr-only">Search logs</span><input type="search" id="log-search" placeholder="Search logs"></label>
@@ -216,7 +217,7 @@
     <pre class="summary">{{ revision }}</pre>{% endif %}
   </details>
 </main>
-{% for kind in ("done", "failed", "running", "queued", "needs_input", "cancelled", "skipped") %}
+{% for kind in ("done", "failed", "stopped", "running", "queued", "needs_input", "cancelled", "skipped") %}
 <template id="icon-{{ kind }}">{{ m.icon(kind, 18) }}</template>
 {% endfor %}
 {% endblock %}

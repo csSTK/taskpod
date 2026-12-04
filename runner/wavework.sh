@@ -278,7 +278,7 @@ answer instead of an option."
     [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
     for unit in $PREP_BEADS; do
       [ "$(bead_status "$unit")" = "closed" ] \
-        || fail_with_partial error "next-task-beads stopped before finishing ${unit}, which ${epic} depends on. ${SUMMARY}"
+        || fail_with_partial stopped "next-task-beads stopped before finishing ${unit}, which ${epic} depends on. ${SUMMARY}"
     done
     summaries="**${PREP_BEADS}** (blockers of ${epic})"$'\n'"${SUMMARY}"$'\n\n'
     sessions=$((sessions + 1))
@@ -302,7 +302,7 @@ answer instead of an option."
     classify "$WORKDIR/next-task-${unit}.jsonl"
     [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
     if [ "$unit" != "$epic" ] && [ "$(bead_status "$unit")" != "closed" ]; then
-      fail_with_partial error "next-task stopped before finishing ${unit}, a sub-epic of ${epic}. ${SUMMARY}"
+      fail_with_partial stopped "next-task stopped before finishing ${unit}, a sub-epic of ${epic}. ${SUMMARY}"
     fi
     summaries+="**${unit}**"$'\n'"${SUMMARY}"$'\n\n'
     sessions=$((sessions + 1))
@@ -317,7 +317,7 @@ answer instead of an option."
     if [ "$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .status' 2>/dev/null)" = "closed" ]; then
       finish no_changes "" "$SUMMARY"
     else
-      fail_with_partial error "next-task stopped before pushing. ${SUMMARY}"
+      fail_with_partial stopped "next-task stopped before pushing. ${SUMMARY}"
     fi
   fi
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then

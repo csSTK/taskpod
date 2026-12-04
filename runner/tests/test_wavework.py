@@ -250,7 +250,7 @@ def test_parent_with_own_tasks_runs_after_its_sub_epics(sandbox):
 def test_stopped_sub_epic_keeps_the_earlier_work(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="nested", nt="stop-sub")
-    assert result["result"] == "error", proc.stdout
+    assert result["result"] == "stopped", proc.stdout
     assert "next-task stopped before finishing e2e-x1.2, a sub-epic of e2e-x1" in result["summary"]
     assert prompts(sandbox) == ["/next-task e2e-x1.2"]
     assert "bd dolt push" not in bd_calls(sandbox)
@@ -272,7 +272,7 @@ def test_open_blockers_outside_the_epic_run_first(sandbox):
 def test_unfinished_blockers_stop_before_the_epic(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox, t2t="blocked", extra_env={"FAKE_NTB": "stopped"})
-    assert result["result"] == "error", proc.stdout
+    assert result["result"] == "stopped", proc.stdout
     assert "stopped before finishing e2e-zz.4, which e2e-x1 depends on" in result["summary"]
     assert prompts(sandbox) == ["/next-task-beads e2e-zz.4 e2e-zz.3"]
 
@@ -396,10 +396,11 @@ def test_closed_epic_without_commits_is_no_changes(sandbox):
 
 
 @needs_image
-def test_stopped_next_task_is_error(sandbox):
+def test_stopped_next_task_is_stopped(sandbox):
+    """next-task ended on its own without finishing the epic: not an error, the agent handed over."""
     install_wavework(sandbox)
     _, result = run(sandbox, nt="stopped")
-    assert result["result"] == "error"
+    assert result["result"] == "stopped"
     assert "child e2e-x1.1 is blocked" in result["summary"]
     assert remote_branches(sandbox) == ["main"]
 
