@@ -172,6 +172,7 @@ push_failed_summary() {
   local summary="git push of ${TASKPOD_WORK_BRANCH} failed" why
   why="$(sed -n 's/^.*\[remote rejected\][^(]*(\(.*\))$/\1/p' "$PUSH_LOG" 2>/dev/null | tail -n 1)"
   [ -z "$why" ] || summary="${summary}: ${why}"
+  # shellcheck disable=SC2016  # literal backticks from GitHub's message
   if grep -q 'without `workflows` permission' "$PUSH_LOG" 2>/dev/null; then
     summary="${summary}. The work changes .github/workflows: give the GitHub App the Workflows: read \
 and write permission and accept it in the App's installation, then continue the task."
