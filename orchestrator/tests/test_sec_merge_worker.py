@@ -21,10 +21,13 @@ from taskpod.k8s.jobs import CONTAINER
 from taskpod.k8s.watch import LogLine, PodState, pod_state_from
 from taskpod.worker import Worker
 from test_m4 import _age
-from test_merge_release import settle, web  # noqa: F401  (web is a fixture)
+import test_merge_release
+from test_merge_release import settle
 from test_revise import done_task
 from test_web import csrf
 from test_worker import load, submit
+
+web = test_merge_release.web  # the shared app fixture
 
 NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
 
@@ -40,7 +43,7 @@ def moved_head(git, sha):
 
 # 1. The merge is pinned to the head it was requested for
 
-async def test_a_head_pushed_after_the_request_is_not_merged(web, cluster, git):  # noqa: F811
+async def test_a_head_pushed_after_the_request_is_not_merged(web, cluster, git):
     client, app, settings = web
     admin = await client("sec-m1", admin=True, token=True)
     worker = Worker(settings, app.state.sessions, cluster, git)
@@ -64,7 +67,7 @@ async def test_a_head_pushed_after_the_request_is_not_merged(web, cluster, git):
     assert git.merges == [(number, "f" * 40)]
 
 
-async def test_the_fix_attempt_pins_its_own_commit_only(web, cluster, git):  # noqa: F811
+async def test_the_fix_attempt_pins_its_own_commit_only(web, cluster, git):
     client, app, settings = web
     admin = await client("sec-m2", admin=True, token=True)
     worker = Worker(settings, app.state.sessions, cluster, git)
@@ -127,7 +130,7 @@ def test_too_soon_after_the_request_or_the_last_push():
 
 # 8. The allowed repositories are checked again before merging
 
-async def test_merge_stops_when_the_repository_is_no_longer_allowed(web, cluster, git):  # noqa: F811
+async def test_merge_stops_when_the_repository_is_no_longer_allowed(web, cluster, git):
     client, app, settings = web
     admin = await client("sec-m3", admin=True, token=True)
     worker = Worker(settings, app.state.sessions, cluster, git)
