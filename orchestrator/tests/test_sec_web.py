@@ -14,7 +14,10 @@ from taskpod import cli, main
 from taskpod.auth import local, sessions
 from taskpod.db.models import Task
 from taskpod.service import ServiceError
-from test_web import TASK, app_for, csrf, login, make_user, oidc_app, web  # noqa: F401
+import test_web
+from test_web import TASK, csrf, login, oidc_app
+
+web = test_web.web  # the shared app fixture
 
 BIG = main.MAX_BODY + 1
 
