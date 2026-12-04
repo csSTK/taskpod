@@ -185,6 +185,8 @@ class FakeGit:
         # The claude/** ruleset check: repo -> PushRules (default: a correct ruleset)
         self.push_rule_sets: dict[str, PushRules] = {}
         self.installed: list[str] = []
+        self.installed_lookups = 0
+        self.installed_down = False
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"
@@ -305,4 +307,14 @@ class FakeGit:
             other_branch_rules=frozenset({"creation", "update", "deletion"}))
 
     async def installed_repos(self) -> list[str]:
+        from taskpod.git.base import GitHostError
+
+        self.installed_lookups += 1
+        if self.installed_down:
+            raise GitHostError("GET /app/installations: ConnectError")
         return list(self.installed)
+
+    async def app_info(self):
+        from taskpod.git.base import AppInfo
+
+        return AppInfo(id="4242", slug="taskpod-test", html_url="https://github.com/apps/taskpod-test")

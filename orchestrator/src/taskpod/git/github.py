@@ -15,8 +15,8 @@ from urllib.parse import quote
 import httpx
 import jwt
 
-from taskpod.git.base import (REVISION_MARKER, CheckStatus, Comparison, Feedback, GitHostError, MergeRefused,
-                              PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
+from taskpod.git.base import (REVISION_MARKER, AppInfo, CheckStatus, Comparison, Feedback, GitHostError,
+                              MergeRefused, PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
 
 # Only feedback from people with write access to the repository reaches the agent: on a public
 # repository anyone can comment, and the run uses the submitter's Claude seat and push token.
@@ -389,6 +389,14 @@ class GitHubApp:
             other_branch_rules=await self._rule_types(repo, RULES_PROBE_BRANCH, token),
             work_branch_rules=await self._rule_types(repo, RULES_PROBE_WORK_BRANCH, token),
         )
+
+    async def app_info(self) -> AppInfo:
+        resp = await self._request("GET", "/app", self._app_jwt())
+        if resp.status_code != 200:
+            raise GitHostError(f"could not read the GitHub App (HTTP {resp.status_code}) {_message(resp)}".strip())
+        data = resp.json()
+        return AppInfo(id=str(data.get("id") or self._app_id), slug=str(data.get("slug") or ""),
+                       html_url=str(data.get("html_url") or ""))
 
     async def installed_repos(self) -> list[str]:
         app_jwt = self._app_jwt()

@@ -20,6 +20,7 @@ from taskpod.api.routes import router as api_router
 from taskpod.auth import local, sessions
 from taskpod.config import Settings
 from taskpod.k8s.runtime import RuntimeClassMissing, select_isolation
+from taskpod.repos import RepoCatalog
 from taskpod.service import ServiceError
 from taskpod.ui import routes as ui
 
@@ -151,6 +152,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.sessions = sessionmaker
     app.state.cluster = cluster
     app.state.git = git
+    app.state.repos = RepoCatalog(settings, git)
     app.state.isolation_mode = lambda: state["isolation"]
     app.state.egress_warning = lambda: " ".join(w for w in (
         _egress_warning(state["preflight"]), preflight.branch_rules_warning(state["preflight"])) if w) or None

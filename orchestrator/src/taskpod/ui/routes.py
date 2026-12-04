@@ -7,11 +7,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from starlette.datastructures import UploadFile
 
 from taskpod import attachments, partial, releases, revise, usage, wavework
+from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.api.routes import screenshot_response
@@ -186,7 +187,7 @@ async def tasks_page(request: Request, status: str = "all"):
         tasks, filters = _filtered(await service.visible_tasks(s, user), status)
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
                       task_usage=await usage.list_figures(s, [t.id for t in tasks]),
-                      repos=request.app.state.settings.allowed_repos,
+                      repos=await request.app.state.repos.available(),
                       candidates=await service.dependency_candidates(s, user))
 
 
@@ -211,7 +212,7 @@ async def tasks_submit(request: Request):
                 tasks, filters = _filtered(await service.visible_tasks(s2, user), "all")
                 return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter="all",
                               error=exc.message, form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
-                              repos=request.app.state.settings.allowed_repos, status=exc.status,
+                              repos=await request.app.state.repos.available(), status=exc.status,
                               candidates=await service.dependency_candidates(s2, user))
 
 
@@ -374,7 +375,7 @@ async def scopes_page(request: Request):
     async with _db(request) as s:
         user = await page_user(request, s)
         return render(request, "scopes.html", user, scopes=await service.list_scopes(s, user),
-                      repos=request.app.state.settings.allowed_repos)
+                      repos=await request.app.state.repos.available())
 
 
 @router.post("/scope")
@@ -395,7 +396,7 @@ async def scope_create(request: Request):
             async with _db(request) as s2:
                 user = await page_user(request, s2)
                 return render(request, "scopes.html", user, scopes=await service.list_scopes(s2, user),
-                              repos=request.app.state.settings.allowed_repos, error=exc.message,
+                              repos=await request.app.state.repos.available(), error=exc.message,
                               form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
                               status=exc.status)
 
@@ -555,15 +556,22 @@ async def releases_create(request: Request):
 
 # Admin
 
+async def _render_admin(request: Request, s, user: User, *, refresh: bool = False, status: int = 200,
+                        **extra) -> HTMLResponse:
+    tasks = await service.visible_tasks(s, user, all_users=True)
+    report = await request.app.state.preflight_report()
+    return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
+                  task_usage=await usage.list_figures(s, [t.id for t in tasks]),
+                  usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
+                  preflight=report, repositories=await request.app.state.repos.overview(report, refresh=refresh),
+                  git_host=request.app.state.settings.git_host, status=status, **extra)
+
+
 @router.get("/admin")
-async def admin_page(request: Request):
+async def admin_page(request: Request, refresh: bool = False):
     async with _db(request) as s:
         user = await page_user(request, s, admin=True)
-        tasks = await service.visible_tasks(s, user, all_users=True)
-        return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
-                      task_usage=await usage.list_figures(s, [t.id for t in tasks]),
-                      usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
-                      preflight=await request.app.state.preflight_report())
+        return await _render_admin(request, s, user, refresh=refresh)
 
 
 @router.post("/admin/users")
@@ -580,12 +588,25 @@ async def admin_create_user(request: Request):
         except local.AccountError as exc:
             async with _db(request) as s2:
                 user = await page_user(request, s2, admin=True)
-                tasks = await service.visible_tasks(s2, user, all_users=True)
-                return render(request, "admin.html", user, users=await service.list_users(s2), tasks=tasks,
-                              task_usage=await usage.list_figures(s2, [t.id for t in tasks]),
-                              usage_summary=await usage.summary(s2, repo.now(), request.app.state.settings),
-                              preflight=await request.app.state.preflight_report(), error=str(exc), status=422)
+                return await _render_admin(request, s2, user, error=str(exc), status=422)
     return back("/admin")
+
+
+@router.get("/admin/repositories/{owner}/{name}/{ruleset}.json")
+async def admin_ruleset(request: Request, owner: str, name: str, ruleset: str):
+    """A ruleset to import on GitHub (Settings > Rules > Rulesets > New ruleset > Import a ruleset)."""
+    async with _db(request) as s:
+        await page_user(request, s, admin=True)
+    repo_name = f"{owner}/{name}"
+    settings = request.app.state.settings
+    app = await request.app.state.repos.app_info()
+    if not settings.repo_allowed(repo_name) or app is None:
+        raise ServiceError(404, "not_found", "No such repository, or the GitHub App could not be read.")
+    found = repos_mod.rulesets(settings, repo_name, app.id).get(ruleset)
+    if found is None:
+        raise ServiceError(404, "not_found", "No such ruleset for this repository.")
+    return JSONResponse(found, headers={
+        "Content-Disposition": f'attachment; filename="{owner}-{name}-{ruleset}.json"'})
 
 
 @router.post("/admin/preflight")
