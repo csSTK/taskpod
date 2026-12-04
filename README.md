@@ -159,6 +159,14 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
 5. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
    HH:MM UTC") and runs again by itself after the reset. Your other queued tasks wait for the reset
    too. **Start now** runs it earlier, **Cancel task** drops it.
+6. To change the pull request of a done task you submitted, review it on GitHub as you would any PR,
+   then use **Revise from review** on the task page (or `POST /api/tasks/{id}/revise`), optionally
+   with extra instructions. Taskpod reads the review summaries, review comments and conversation
+   comments written since the last revision, only from people with write access to the repository,
+   and runs the task again on the PR's branch. The new commits update the same pull request, and
+   Taskpod adds one comment with the run's summary. A merged or closed PR cannot be revised, and
+   without new feedback or instructions there is nothing to revise. GitHub does not notify Taskpod,
+   so start the revision yourself.
 
 ### Merging and releases
 
