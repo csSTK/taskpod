@@ -500,6 +500,32 @@ def test_push_failed(sandbox):
 
 
 @needs_image
+def test_push_failed_names_the_missing_workflows_permission(sandbox):
+    hook = sandbox / "remote" / "repo.git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'refusing to allow a GitHub App to create or update workflow "
+                    "`.github/workflows/ci.yml` without `workflows` permission' >&2\nexit 1\n")
+    hook.chmod(0o777)
+    _, result = run_entrypoint(sandbox, "edit")
+    assert result["result"] == "push_failed"
+    assert result["summary"].startswith(f"git push of {WORK} failed: pre-receive hook declined.")
+    assert "Workflows: read and write permission" in result["summary"]
+
+
+@needs_image
+def test_disk_guard_stops_the_agent_and_saves_its_work(sandbox):
+    # A limit the clone and the test database alone exceed: the first measurement stops the agent.
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, "slow", extra_env={"TASKPOD_DISK_LIMIT_BYTES": "1048576",
+                                                              "TASKPOD_DISK_CHECK_SECONDS": "1"})
+    assert time.monotonic() - started < 60, proc.stdout
+    assert result["result"] == "disk_limit", proc.stdout + proc.stderr
+    assert "of the sandbox's 0.0 GiB disk limit" in result["summary"]
+    assert result.get("partial_branch") == WORK, proc.stdout
+    assert remote_git(sandbox, "show", f"{WORK}:new-file.txt") == "new"
+    assert "the sandbox's disk is nearly full" in proc.stdout
+
+
+@needs_image
 @pytest.mark.parametrize("mode", ["hang", "orphan"])
 def test_session_that_does_not_exit_after_its_result_is_stopped(sandbox, mode):
     started = time.monotonic()

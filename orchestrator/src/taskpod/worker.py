@@ -39,6 +39,7 @@ RESULT_FAILURES = {
     "plan_limit": FailureReason.PLAN_LIMIT,
     "max_turns": FailureReason.MAX_TURNS,
     "timeout": FailureReason.TIMEOUT,
+    "disk_limit": FailureReason.DISK_LIMIT,
     "push_failed": FailureReason.PUSH_FAILED,
     "pipeline_not_installed": FailureReason.PIPELINE_NOT_INSTALLED,
     "merge_conflicts": FailureReason.MERGE_CONFLICTS,

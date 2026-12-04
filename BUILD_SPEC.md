@@ -354,7 +354,7 @@ queued -> starting -> running -> pushing -> done
 | `failed` | See `failure_reason` |
 | `cancelled` | Cancelled by the user or an admin |
 
-`failure_reason` codes: `no_token`, `token_rejected`, `plan_limit`, `clone_failed`, `no_changes`, `timeout`, `max_turns`, `push_failed`, `pr_failed`, `pod_error`, `pipeline_not_installed`, `merge_conflicts`, `internal`.
+`failure_reason` codes: `no_token`, `token_rejected`, `plan_limit`, `clone_failed`, `no_changes`, `timeout`, `disk_limit`, `max_turns`, `push_failed`, `pr_failed`, `pod_error`, `pipeline_not_installed`, `merge_conflicts`, `internal`.
 
 A reconcile loop (`worker.py`) runs every 5 seconds and on Job watch events:
 
@@ -408,7 +408,8 @@ One Job per attempt in `taskpod-sandbox`, name `taskpod-task-<short id>-<attempt
 - `runtimeClassName`: per section 12.
 - Security context: `runAsNonRoot: true`, `runAsUser: 10001`, `allowPrivilegeEscalation: false`, drop all capabilities, `seccompProfile: RuntimeDefault`.
 - Resources: requests 500m CPU / 1Gi memory, limits 2 CPU / 4Gi memory, ephemeral storage limit 10Gi. All configurable in chart values.
-- `/work` is an `emptyDir`.
+- `/work` is an `emptyDir` with `sizeLimit` = the ephemeral-storage limit. The runner gets that limit as `TASKPOD_DISK_LIMIT_BYTES`; while an agent runs it measures the sandbox's disk use every 60 s (`TASKPOD_DISK_CHECK_SECONDS`) and at 85% (`TASKPOD_DISK_STOP_PERCENT`) stops the agent, saves partial work and ends with `disk_limit`, because an eviction leaves no time to save.
+- The sandbox Git token (and the merge and release tokens) also carries `workflows: write` when the App's installation has that permission, so a change to `.github/workflows` can be pushed; a push GitHub rejects for it fails with `push_failed` and a summary that names the permission.
 - Labels: `taskpod/task-id`, `taskpod/user-id`.
 
 Environment, from a per-task Secret with the same name as the Job that has an `ownerReference` to the Job:
@@ -467,7 +468,7 @@ A `plan_limit` result adds `"resets_at": <unix seconds>` when Claude Code's outp
 
 Once a Claude Code session ran, the message adds `usage`, the figures of all sessions of the attempt (wavework: text-to-task and next-task; sub-agents are part of their session): `{"sessions", "turns", "peak_turns", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "cost_usd", "models", "claude_ms"}`, plus `"partial": true` when they are estimated. They come from each session's final `result` event (`num_turns`, `duration_ms`, `total_cost_usd`, and `modelUsage` per model). A session without one (time limit, SIGTERM) is estimated from its assistant messages, each message id once, without a cost. `models` holds at most 4 ids, so the object stays at a few hundred bytes; the summary is shortened to fit the 4096-byte limit as before.
 
-`result` is one of `ok`, `no_changes`, `needs_input`, `pipeline_not_installed`, `clone_failed`, `token_rejected`, `plan_limit`, `max_turns`, `timeout`, `push_failed`, `merge_conflicts`, `error`. A failed run that pushed partial work adds `"partial_branch": "<TASKPOD_WORK_BRANCH>"` and sets `commit` to the pushed commit. The entrypoint maps Claude Code's exit state and final JSON event to these codes. The mapping for `token_rejected` and `plan_limit` depends on the CLI's actual error output and must be confirmed with a real run during M1.
+`result` is one of `ok`, `no_changes`, `needs_input`, `pipeline_not_installed`, `clone_failed`, `token_rejected`, `plan_limit`, `max_turns`, `timeout`, `disk_limit`, `push_failed`, `merge_conflicts`, `error`. A failed run that pushed partial work adds `"partial_branch": "<TASKPOD_WORK_BRANCH>"` and sets `commit` to the pushed commit. The entrypoint maps Claude Code's exit state and final JSON event to these codes. The mapping for `token_rejected` and `plan_limit` depends on the CLI's actual error output and must be confirmed with a real run during M1.
 
 Additional entrypoint rules:
 

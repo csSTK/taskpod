@@ -326,3 +326,35 @@ def test_work_branch_examples():
     assert work_branch_for(tid, "AB..12") == "claude/AB.12-12345678"
     assert work_branch_for(tid, "x.lock") == "claude/x.lock-12345678"
     assert work_branch_for(tid, "..") == "claude/task-12345678"
+
+
+# Tokens that write commits get the Workflows permission when the installation has it
+
+def _token_app(granted: dict, calls: list):
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.path.endswith("/installation"):
+            return httpx.Response(200, json={"id": 7, "permissions": granted})
+        if request.url.path.endswith("/access_tokens"):
+            return httpx.Response(201, json={"token": "ghs_x"})
+        return httpx.Response(404)
+
+    from test_merge_release import _key
+    return GitHubApp("1", _key(), client=httpx.AsyncClient(base_url="https://api.github.com",
+                                                          transport=httpx.MockTransport(handler)))
+
+
+async def test_sandbox_token_asks_for_workflows_only_when_granted():
+    for granted, expected in (
+        ({"contents": "write", "metadata": "read"}, {"contents": "write"}),
+        ({"contents": "write", "workflows": "read"}, {"contents": "write"}),
+        ({"contents": "write", "workflows": "write"}, {"contents": "write", "workflows": "write"}),
+    ):
+        calls: list[httpx.Request] = []
+        assert await _token_app(granted, calls).sandbox_token("a/b") == "ghs_x"
+        asked = [json.loads(c.content)["permissions"] for c in calls if c.url.path.endswith("/access_tokens")]
+        assert asked == [expected], granted
+    calls = []
+    assert await _token_app({"contents": "write"}, calls).read_token("a/b") == "ghs_x"
+    assert [json.loads(c.content)["permissions"] for c in calls
+            if c.url.path.endswith("/access_tokens")] == [{"contents": "read"}]

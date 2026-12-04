@@ -202,6 +202,12 @@ against its ephemeral-storage limit (10Gi by default); the server runs with test
 fsync, small WAL, at most 2 GB of temporary files per query), see [DECISIONS.md](DECISIONS.md). The
 agent is told all of this, and not to try Docker.
 
+Kubernetes evicts a pod over that limit within seconds, too fast to save anything. So while the
+agent runs, the runner measures what the sandbox has written (`/work`, `$HOME`, `/tmp`) once a
+minute, logs it at every 10% step above 50%, and at 85% stops the agent and saves its work like at
+the time limit: the task fails with `disk_limit` and can be continued after raising
+`sandbox.resources.limits.ephemeral-storage`.
+
 Testcontainers itself has no setting to use an existing database instead of a container (checked
 for Java and Python), so **the project's test setup has to choose**. Taskpod does not change it.
 Typical switches, keyed on `TASKPOD_POSTGRES_URL` (or a variable you set with `sandbox.repoEnv`):

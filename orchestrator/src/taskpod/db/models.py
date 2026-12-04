@@ -38,6 +38,7 @@ class FailureReason:
     CLONE_FAILED = "clone_failed"
     NO_CHANGES = "no_changes"
     TIMEOUT = "timeout"
+    DISK_LIMIT = "disk_limit"
     MAX_TURNS = "max_turns"
     PUSH_FAILED = "push_failed"
     PR_FAILED = "pr_failed"

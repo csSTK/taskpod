@@ -42,6 +42,7 @@ END_REASONS = {
     "needs_input": "Asked questions",
     "max_turns": "Hit max turns",
     "timeout": "Hit time limit",
+    "disk_limit": "Hit disk limit",
     "plan_limit": "Plan limit",
     "token_rejected": "Token rejected",
     "clone_failed": "Clone failed",

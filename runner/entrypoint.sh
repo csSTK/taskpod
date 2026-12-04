@@ -35,6 +35,19 @@ CLAUDE_PID=""
 CLAUDE_LOG_RUNNING=""  # stream-json log of the session in progress, for its usage on SIGTERM
 USAGE_PARTS=""         # usage.jq output of each finished session, one per line
 TIMED_OUT=""
+# Disk guard: the kubelet evicts a pod over its ephemeral-storage limit at once (SIGTERM, then
+# SIGKILL within seconds), too fast to save any work. So while an agent runs, the runner measures
+# what the sandbox has written (the work volume, $HOME, /tmp) every DISK_CHECK_SECONDS and stops
+# the agent once that reaches DISK_STOP_PERCENT of TASKPOD_DISK_LIMIT_BYTES; the work is then
+# saved as for a timeout and the result is disk_limit.
+DISK_LIMIT="${TASKPOD_DISK_LIMIT_BYTES:-}"
+DISK_CHECK_SECONDS="${TASKPOD_DISK_CHECK_SECONDS:-60}"
+DISK_STOP_PERCENT="${TASKPOD_DISK_STOP_PERCENT:-85}"
+DISK_FILE="$WORKDIR/.taskpod-disk"
+DISK_PID=""          # the measurement in progress
+DISK_CHECKED_AT=-1   # $SECONDS when the last one started
+DISK_LOGGED_PERCENT=40  # use is logged at every 10% step above this
+DISK_FULL=""         # the summary once the guard stopped the agent
 
 RESETS_AT=""  # plan_limit: when the limit resets (epoch seconds), set by classify
 log() { echo "[taskpod] $*"; }
@@ -106,6 +119,66 @@ retry() {
   done
 }
 
+# gib <bytes>: e.g. "6.3 GiB".
+gib() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1073741824 }'; }
+
+# check_disk: the disk guard (see DISK_LIMIT), called once a second while an agent runs. Starts a
+# measurement in the background every DISK_CHECK_SECONDS (du takes a while on a large tree; one
+# at a time) and reads the last finished one. Logs the use at every 10% step above
+# DISK_LOGGED_PERCENT, with the test database and the agent's checkouts apart from $HOME and /tmp,
+# so a run that fills its disk shows what filled it. Returns 1 and sets DISK_FULL at the limit.
+check_disk() {
+  [[ "$DISK_LIMIT" =~ ^[0-9]+$ ]] && [ "$DISK_LIMIT" -gt 0 ] || return 0
+  local used pct detail
+  if [ -n "$DISK_PID" ] && ! kill -0 "$DISK_PID" 2>/dev/null; then
+    wait "$DISK_PID" 2>/dev/null
+    DISK_PID=""
+    # du counts a file once, under the first argument that has it: /work/postgres apart.
+    used="$(tail -n 1 "$DISK_FILE" 2>/dev/null | cut -f1)"
+    if [[ "$used" =~ ^[0-9]+$ ]]; then
+      used=$((used * 1024))
+      pct=$((used * 100 / DISK_LIMIT))
+      if [ "$pct" -ge "$DISK_STOP_PERCENT" ] || [ "$pct" -ge $((DISK_LOGGED_PERCENT + 10)) ]; then
+        DISK_LOGGED_PERCENT=$((pct / 10 * 10))
+        detail="$(head -n -1 "$DISK_FILE" | awk -F '\t' '{ printf "%s%s %.1f GiB", (NR > 1 ? ", " : ""), $2, $1 / 1048576 }')"
+        log "disk use $(gib "$used") of the $(gib "$DISK_LIMIT") limit (${pct}%): ${detail}"
+      fi
+      if [ "$pct" -ge "$DISK_STOP_PERCENT" ]; then
+        log "the sandbox's disk is nearly full; stopping claude to save its work before the pod is evicted"
+        DISK_FULL="Stopped at $(gib "$used") of the sandbox's $(gib "$DISK_LIMIT") disk limit, before \
+Kubernetes would evict the pod (${detail}). Raise the ephemeral-storage limit (sandbox.resources) \
+or have the project's tests clean up after themselves, then continue the task."
+        return 1
+      fi
+    fi
+  fi
+  if [ -z "$DISK_PID" ] && { [ "$DISK_CHECKED_AT" -lt 0 ] || [ $((SECONDS - DISK_CHECKED_AT)) -ge "$DISK_CHECK_SECONDS" ]; }; then
+    DISK_CHECKED_AT=$SECONDS
+    nice -n 19 du -skxc "$WORKDIR/postgres" "$WORKDIR" "$HOME" /tmp /var/tmp > "$DISK_FILE" 2>/dev/null &
+    DISK_PID=$!
+  fi
+  return 0
+}
+
+# push_work <git push args...>: git push with retries; its output also goes to $PUSH_LOG.
+PUSH_LOG="$WORKDIR/push.log"
+push_work() {
+  retry git "$@" 2>&1 | tee "$PUSH_LOG"
+}
+
+# push_failed_summary: the result summary after push_work failed. Names GitHub's reason for a
+# rejected ref, and what to change when the App lacks the Workflows permission.
+push_failed_summary() {
+  local summary="git push of ${TASKPOD_WORK_BRANCH} failed" why
+  why="$(sed -n 's/^.*\[remote rejected\][^(]*(\(.*\))$/\1/p' "$PUSH_LOG" 2>/dev/null | tail -n 1)"
+  [ -z "$why" ] || summary="${summary}: ${why}"
+  if grep -q 'without `workflows` permission' "$PUSH_LOG" 2>/dev/null; then
+    summary="${summary}. The work changes .github/workflows: give the GitHub App the Workflows: read \
+and write permission and accept it in the App's installation, then continue the task."
+  fi
+  printf '%s' "$summary"
+}
+
 # clone_into <dir> <git clone args...>: one clone attempt into an empty <dir>.
 clone_into() {
   local dir="$1"
@@ -162,6 +235,9 @@ run_claude() {
     if [ -z "$result_seen" ] && [ -n "$SOFT_DEADLINE" ] && [ "$(date +%s)" -ge "$SOFT_DEADLINE" ]; then
       log "the task's time limit is near; stopping claude to save its work"
       TIMED_OUT=1
+      break
+    fi
+    if [ -z "$result_seen" ] && ! check_disk; then
       break
     fi
     size="$(stat -c %s "$logfile" 2>/dev/null || echo 0)"
@@ -345,6 +421,11 @@ classify() {
   if [ -n "$TIMED_OUT" ]; then
     CODE=timeout
     SUMMARY="Stopped at the task's time limit before Claude Code finished"
+    return 0
+  fi
+  if [ -n "$DISK_FULL" ]; then
+    CODE=disk_limit
+    SUMMARY="$DISK_FULL"
     return 0
   fi
   out="$(jq -nR -r -f "$LIB_DIR/result.jq" < "$logfile" 2>/dev/null || true)"
@@ -627,10 +708,10 @@ if ! git diff --cached --quiet; then
 fi
 COMMIT="$(git rev-parse HEAD)"
 log "pushing ${TASKPOD_WORK_BRANCH} (${COMMIT})"
-if ! retry git push --quiet --no-verify origin "HEAD:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+if ! push_work push --quiet --no-verify origin "HEAD:refs/heads/${TASKPOD_WORK_BRANCH}"; then
   # Partial work would go to the same branch the same way: no second push.
   SAVE_ENABLED=""
-  finish push_failed "$COMMIT" "git push of ${TASKPOD_WORK_BRANCH} failed"
+  finish push_failed "$COMMIT" "$(push_failed_summary)"
 fi
 SAVE_ENABLED=""
 

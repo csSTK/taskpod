@@ -33,6 +33,8 @@ _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Check run conclusions that count as passed; anything else that is completed failed.
 PASSED_CONCLUSIONS = ("success", "neutral", "skipped")
 # A push that changes .github/workflows needs this App permission on top of Contents.
+# Tokens that write commits ask for it whenever the installation has it (WORKFLOWS_IF_GRANTED).
+WORKFLOWS_IF_GRANTED = {"workflows": "write"}
 WORKFLOWS_HINT = (" If the change touches .github/workflows, the GitHub App also needs the "
                   "Workflows: read and write permission.")
 
@@ -82,7 +84,10 @@ class GitHubApp:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def _installation_token(self, repo: str, permissions: dict[str, str]) -> str:
+    async def _installation_token(self, repo: str, permissions: dict[str, str],
+                                  if_granted: dict[str, str] | None = None) -> str:
+        """A token for one repository with `permissions`, plus those of `if_granted` the
+        installation has (GitHub refuses a token that asks for a permission it lacks)."""
         _check_repo(repo)
         app_jwt = self._app_jwt()
         resp = await self._request("GET", f"/repos/{repo}/installation", app_jwt)
@@ -92,6 +97,11 @@ class GitHubApp:
             # 401 here usually means the App JWT was rejected, e.g. a clock off by minutes.
             raise GitHostError(f"GitHub rejected the App for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
         installation_id = resp.json()["id"]
+        granted = resp.json().get("permissions") or {}
+        permissions = dict(permissions)
+        for name, level in (if_granted or {}).items():
+            if granted.get(name) == level or (level == "read" and granted.get(name) == "write"):
+                permissions[name] = level
         resp = await self._request(
             "POST",
             f"/app/installations/{installation_id}/access_tokens",
@@ -104,7 +114,7 @@ class GitHubApp:
         return resp.json()["token"]
 
     async def sandbox_token(self, repo: str) -> str:
-        return await self._installation_token(repo, {"contents": "write"})
+        return await self._installation_token(repo, {"contents": "write"}, WORKFLOWS_IF_GRANTED)
 
     async def read_token(self, repo: str) -> str:
         return await self._installation_token(repo, {"contents": "read"})
@@ -279,7 +289,8 @@ class GitHubApp:
         return CheckStatus(pending=tuple(sorted(set(pending))), failed=tuple(sorted(set(failed))))
 
     async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:
-        token = await self._installation_token(repo, {"pull_requests": "write", "contents": "write"})
+        token = await self._installation_token(repo, {"pull_requests": "write", "contents": "write"},
+                                               WORKFLOWS_IF_GRANTED)
         resp = await self._request("PUT", f"/repos/{repo}/pulls/{number}/merge", token,
                                    json={"merge_method": "merge", "sha": sha})
         if resp.status_code == 200:
@@ -320,7 +331,7 @@ class GitHubApp:
 
     async def fast_forward(self, repo: str, branch: str, sha: str) -> None:
         path = f"/repos/{repo}/git/refs/heads/{_ref(branch)}"
-        token = await self._installation_token(repo, {"contents": "write"})
+        token = await self._installation_token(repo, {"contents": "write"}, WORKFLOWS_IF_GRANTED)
         resp = await self._request("PATCH", path, token,
                                    json={"sha": sha, "force": False})
         if resp.status_code != 200:

@@ -259,10 +259,14 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
         if getattr(task, "pr_url", None):
             # A revision works on an open PR's branch: unfinished WIP commits must not land there.
             plain["TASKPOD_SAVE_PARTIAL"] = "0"
+    resources = resources_from(settings)
+    if "ephemeral-storage" in resources.get("limits", {}):
+        # The kubelet evicts a pod over this limit at once, with no time to save its work, so
+        # the runner watches its disk use and stops the agent first (runner/entrypoint.sh).
+        plain["TASKPOD_DISK_LIMIT_BYTES"] = str(int(parse_quantity(resources["limits"]["ephemeral-storage"])))
     env += [{"name": k, "value": v} for k, v in plain.items()]
     env += [{"name": k, "value": v} for k, v in extra.items()]
 
-    resources = resources_from(settings)
     work_volume: dict = {}
     if "ephemeral-storage" in resources.get("limits", {}):
         # /work holds the clone, the build caches and the test database: the bulk of the disk.
