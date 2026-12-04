@@ -44,19 +44,19 @@ def cmd_migrate(_args) -> None:
 
 
 async def _worker(_args) -> None:
-    from taskpod.git.github import GitHubApp
+    from taskpod.git.app_setup import AppProvider
     from taskpod.k8s.cluster import Cluster, load_config
     from taskpod.worker import Worker
 
     settings = _settings()
     logs.setup()
     load_config()
-    engine = repo.make_engine(settings.database_url)
+    sessionmaker = repo.make_sessionmaker(repo.make_engine(settings.database_url))
     worker = Worker(
         settings,
-        repo.make_sessionmaker(engine),
+        sessionmaker,
         Cluster(settings.sandbox_namespace, settings.system_namespace),
-        GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host),
+        AppProvider(settings, sessionmaker),
     )
     await worker.run_forever()
 
@@ -65,7 +65,7 @@ def cmd_serve(args) -> None:
     """Web app and API, with the reconcile loop in the same process (one replica in v1)."""
     import uvicorn
 
-    from taskpod.git.github import GitHubApp
+    from taskpod.git.app_setup import AppProvider
     from taskpod.k8s.cluster import Cluster, load_config
     from taskpod.main import create_app
 
@@ -76,11 +76,12 @@ def cmd_serve(args) -> None:
         sys.exit(f"configuration error: {exc}")
     logs.setup()
     load_config()
+    sessionmaker = repo.make_sessionmaker(repo.make_engine(settings.database_url))
     app = create_app(
         settings,
-        repo.make_sessionmaker(repo.make_engine(settings.database_url)),
+        sessionmaker,
         Cluster(settings.sandbox_namespace, settings.system_namespace),
-        GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host),
+        AppProvider(settings, sessionmaker),
     )
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True,
                 forwarded_allow_ips=forwarded_allow_ips(os.environ), log_config=None, access_log=False)

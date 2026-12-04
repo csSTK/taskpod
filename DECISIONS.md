@@ -964,3 +964,17 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   drop them. The files bypass the App only for pull requests (`taskpod-sandbox`), and for promote
   releases always on the release branch (`taskpod-release`): GitHub cannot tell the
   orchestrator's token from the sandbox's, so that branch is open to the sandbox too.
+
+## GitHub App created on the admin page (2026-12-04)
+
+- **One App per installation, created with GitHub's manifest flow.** A shared public App would give
+  its key holder write access to every installation's repositories. The manifest flow makes "your
+  own App" two clicks: the admin confirms on GitHub, which hands the key to Taskpod directly.
+- **The key is stored in Postgres, encrypted with the master key** (vault, fixed associated data),
+  not in a Kubernetes Secret: no new RBAC for the orchestrator. Helm values win, so GitOps setups
+  keep using `git.githubApp`.
+- **Workflows: write is opt-in.** With it a sandbox could push a workflow to a `claude/**` branch
+  that runs with the repository's Actions secrets.
+- **Without an App Taskpod still starts**: tasks and scoping chats are refused (`no_github_app`),
+  the banner and the preflight (`github_app`) name the fix. Other processes pick up a newly stored
+  App within 10 seconds.

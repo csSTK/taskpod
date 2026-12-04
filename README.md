@@ -37,44 +37,47 @@ runs with the Claude credentials of the person who submitted it. One install ser
 
 ## Install
 
-You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a GitHub App.
+You need Kubernetes 1.27 or newer and Helm 3.8 or newer (Helm 4 works too). Each Taskpod
+installation uses its own GitHub App; Taskpod can create it for you.
 
-1. **Create a GitHub App.**
-   - Repository permissions: *Contents: read and write* and *Pull requests: read and write*.
-     Optional: *Checks: read* and *Commit statuses: read* let a merge tell pending from failed
-     checks and name them (without them Taskpod relies on GitHub's mergeable state); when merged or
-     released changes touch `.github/workflows`, also *Workflows: read and write*.
-   - Turn off the webhook.
-   - Install the App only on the repositories Taskpod may work on.
-   - Protect your base branches, and add a ruleset so the App can only create and update
-     `claude/**` branches. To let admins merge and release from Taskpod, also let the App merge
-     pull requests into the base branches, update the release branches of `git.repoReleases`, and
-     create tags (for example as a bypass actor of those rules). Once Taskpod runs, the admin
-     page's **Repositories** section offers these rulesets per repository as files to import (see
-     [Adding a repository](#adding-a-repository)).
-   - For the `wavework` pipeline, also allow `refs/dolt/data` and the `__dolt_remote_info__`
-     branch (beads sync).
-2. **Store the App's private key:**
-   ```bash
-   kubectl create namespace taskpod-system
-   kubectl -n taskpod-system create secret generic taskpod-github-app --from-file=private-key=app.pem
-   ```
-3. **Install the chart:**
+1. **Install the chart:**
    ```yaml
    # my-values.yaml
    git:
-     githubApp: {appId: "123456", privateKeySecretRef: taskpod-github-app}
      allowedRepos: ["your-org/*"]
    ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
    ```
    ```bash
    helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.13 \
-     -n taskpod-system -f my-values.yaml
+     -n taskpod-system --create-namespace -f my-values.yaml
    ```
    Helm prints how to open the task page and how to read the generated `admin` password.
+2. **Create the GitHub App.** Log in as `admin`, open **Admin → GitHub App** and choose *Create
+   GitHub App* (for your own account, or name an organization). GitHub asks you to confirm and sends
+   you back; Taskpod stores the App's private key in Postgres, encrypted with the master key. The App
+   is private, has no webhook, and gets *Contents: read and write*, *Pull requests: read and write*,
+   *Checks: read* and *Commit statuses: read*. Tick *Workflows: write* only if tasks must change
+   `.github/workflows`: a sandbox could then push a workflow that runs with the repository's Actions
+   secrets.
+3. **Add repositories:** install the App on them and import their rulesets. The admin page's
+   **Repositories** section guides you through it (see [Adding a repository](#adding-a-repository)).
+
+**Using an App you created yourself** (for example with GitOps, or when the master key is not kept,
+see [Generated secrets](#generated-secrets-helm-template-and-gitops)): give it the permissions above
+and turn off its webhook, store its key with
+`kubectl -n taskpod-system create secret generic taskpod-github-app --from-file=private-key=app.pem`,
+and set `git.githubApp: {appId: "123456", privateKeySecretRef: taskpod-github-app}`. These values
+win over an App created on the admin page.
+
+The App may only create and update `claude/**` branches: protect your base branches with a ruleset
+that restricts every other branch. To let admins merge and release from Taskpod, let the App merge
+pull requests into the base branches, update the release branches of `git.repoReleases`, and create
+tags (for example as a bypass actor of those rules). The Repositories section offers these rulesets
+per repository as files to import. For the `wavework` pipeline, also allow `refs/dolt/data` and the
+`__dolt_remote_info__` branch (beads sync).
 
 Install-time checks stop the install with a message that names the check and the fix. They cover
-missing values, a missing GitHub App Secret, a missing default StorageClass and an unknown ingress
+missing values, a GitHub App ID without its key Secret, a missing default StorageClass and an unknown ingress
 class. A pre-install hook also checks the Kubernetes version, DNS for the Git host, and outbound
 HTTPS to `api.anthropic.com`. The orchestrator then runs the full preflight, which adds sandbox
 permissions, NetworkPolicy enforcement and the egress proxy. The results appear on the Admin page.
@@ -105,7 +108,8 @@ kubectl -n taskpod-system create secret generic taskpod-secrets \
 ```
 
 `postgres-password` and `database-url` are only needed with the bundled Postgres, `admin-password`
-only with `auth.mode: local`.
+only with `auth.mode: local`. A GitHub App created on the admin page is stored encrypted with the master
+key too: if the master key is lost, create the App again or set `git.githubApp`.
 
 ### Images
 
@@ -132,6 +136,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `auth.mode` | `local` | `local`: accounts created by an admin. `oidc`: your identity provider (`auth.oidc.*`) |
 | `auth.allowedEmailDomains` | `[]` | With OIDC, only these email domains may log in |
 | `modelAuth` | `subscription` | `subscription`: users save a `claude setup-token` token. `api_key`: users save an Anthropic API key |
+| `git.githubApp` | empty | `appId` and `privateKeySecretRef` of an App you created yourself; empty: create it on the admin page |
 | `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for; a wildcard lists the matching repositories the App is installed on |
 | `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework` |
 | `git.repoReleases` | `{}` | Per repository: how admins release it (`promote` or `tag`), see [Merging and releases](#merging-and-releases) |

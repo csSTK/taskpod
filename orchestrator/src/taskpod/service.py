@@ -80,6 +80,10 @@ async def check_base_branch(git, repo_name: str, base_branch: str) -> None:
     does not block (BUILD_SPEC 8)."""
     if git is None:
         return
+    # Without a GitHub App nothing could run: say so now instead of failing the task later.
+    if hasattr(type(git), "configured") and not (git.configured or await git.load()):
+        from taskpod.git.app_setup import NOT_SET_UP
+        raise ServiceError(409, "no_github_app", NOT_SET_UP)
     missing = await branches.check(git, repo_name, base_branch)
     if missing is None:
         return

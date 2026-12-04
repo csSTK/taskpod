@@ -2,8 +2,12 @@
 Install-time checks (BUILD_SPEC 16, preflight). Each one fails `helm install/upgrade` with a
 message naming the check and the fix. Cluster checks only run against a live cluster.
 */ -}}
-{{- $_ := required "git.githubApp.appId is required: the ID of your GitHub App" .Values.git.githubApp.appId -}}
-{{- $_ := required "git.githubApp.privateKeySecretRef is required: an existing Secret with key \"private-key\"" .Values.git.githubApp.privateKeySecretRef -}}
+{{- /* git.githubApp is optional: without it an admin creates the App on the admin page. */ -}}
+{{- if .Values.git.githubApp.appId -}}
+{{- $_ := required "git.githubApp.privateKeySecretRef is required with git.githubApp.appId: an existing Secret with key \"private-key\"" .Values.git.githubApp.privateKeySecretRef -}}
+{{- else if .Values.git.githubApp.privateKeySecretRef -}}
+{{- fail "git.githubApp.privateKeySecretRef is set without git.githubApp.appId: set both, or neither to create the App on the admin page" -}}
+{{- end -}}
 {{- if not .Values.git.allowedRepos }}{{ fail "git.allowedRepos is required: at least one owner/name pattern" }}{{ end -}}
 {{- if not (has .Values.auth.mode (list "local" "oidc")) }}{{ fail "auth.mode must be local or oidc" }}{{ end -}}
 {{- if not (has .Values.modelAuth (list "subscription" "api_key")) }}{{ fail (printf "modelAuth=%s is not implemented in v1: use subscription or api_key" .Values.modelAuth) }}{{ end -}}

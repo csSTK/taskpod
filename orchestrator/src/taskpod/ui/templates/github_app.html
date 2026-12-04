@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Create the GitHub App · Taskpod{% endblock %}
+{% block main %}
+<section class="card narrow">
+  <h1>Create the GitHub App</h1>
+  <p>GitHub shows this App for {% if owner %}the organization <strong>{{ owner }}</strong>{% else %}your personal account{% endif %} and asks you to confirm. You can still change its name there. Afterwards GitHub sends you back here and Taskpod stores the App's key, encrypted with the master key.</p>
+  <dl class="facts">
+    <dt>Name</dt><dd>{{ manifest.name }}</dd>
+    <dt>Visibility</dt><dd>private (only {{ owner or "your account" }} can install it)</dd>
+    <dt>Webhook</dt><dd>off</dd>
+    <dt>Permissions</dt><dd>{% for k, v in manifest.default_permissions|dictsort %}<code>{{ k }}: {{ v }}</code>{{ ", " if not loop.last }}{% endfor %}</dd>
+    <dt>Returns to</dt><dd><code>{{ manifest.redirect_url }}</code></dd>
+  </dl>
+  <form method="post" action="{{ create_url }}">
+    <input type="hidden" name="manifest" value="{{ manifest_json }}">
+    <button type="submit">Continue to GitHub</button>
+    <a href="/admin#github-app">Cancel</a>
+  </form>
+</section>
+{% endblock %}

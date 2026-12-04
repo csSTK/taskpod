@@ -49,3 +49,9 @@ passwords change on every render; set secrets.existingSecret (see values.yaml).
 NOTE: task pods pull images in namespace {{ .Values.sandbox.namespace }}. Create the Secrets
 {{ include "taskpod.pullSecretNames" . }} there as well.
 {{- end }}
+{{- if not .Values.git.githubApp.appId }}
+
+No GitHub App is configured (git.githubApp). Log in as an admin, open the Admin page and choose
+"Create GitHub App": Taskpod registers it on GitHub with the right permissions and stores its key.
+Then install the App on the repositories Taskpod may work on.
+{{- end }}

@@ -291,6 +291,7 @@ def probe_checks(results: dict[str, str]) -> list[Check]:
 # whole repository; only a ruleset on GitHub's side keeps it to `claude/**` branches.
 
 BRANCH_RULES_CHECK = "branch_ruleset"
+GITHUB_APP_CHECK = "github_app"
 MAX_RULE_REPOS = 30
 # A new branch outside claude/** must be covered by rules that stop the App creating and updating it.
 OUTSIDE_RULES = frozenset({"creation", "update"})
@@ -445,11 +446,18 @@ async def run_async(phase: str, env: Env | None = None, *, git=None, settings=No
         if settings is None:
             from taskpod.config import Settings
             settings = Settings.from_env()
+        if git is None and not settings.github_app_id:
+            return report  # the orchestrator's own run checks the App created on the admin page
         if git is None:
             from taskpod.git.github import GitHubApp
             git = own_git = GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host)
     except Exception as exc:
         log.warning("skipping the ruleset check", extra={"error": f"{type(exc).__name__}: {exc}"})
+        return report
+    if git is not None and hasattr(type(git), "configured") and not (git.configured or await git.load(force=True)):
+        report["checks"].append(asdict(Check(
+            GITHUB_APP_CHECK, WARN, "no GitHub App yet, so tasks cannot clone or push",
+            "Create it on the admin page (GitHub App → Create GitHub App), or set git.githubApp in the Helm values.")))
         return report
     try:
         report["checks"].append(asdict(await check_branch_rulesets(git, settings)))

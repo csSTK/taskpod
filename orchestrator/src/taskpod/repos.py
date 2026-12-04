@@ -69,6 +69,10 @@ class RepoCatalog:
         self._app: AppInfo | None = None
         self._lock = asyncio.Lock()
 
+    def reset(self) -> None:
+        """Forget what was cached, e.g. after the GitHub App was created."""
+        self._installed, self._installed_at, self._failed_at, self._error, self._app = None, 0.0, 0.0, None, None
+
     @property
     def exact(self) -> list[str]:
         return [p for p in self.settings.allowed_repos if not is_pattern(p)]
@@ -76,6 +80,8 @@ class RepoCatalog:
     async def installed(self, *, refresh: bool = False) -> list[str] | None:
         """The App's installed repositories (cached), or None when GitHub could not be asked and
         nothing was cached yet."""
+        if not await self._has_app():
+            return None
         now = time.monotonic()
         if not refresh and self._fresh(now):
             return self._installed
@@ -106,8 +112,13 @@ class RepoCatalog:
             found |= {r for r in await self.installed() or [] if self.settings.repo_allowed(r)}
         return sorted(found, key=str.lower)
 
+    async def _has_app(self) -> bool:
+        """False while no GitHub App is set up (git/app_setup.py): nothing to ask GitHub then."""
+        git = self.git
+        return not hasattr(type(git), "configured") or git.configured or await git.load()
+
     async def app_info(self) -> AppInfo | None:
-        if self._app is None:
+        if self._app is None and await self._has_app():
             try:
                 self._app = await self.git.app_info()
             except Exception as exc:

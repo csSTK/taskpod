@@ -26,6 +26,8 @@ from taskpod.ui import routes as ui
 
 log = logging.getLogger("taskpod.app")
 ISOLATION_REFRESH_SECONDS = 600
+NO_APP_WARNING = ("Taskpod has no GitHub App yet, so tasks cannot run. An admin can create it on the "
+                  "admin page.")
 # The largest request a client may send. The largest real one is a chat message with
 # MAX_PER_MESSAGE screenshots, base64 in JSON (~2.4 MB), next to a 10,000-character message;
 # 100,000-character prompts take at most ~600 KB even fully escaped.
@@ -142,7 +144,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
         # chart, so it runs once the orchestrator is up, and again on demand from the admin page.
         await asyncio.sleep(10)
         try:
-            state["preflight"] = await cluster.run_preflight()
+            state["preflight"] = await cluster.run_preflight(git=git, settings=settings)
             log.info("preflight finished", extra={"ok": state["preflight"]["ok"]})
         except Exception:
             log.exception("preflight failed to run")
@@ -155,6 +157,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.repos = RepoCatalog(settings, git)
     app.state.isolation_mode = lambda: state["isolation"]
     app.state.egress_warning = lambda: " ".join(w for w in (
+        None if getattr(git, "configured", True) else NO_APP_WARNING,
         _egress_warning(state["preflight"]), preflight.branch_rules_warning(state["preflight"])) if w) or None
 
     async def preflight_report():
@@ -163,7 +166,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
         return state["preflight"]
 
     async def run_preflight():
-        state["preflight"] = await cluster.run_preflight()
+        state["preflight"] = await cluster.run_preflight(git=git, settings=settings)
         return state["preflight"]
 
     app.state.preflight_report = preflight_report
