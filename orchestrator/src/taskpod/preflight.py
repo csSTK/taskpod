@@ -47,6 +47,8 @@ class Check:
     status: str
     detail: str
     fix: str = ""
+    # branch_ruleset only: owner/name -> what is missing in that repository ([] = fine).
+    repos: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -338,22 +340,24 @@ async def check_branch_rulesets(git, settings) -> Check:
         notes.append(f"checked the first {MAX_RULE_REPOS} of {len(repos)} repositories")
         repos = repos[:MAX_RULE_REPOS]
     bad: list[str] = []
+    per_repo: dict[str, list[str]] = {}
     for name in repos:
         try:
             problems = push_rules_problems(await git.push_rules(name))
         except Exception as exc:
             problems = [f"could not read its rules: {type(exc).__name__}: {exc}"]
+        per_repo[name] = problems
         if problems:
             bad.append(f"{name}: {'; '.join(problems)}")
     if bad:
         return Check(BRANCH_RULES_CHECK, WARN,
                      "the sandbox Git token is not limited to claude/** branches in: " + " | ".join(bad + notes),
-                     BRANCH_RULES_FIX)
+                     BRANCH_RULES_FIX, per_repo)
     detail = (f"{len(repos)} repositories restrict branches outside claude/** "
               "(bypass actors are not visible to Taskpod; keep the App off them for pushes)")
     if notes:
-        return Check(BRANCH_RULES_CHECK, WARN, detail + "; " + "; ".join(notes), BRANCH_RULES_FIX)
-    return Check(BRANCH_RULES_CHECK, PASS, detail)
+        return Check(BRANCH_RULES_CHECK, WARN, detail + "; " + "; ".join(notes), BRANCH_RULES_FIX, per_repo)
+    return Check(BRANCH_RULES_CHECK, PASS, detail, repos=per_repo)
 
 
 def branch_rules_warning(report: dict | None) -> str | None:

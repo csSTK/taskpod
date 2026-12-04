@@ -17,6 +17,14 @@ class MergeRefused(GitHostError):
 
 
 @dataclass(frozen=True)
+class AppInfo:
+    """The GitHub App itself: its numeric id (for ruleset bypass lists) and its public page."""
+    id: str
+    slug: str
+    html_url: str
+
+
+@dataclass(frozen=True)
 class PullRequestSpec:
     repo: str
     title: str
@@ -174,6 +182,10 @@ class GitHost(Protocol):
 
     async def installed_repos(self) -> list[str]:
         """owner/name of every repository the App is installed on (bounded)."""
+        ...
+
+    async def app_info(self) -> AppInfo:
+        """The App's id, slug and page (App JWT, no installation token)."""
         ...
 
     async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:

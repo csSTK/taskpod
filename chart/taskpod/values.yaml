@@ -54,6 +54,9 @@ git:
   #   "owner/name": {type: tag, branch: main}              tag main and create a GitHub release
   repoReleases: {}
   mergeWaitSeconds: 21600  # a requested merge gives up when its checks have not passed by then
+  # Repositories tasks may run on, as owner/name patterns. A wildcard ("your-org/*") lists the
+  # matching repositories the GitHub App is installed on, so installing the App adds a repository
+  # without an upgrade (README, "Adding a repository").
   allowedRepos: []
   authorName: Taskpod
   authorEmail: taskpod@users.noreply.github.com

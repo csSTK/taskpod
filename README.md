@@ -49,7 +49,9 @@ You need Kubernetes 1.27 or newer, Helm 3.8 or newer (Helm 4 works too), and a G
    - Protect your base branches, and add a ruleset so the App can only create and update
      `claude/**` branches. To let admins merge and release from Taskpod, also let the App merge
      pull requests into the base branches, update the release branches of `git.repoReleases`, and
-     create tags (for example as a bypass actor of those rules).
+     create tags (for example as a bypass actor of those rules). Once Taskpod runs, the admin
+     page's **Repositories** section offers these rulesets per repository as files to import (see
+     [Adding a repository](#adding-a-repository)).
    - For the `wavework` pipeline, also allow `refs/dolt/data` and the `__dolt_remote_info__`
      branch (beads sync).
 2. **Store the App's private key:**
@@ -130,7 +132,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `auth.mode` | `local` | `local`: accounts created by an admin. `oidc`: your identity provider (`auth.oidc.*`) |
 | `auth.allowedEmailDomains` | `[]` | With OIDC, only these email domains may log in |
 | `modelAuth` | `subscription` | `subscription`: users save a `claude setup-token` token. `api_key`: users save an Anthropic API key |
-| `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for |
+| `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for; a wildcard lists the matching repositories the App is installed on |
 | `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework` |
 | `git.repoReleases` | `{}` | Per repository: how admins release it (`promote` or `tag`), see [Merging and releases](#merging-and-releases) |
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
@@ -159,6 +161,25 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
 5. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
    HH:MM UTC") and runs again by itself after the reset. Your other queued tasks wait for the reset
    too. **Start now** runs it earlier, **Cancel task** drops it.
+
+### Adding a repository
+
+The admin page's **Repositories** section lists every repository Taskpod may work on: whether the
+GitHub App is installed on it, what the last preflight found about its `claude/**` ruleset, its
+pipeline and release, and the rulesets to import. Its *Add a repository* guide walks through:
+
+1. Install the GitHub App on the repository (the section links to the App's installation page).
+2. With an owner wildcard in `git.allowedRepos` (`your-org/*`), that is all Taskpod needs: the
+   repository shows up in the task form within a minute. Exact entries need a `helm upgrade`.
+   `git.allowedRepos` stays the boundary: Taskpod never works on a repository outside it, even if
+   the App is installed there (the section names such repositories).
+3. Import the repository's `taskpod-sandbox` ruleset on GitHub (*Settings → Rules → Rulesets → New
+   ruleset → Import a ruleset*): every branch outside `claude/**` restricts creations, updates,
+   deletions and force pushes; repository admins can always bypass it, the Taskpod App only to merge
+   pull requests. A `promote` release adds `taskpod-release`, which lets the App fast-forward the
+   release branch; that branch is then open to the sandbox token too, the price of one-click
+   promote. Add bots that push branches (Renovate, Dependabot) as bypass actors after the import.
+4. Run the preflight: the repository's ruleset turns `pass`.
 
 ### Merging and releases
 

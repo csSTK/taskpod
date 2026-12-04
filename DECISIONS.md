@@ -953,3 +953,14 @@ after the result-mapping change: 8 passed in 10 min 5 s.
 - **Not done:** keeping the Claude credential out of the sandbox entirely (it needs a proxy that
   terminates TLS and adds the header) and narrowing the orchestrator's Secrets rights (it needs
   user token Secrets in their own namespace).
+
+## Repositories from the App's installations (2026-12-04)
+
+- **`git.allowedRepos` stays the boundary.** A wildcard entry lists the installed repositories it
+  matches (cached a minute), so installing the App adds a repository without a Helm upgrade. The
+  list is not editable in the UI: an admin account could otherwise widen what sandboxes reach.
+- **Rulesets are offered as files to import, not created by Taskpod.** Creating them needs the
+  App's *Administration: write* permission, which a compromised orchestrator could then use to
+  drop them. The files bypass the App only for pull requests (`taskpod-sandbox`), and for promote
+  releases always on the release branch (`taskpod-release`): GitHub cannot tell the
+  orchestrator's token from the sandbox's, so that branch is open to the sandbox too.

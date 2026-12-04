@@ -1,0 +1,177 @@
+"""The repositories Taskpod works on, and what the admin page shows about them.
+
+`git.allowedRepos` stays the boundary: Taskpod never works on a repository outside it. A wildcard
+entry (`acme/*`) stands for the repositories the GitHub App is installed on that match it, so an
+admin adds a repository by installing the App on it, without a Helm upgrade. The task and scoping
+forms list those (`RepoCatalog.available`).
+
+The admin page's Repositories section (`RepoCatalog.overview`) shows, per repository, whether the
+App is installed and what the last preflight found about its `claude/**` ruleset, plus the
+repositories the App is installed on that `git.allowedRepos` does not cover. `rulesets` builds the
+rulesets to import on GitHub (Settings > Rules > Rulesets > Import a ruleset).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import logging
+import time
+from dataclasses import dataclass
+
+from taskpod.config import ReleaseConfig, Settings
+from taskpod.git.base import AppInfo
+from taskpod.preflight import BRANCH_RULES_CHECK
+
+log = logging.getLogger("taskpod.repos")
+
+# How long the App's installed repositories are reused, and how soon a failed lookup is retried.
+CACHE_SECONDS = 60
+RETRY_SECONDS = 20
+WILDCARD_CHARS = "*?["
+# GitHub's built-in "Repository admin" role, for ruleset bypass lists.
+REPOSITORY_ADMIN_ROLE = 5
+
+
+def is_pattern(entry: str) -> bool:
+    return any(ch in entry for ch in WILDCARD_CHARS)
+
+
+@dataclass
+class RepoRow:
+    name: str
+    installed: bool | None  # None: the App's installations could not be read
+    pipeline: str
+    release: ReleaseConfig | None
+    ruleset: list[str] | None  # what the last preflight found missing; None: not checked yet
+    covered_by: str = ""  # the git.allowedRepos entry that allows it
+
+
+@dataclass
+class Overview:
+    app: AppInfo | None
+    rows: list[RepoRow]
+    not_allowed: list[str]  # installed, but outside git.allowedRepos
+    patterns: list[str]  # the wildcard entries of git.allowedRepos
+    owners: list[str]  # owners named in git.allowedRepos, for the install link hint
+    error: str | None = None
+    checked_at: str | None = None
+
+
+class RepoCatalog:
+    def __init__(self, settings: Settings, git):
+        self.settings = settings
+        self.git = git
+        self._installed: list[str] | None = None
+        self._installed_at = 0.0
+        self._failed_at = 0.0
+        self._error: str | None = None
+        self._app: AppInfo | None = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def exact(self) -> list[str]:
+        return [p for p in self.settings.allowed_repos if not is_pattern(p)]
+
+    async def installed(self, *, refresh: bool = False) -> list[str] | None:
+        """The App's installed repositories (cached), or None when GitHub could not be asked and
+        nothing was cached yet."""
+        now = time.monotonic()
+        if not refresh and self._fresh(now):
+            return self._installed
+        async with self._lock:
+            now = time.monotonic()
+            if not refresh and self._fresh(now):
+                return self._installed
+            try:
+                self._installed = await self.git.installed_repos()
+                self._installed_at, self._error = now, None
+            except Exception as exc:
+                self._failed_at = now
+                self._error = f"could not list the GitHub App's repositories: {type(exc).__name__}: {exc}"
+                log.warning("listing installed repositories failed", extra={"error": self._error})
+            return self._installed
+
+    def _fresh(self, now: float) -> bool:
+        if self._installed is not None and now - self._installed_at < CACHE_SECONDS:
+            return True
+        # After a failure, reuse what there is (maybe nothing) for a while instead of asking again.
+        return self._failed_at > self._installed_at and now - self._failed_at < RETRY_SECONDS
+
+    async def available(self) -> list[str]:
+        """The repositories a task can be submitted for: the exact entries of git.allowedRepos and
+        the installed repositories a wildcard entry covers. Without wildcards, GitHub is not asked."""
+        found = set(self.exact)
+        if any(is_pattern(p) for p in self.settings.allowed_repos):
+            found |= {r for r in await self.installed() or [] if self.settings.repo_allowed(r)}
+        return sorted(found, key=str.lower)
+
+    async def app_info(self) -> AppInfo | None:
+        if self._app is None:
+            try:
+                self._app = await self.git.app_info()
+            except Exception as exc:
+                log.warning("reading the GitHub App failed", extra={"error": f"{type(exc).__name__}: {exc}"})
+        return self._app
+
+    async def overview(self, preflight_report: dict | None, *, refresh: bool = False) -> Overview:
+        installed = await self.installed(refresh=refresh)
+        names = set(self.exact) | {r for r in installed or [] if self.settings.repo_allowed(r)}
+        checked, checked_at = _ruleset_results(preflight_report)
+        rows = [RepoRow(name=n, installed=None if installed is None else n in installed,
+                        pipeline=self.settings.pipeline_for(n), release=self.settings.repo_releases.get(n),
+                        ruleset=checked.get(n), covered_by=self._covered_by(n))
+                for n in sorted(names, key=str.lower)]
+        not_allowed = sorted((r for r in installed or [] if not self.settings.repo_allowed(r)), key=str.lower)
+        patterns = [p for p in self.settings.allowed_repos if is_pattern(p)]
+        owners = sorted({p.split("/", 1)[0] for p in self.settings.allowed_repos if "/" in p
+                         and not is_pattern(p.split("/", 1)[0])})
+        return Overview(app=await self.app_info(), rows=rows, not_allowed=not_allowed, patterns=patterns,
+                        owners=owners, error=self._error,
+                        checked_at=checked_at)
+
+    def _covered_by(self, repo: str) -> str:
+        return next((p for p in self.settings.allowed_repos if fnmatch.fnmatchcase(repo, p)), "")
+
+
+def _ruleset_results(report: dict | None) -> tuple[dict[str, list[str]], str | None]:
+    for check in (report or {}).get("checks", []):
+        if check.get("name") == BRANCH_RULES_CHECK:
+            return dict(check.get("repos") or {}), (report or {}).get("ran_at")
+    return {}, (report or {}).get("ran_at")
+
+
+def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
+    """The rulesets that keep the sandbox token on claude/** branches in `repo`, by file name.
+
+    `taskpod-sandbox`: every branch except claude/** (and what the pipeline and the release need)
+    restricts creations, updates, deletions and force pushes. Repository admins can always bypass
+    it; the Taskpod App only for pull requests, so admins can merge from Taskpod but no token of
+    the App can push to those branches directly.
+
+    `taskpod-release` (promote releases only): the release branch is a fast-forward of a direct
+    push, so the App must be able to push it. That is also open to the sandbox token, which is
+    the price of one-click promote (README, "Merging and releases").
+    """
+    release = settings.repo_releases.get(repo)
+    exclude = ["refs/heads/claude/**"]
+    if settings.pipeline_for(repo) == "wavework":
+        exclude.append("refs/heads/__dolt_remote_info__")  # beads sync (README, Install step 1)
+    if release and release.type == "promote":
+        exclude.append(f"refs/heads/{release.to}")
+    admin = {"actor_id": REPOSITORY_ADMIN_ROLE, "actor_type": "RepositoryRole", "bypass_mode": "always"}
+    app = int(app_id) if str(app_id).isdigit() else app_id
+    out = {"taskpod-sandbox": {
+        "name": "taskpod-sandbox", "target": "branch", "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["~ALL"], "exclude": exclude}},
+        "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
+        "bypass_actors": [admin, {"actor_id": app, "actor_type": "Integration", "bypass_mode": "pull_request"}],
+    }}
+    if release and release.type == "promote":
+        out["taskpod-release"] = {
+            "name": "taskpod-release", "target": "branch", "enforcement": "active",
+            "conditions": {"ref_name": {"include": [f"refs/heads/{release.to}"], "exclude": []}},
+            "rules": [{"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
+            "bypass_actors": [admin, {"actor_id": app, "actor_type": "Integration", "bypass_mode": "always"}],
+        }
+    return out
