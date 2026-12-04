@@ -48,7 +48,7 @@ installation uses its own GitHub App; Taskpod can create it for you.
    ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
    ```
    ```bash
-   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.14 \
+   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.1.15 \
      -n taskpod-system --create-namespace -f my-values.yaml
    ```
    Helm prints how to open the task page and how to read the generated `admin` password.
@@ -119,10 +119,10 @@ public, so no pull secret is needed. To use your own build, set `image.<name>.re
 `tag`:
 
 ```bash
-docker build -t <registry>/taskpod-orchestrator:0.1.14 orchestrator
-docker build -t <registry>/taskpod-runner:0.1.14 runner
-docker build -t <registry>/taskpod-runner-wavework:0.1.14 -f runner/Dockerfile.wavework \
-  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.14 runner   # only for the wavework pipeline
+docker build -t <registry>/taskpod-orchestrator:0.1.15 orchestrator
+docker build -t <registry>/taskpod-runner:0.1.15 runner
+docker build -t <registry>/taskpod-runner-wavework:0.1.15 -f runner/Dockerfile.wavework \
+  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.1.15 runner   # only for the wavework pipeline
 ```
 
 The runner image is the sandbox. Teams can extend it with their language toolchains. The contract
