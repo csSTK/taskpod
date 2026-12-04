@@ -16,6 +16,7 @@ spec:
     spec:
       serviceAccountName: taskpod
       restartPolicy: Never
+      {{- with include "taskpod.imagePullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -30,4 +31,7 @@ spec:
             - {name: TASKPOD_SANDBOX_NAMESPACE, value: {{ .Values.sandbox.namespace | quote }}}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {}}]

@@ -21,7 +21,7 @@ from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus,
                                User)
-from taskpod.git.base import GitHostError, pr_number
+from taskpod.git.base import GitHostError, pr_number, valid_ref_name
 from taskpod.logs import audit
 from taskpod.redact import Redactor
 
@@ -43,6 +43,24 @@ _TOKEN_SHAPES = {
 }
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")  # no leading '-', '.' or '/'
+# Ticket keys become part of the work branch name: plain characters, no leading '.' or '-'.
+_TICKET = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$")
+
+
+def _valid_repo(name: str) -> bool:
+    """`owner/name`, neither part `.` or `..`."""
+    return bool(_REPO.match(name)) and all(part not in (".", "..") for part in name.split("/"))
+
+
+def _ticket_key(value: str | None) -> str | None:
+    """The stripped ticket key, None when empty; 422 when it would not fit in a Git ref."""
+    key = (value or "").strip()
+    if not key:
+        return None
+    if not _TICKET.match(key) or ".." in key or key.endswith((".", ".lock")):
+        raise ServiceError(422, "invalid_task", "That is not a valid ticket key: use letters, digits, "
+                                                "`-`, `_` and `.`, up to 100 characters.")
+    return key
 
 
 class ServiceError(Exception):
@@ -176,14 +194,15 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
     if not user.has_token:
         raise ServiceError(409, "no_token", "Save your Claude token before you submit a task.")
     repo_name = (repo_name or "").strip()
-    if not _REPO.match(repo_name) or not settings.repo_allowed(repo_name):
+    if not _valid_repo(repo_name) or not settings.repo_allowed(repo_name):
         raise ServiceError(403, "repo_not_allowed", f"{repo_name or 'This repository'} is not an allowed repository.")
     title, prompt = (title or "").strip(), (prompt or "").strip()
     if not title or not prompt:
         raise ServiceError(422, "invalid_task", "Title and prompt are required.")
     base_branch = (base_branch or "main").strip()
-    if not _BRANCH.match(base_branch) or ".." in base_branch:
+    if not _BRANCH.match(base_branch) or not valid_ref_name(base_branch):
         raise ServiceError(422, "invalid_task", "That is not a valid branch name.")
+    ticket_key = _ticket_key(ticket_key)
     dependency = None
     if (start_after or "").strip():
         dependency = await _dependency(s, user, repo_name, start_after)
@@ -191,7 +210,7 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
     await check_base_branch(git, repo_name, base_branch)
     task = await repo.create_task(
         s, user=user, repo=repo_name, title=title[:300], prompt=prompt, pipeline=settings.pipeline_for(repo_name),
-        ticket_key=(ticket_key or "").strip()[:100] or None, base_branch=base_branch, hold=hold or bool(dependency),
+        ticket_key=ticket_key, base_branch=base_branch, hold=hold or bool(dependency),
     )
     if dependency:
         await _wait_for(s, task, dependency, when)
@@ -444,13 +463,20 @@ async def request_merge(s: AsyncSession, settings: Settings, git, user: User, ta
         raise ServiceError(409, f"pr_{pr.state}", f"Pull request #{number} is {pr.state}; it cannot be merged.")
     if pr.head != task.work_branch:
         raise ServiceError(409, "pr_branch_changed", f"Pull request #{number} no longer uses the branch {task.work_branch}.")
+    if pr.base and pr.base != task.base_branch:
+        raise ServiceError(409, "pr_base_changed",
+                           f"Pull request #{number} now targets {pr.base}, not {task.base_branch}.")
+    if not pr.head_sha:
+        raise ServiceError(502, "git_host_error", f"Could not read the head commit of pull request #{number}.")
     task.merge_state = MergeState.REQUESTED
     task.merge_detail = None
     task.merge_requested_by = user.id
     task.merge_requested_at = repo.now()
+    task.merge_head_sha = pr.head_sha  # only this commit is merged (merging.decide)
     who = "its submitter" if task.user_id == user.id else f"admin {user.subject}"
-    await repo.add_event(s, task.id, "orchestrator", f"merge of pull request #{number} requested by {who}", Redactor())
-    audit(log, "merge_requested", user_id=str(user.id), task_id=str(task.id), pr=number)
+    await repo.add_event(s, task.id, "orchestrator",
+                         f"merge of pull request #{number} at {pr.head_sha[:12]} requested by {who}", Redactor())
+    audit(log, "merge_requested", user_id=str(user.id), task_id=str(task.id), pr=number, head=pr.head_sha)
     return task
 
 
@@ -463,6 +489,7 @@ async def stop_merge(s: AsyncSession, user: User, task_id: str) -> Task:
         raise ServiceError(409, "no_merge", "No merge of this pull request is waiting.")
     task.merge_state = None
     task.merge_detail = None
+    task.merge_head_sha = None
     await repo.add_event(s, task.id, "orchestrator", f"merge request withdrawn by {user.subject}", Redactor())
     audit(log, "merge_stopped", user_id=str(user.id), task_id=str(task.id))
     return task
@@ -504,10 +531,10 @@ def _check_repo_and_branch(settings: Settings, user: User, repo_name: str, base_
     if not user.has_token:
         raise ServiceError(409, "no_token", "Save your Claude token before you start a scoping chat.")
     repo_name = (repo_name or "").strip()
-    if not _REPO.match(repo_name) or not settings.repo_allowed(repo_name):
+    if not _valid_repo(repo_name) or not settings.repo_allowed(repo_name):
         raise ServiceError(403, "repo_not_allowed", f"{repo_name or 'This repository'} is not an allowed repository.")
     base_branch = (base_branch or "main").strip()
-    if not _BRANCH.match(base_branch) or ".." in base_branch:
+    if not _BRANCH.match(base_branch) or not valid_ref_name(base_branch):
         raise ServiceError(422, "invalid_scope", "That is not a valid branch name.")
     return repo_name, base_branch
 

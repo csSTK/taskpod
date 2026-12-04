@@ -72,6 +72,8 @@ class User(Base):
     token_saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     accepted_notice_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Bumped to revoke every session of the user (log out everywhere); sessions carry the epoch.
+    session_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -115,6 +117,9 @@ class Task(Base):
     merge_detail: Mapped[str | None] = mapped_column(Text)
     merge_requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     merge_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The PR head the merge was requested for (or Taskpod's own fix commit after it): only this
+    # commit is merged. A head pushed by anyone else stops the merge.
+    merge_head_sha: Mapped[str | None] = mapped_column(Text)
     merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

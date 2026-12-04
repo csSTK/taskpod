@@ -30,6 +30,7 @@ spec:
         {{- include "taskpod.labels" . | nindent 8 }}
         app.kubernetes.io/component: postgres
     spec:
+      {{- with include "taskpod.imagePullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 999
@@ -45,11 +46,14 @@ spec:
             - {name: POSTGRES_USER, value: taskpod}
             - {name: POSTGRES_DB, value: taskpod}
             - name: POSTGRES_PASSWORD
-              valueFrom: {secretKeyRef: {name: taskpod-generated, key: postgres-password}}
+              valueFrom: {secretKeyRef: {name: {{ include "taskpod.secretName" . }}, key: postgres-password}}
             - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
           ports: [{containerPort: 5432}]
+          # Read-only root: Postgres writes only its data volume, the socket directory and /tmp
+          # (checked with the postgres:16 image: first start with initdb, restart, the postStart hook).
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
           readinessProbe:
             exec: {command: ["pg_isready", "-U", "taskpod"]}
@@ -72,8 +76,10 @@ spec:
           volumeMounts:
             - {name: data, mountPath: /var/lib/postgresql/data}
             - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
       volumes:
         - {name: run, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
   volumeClaimTemplates:
     - metadata:
         name: data

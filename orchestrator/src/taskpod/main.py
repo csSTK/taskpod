@@ -12,8 +12,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from starlette.exceptions import HTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
+from taskpod import attachments, preflight
 from taskpod.api.routes import router as api_router
 from taskpod.auth import local, sessions
 from taskpod.config import Settings
@@ -23,6 +25,62 @@ from taskpod.ui import routes as ui
 
 log = logging.getLogger("taskpod.app")
 ISOLATION_REFRESH_SECONDS = 600
+# The largest request a client may send. The largest real one is a chat message with
+# MAX_PER_MESSAGE screenshots, base64 in JSON (~2.4 MB), next to a 10,000-character message;
+# 100,000-character prompts take at most ~600 KB even fully escaped.
+MAX_BODY = attachments.MAX_PER_MESSAGE * ((attachments.MAX_BYTES + 2) // 3 * 4) + 1024 * 1024
+
+
+class BodyTooLarge(HTTPException):
+    def __init__(self):
+        super().__init__(413, "Request body too large.")
+
+
+class BodyLimit:
+    """Rejects request bodies over `limit` bytes with 413, before anything parses them: by the
+    Content-Length header up front, and by counting for chunked bodies or a lying header."""
+
+    def __init__(self, app, limit: int):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        for name, value in scope["headers"]:
+            if name == b"content-length":
+                if not value.isdigit():
+                    return await _plain(send, 400, b"Invalid Content-Length.")
+                if int(value) > self.limit:
+                    return await _plain(send, 413, b"Request body too large.")
+        received, started = 0, False
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.limit:
+                    raise BodyTooLarge()  # an HTTPException: FastAPI and Starlette answer 413
+            return message
+
+        async def tracked_send(message):
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except BodyTooLarge:
+            if started:
+                raise
+            await _plain(send, 413, b"Request body too large.")
+
+
+async def _plain(send, status: int, body: bytes) -> None:
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode()), (b"connection", b"close")]})
+    await send({"type": "http.response.body", "body": body})
 
 
 def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: bool | None = None) -> FastAPI:
@@ -94,7 +152,8 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.cluster = cluster
     app.state.git = git
     app.state.isolation_mode = lambda: state["isolation"]
-    app.state.egress_warning = lambda: _egress_warning(state["preflight"])
+    app.state.egress_warning = lambda: " ".join(w for w in (
+        _egress_warning(state["preflight"]), preflight.branch_rules_warning(state["preflight"])) if w) or None
 
     async def preflight_report():
         reader = getattr(cluster, "read_preflight_report", None)
@@ -112,6 +171,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
         SessionMiddleware, secret_key=settings.session_secret, session_cookie="taskpod_session",
         max_age=sessions.SESSION_SECONDS, same_site="lax", https_only=settings.cookie_secure,
     )
+    app.add_middleware(BodyLimit, limit=MAX_BODY)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):

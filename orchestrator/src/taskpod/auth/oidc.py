@@ -34,18 +34,26 @@ def configure(app) -> None:
         client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256"},
     )
     app.state.oauth = oauth.create_client("taskpod")
+    if not settings.public_url:
+        log.error("OIDC login is disabled: set TASKPOD_PUBLIC_URL (the chart sets it from ingress.host)")
 
 
 def _callback_url(request: Request) -> str:
+    """Always from TASKPOD_PUBLIC_URL, never from the request: the Host and X-Forwarded-* headers
+    are the client's to choose."""
     public = request.app.state.settings.public_url
-    return f"{public}/auth/callback" if public else str(request.url_for("oidc_callback"))
+    if not public:
+        raise ServiceError(503, "oidc_not_configured",
+                           "OIDC login needs TASKPOD_PUBLIC_URL. Ask your Taskpod admin to set it.")
+    return f"{public}/auth/callback"
 
 
 @router.get("/auth/login")
 async def oidc_login(request: Request):
     if request.app.state.settings.auth_mode != "oidc":
         return RedirectResponse("/login", status_code=303)
-    return await request.app.state.oauth.authorize_redirect(request, _callback_url(request))
+    callback = _callback_url(request)
+    return await request.app.state.oauth.authorize_redirect(request, callback)
 
 
 @router.get("/auth/callback", name="oidc_callback")
@@ -64,7 +72,10 @@ async def oidc_callback(request: Request):
         raise ServiceError(401, "oidc_failed", "The identity provider sent no user id.")
     if settings.allowed_email_domains:
         domain = email.rsplit("@", 1)[-1] if "@" in email else ""
-        if domain not in settings.allowed_email_domains or claims.get("email_verified") is False:
+        # A missing email_verified counts as unverified: the domain proves nothing without it.
+        # Some providers (e.g. Amazon Cognito) send the string "true".
+        verified = claims.get("email_verified")
+        if domain not in settings.allowed_email_domains or not (verified is True or verified == "true"):
             audit(log, "login_rejected", subject=subject, reason="email_domain")
             raise ServiceError(403, "email_domain", "Your account is not allowed to use this Taskpod.")
 
@@ -85,5 +96,5 @@ async def oidc_callback(request: Request):
         else:
             user.email = email or user.email
             user.display_name = str(claims.get("name") or user.display_name)
-        sessions.login(request, user.id)
+        sessions.login(request, user)
     return RedirectResponse("/", status_code=303)

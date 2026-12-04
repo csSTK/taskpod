@@ -34,7 +34,12 @@ metadata:
 subjects: [{kind: ServiceAccount, name: taskpod, namespace: {{ .Release.Namespace }}}]
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: taskpod-orchestrator}
 ---
-# System namespace: the token vault (one Secret per user) and the preflight report.
+# System namespace: the token vault (one Secret per user), the preflight report and the egress
+# proxy's Service. The orchestrator gets its own Secrets (taskpod-generated, the GitHub App key, the
+# OIDC client secret) as environment variables from the kubelet, not through this Role.
+# The token Secrets are named per user (taskpod-user-<id>), so get/update/delete cannot be narrowed
+# by resourceNames, and RBAC has no name prefixes: this rule still reaches every Secret in the
+# release namespace, Helm's release Secrets included. Install Taskpod into a namespace of its own.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -44,6 +49,10 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "get", "list", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ["taskpod-egress-proxy"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["taskpod-preflight"]

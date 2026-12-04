@@ -12,6 +12,8 @@ WORKDIR="${TASKPOD_WORKDIR:-/work}"
 REPO_DIR="$WORKDIR/repo"
 PROMPT_FILE="${TASKPOD_PROMPT_FILE:-/task/prompt.md}"
 GIT_TOKEN_FILE="${TASKPOD_GIT_TOKEN_FILE:-/secrets/git/token}"
+CLAUDE_TOKEN_FILE="${TASKPOD_CLAUDE_TOKEN_FILE:-/secrets/claude/token}"
+CLAUDE_TOKEN_FD_VAR=""  # set when the credential goes to claude through a file descriptor
 TERMINATION_LOG="${TASKPOD_TERMINATION_LOG:-/dev/termination-log}"
 LIB_DIR="${TASKPOD_LIB_DIR:-/usr/local/lib/taskpod}"
 REMOTE_URL="${TASKPOD_GIT_REMOTE_URL:-https://${TASKPOD_GIT_HOST:-}/${TASKPOD_REPO:-}.git}"
@@ -122,6 +124,11 @@ has_result() {
 # run_claude <log file> <prompt> [extra claude flags...]
 # Runs one headless session. The full stream-json goes to the log file, readable lines to stdout.
 #
+# The prompt goes in on stdin, not as an argument: Linux caps one argument at 128 KiB
+# (MAX_ARG_STRLEN), and a task prompt with its clarifications can be larger. The credential is
+# read from the mounted token file through a file descriptor (CLAUDE_CODE_*_FILE_DESCRIPTOR), so
+# it is not in the environment of the runner or of the processes the agent starts.
+#
 # The session is over once Claude Code writes its `result` event, but the process does not
 # always exit then: a pending ScheduleWakeup or a background shell it started can keep it (or
 # a child holding its stdout) alive until the Job deadline. So claude runs in its own process
@@ -129,16 +136,22 @@ has_result() {
 # whole group is stopped. Leftover background processes are stopped in any case.
 run_claude() {
   local logfile="$1" prompt="$2" pid follower size last_size=-1 quiet_since=$SECONDS result_seen=""
+  local token_file=/dev/null fd_env=()
   shift 2
   : > "$logfile"
+  printf '%s' "$prompt" > "$logfile.prompt"
+  if [ -n "$CLAUDE_TOKEN_FD_VAR" ]; then
+    token_file="$CLAUDE_TOKEN_FILE"
+    fd_env=("${CLAUDE_TOKEN_FD_VAR}=3")
+  fi
   # Without job control a background child is not a group leader, so setsid execs claude in
-  # place: $pid is claude, and also its process group id.
-  setsid claude -p "$prompt" \
+  # place: $pid is claude, and also its process group id. (env execs too.)
+  env "${fd_env[@]}" setsid claude -p \
     --output-format stream-json --verbose \
     --max-turns "$MAX_TURNS" \
     --dangerously-skip-permissions \
     "$@" \
-    < /dev/null > "$logfile" 2> "$logfile.stderr" &
+    < "$logfile.prompt" > "$logfile" 2> "$logfile.stderr" 3< "$token_file" &
   pid=$!
   CLAUDE_PID=$pid
   CLAUDE_LOG_RUNNING="$logfile"
@@ -189,6 +202,19 @@ stop_claude() {
   sleep 0.2
 }
 
+# clear_stale_index_lock [dir]: removes the repository's index.lock (of the worktree in [dir])
+# when no git process is running. A git command killed with the agent's process group leaves it
+# behind, and every later `git add` or `git commit` then fails.
+clear_stale_index_lock() {
+  local lock comm
+  lock="$(git -C "${1:-.}" rev-parse --path-format=absolute --git-path index.lock 2>/dev/null)" || return 0
+  [ -e "$lock" ] || return 0
+  for comm in /proc/[0-9]*/comm; do
+    [ "$(cat "$comm" 2>/dev/null)" != git ] || { log "warning: ${lock} exists and git is running; leaving it"; return 0; }
+  done
+  rm -f "$lock" && log "removed a stale ${lock}"
+}
+
 # save_partial <reason> [push timeout]: after a failed or stopped run, commits whatever is in the
 # working tree as a clearly labelled WIP commit and pushes it to TASKPOD_WORK_BRANCH, and to no
 # other branch. Opens no pull request. Sets PARTIAL_BRANCH and PARTIAL_COMMIT once the remote
@@ -206,10 +232,11 @@ save_partial() {
     log "warning: not saving partial work: the work branch is the base branch"
     return 0
   fi
+  clear_stale_index_lock
   git add -A > /dev/null 2>&1 || true
   if ! git diff --cached --quiet 2>/dev/null; then
-    # --no-verify: a project's commit hooks must not reject unfinished work.
-    if ! git commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
+    # No hooks: a project's commit hooks must not reject unfinished work.
+    if ! git -c core.hooksPath=/dev/null commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
          -m "Unfinished work, saved automatically after the run stopped (${reason}). No pull request was opened." \
          -m "Task: ${TASKPOD_TASK_ID}" > /dev/null 2>&1; then
       log "warning: the partial work could not be committed"
@@ -224,7 +251,7 @@ save_partial() {
     if [ -n "$origin_head" ] && ! git merge-base --is-ancestor "$origin_head" "$head" 2>/dev/null; then
       if git merge-base --is-ancestor "$head" "$origin_head" 2>/dev/null; then
         head="$origin_head"
-      elif git merge --quiet --no-edit --no-verify "$origin_head" > /dev/null 2>&1; then
+      elif git -c core.hooksPath=/dev/null merge --quiet --no-edit --no-verify "$origin_head" > /dev/null 2>&1; then
         head="$(git rev-parse HEAD)"
       else
         git merge --abort > /dev/null 2>&1 || true
@@ -238,7 +265,7 @@ save_partial() {
     return 0
   fi
   log "saving partial work: pushing ${head} to ${TASKPOD_WORK_BRANCH} (no pull request)"
-  if retry timeout "$push_timeout" git push --quiet "$REMOTE_URL" "${head}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+  if retry timeout "$push_timeout" git push --quiet --no-verify "$REMOTE_URL" "${head}:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
     PARTIAL_BRANCH="$TASKPOD_WORK_BRANCH"
     PARTIAL_COMMIT="$head"
     log "partial work pushed to ${TASKPOD_WORK_BRANCH} (${head})"
@@ -260,15 +287,16 @@ save_worktrees() {
     # A rebase or merge in progress: go back to the branch's last commit; its commits stay.
     git -C "$wt" rebase --abort > /dev/null 2>&1 || true
     git -C "$wt" merge --abort > /dev/null 2>&1 || true
+    clear_stale_index_lock "$wt"
     git -C "$wt" add -A > /dev/null 2>&1 || true
     if ! git -C "$wt" diff --cached --quiet 2>/dev/null; then
-      git -C "$wt" commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
+      git -C "$wt" -c core.hooksPath=/dev/null commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
         -m "Unfinished work in ${wt##*/}, saved automatically after the run stopped. No pull request was opened." \
         -m "Task: ${TASKPOD_TASK_ID}" > /dev/null 2>&1 || log "warning: the work in ${wt##*/} could not be committed"
     fi
     wt_head="$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null)" || continue
     git merge-base --is-ancestor "$wt_head" "$head" 2>/dev/null && continue
-    if git merge --quiet --no-edit --no-verify "$wt_head" > /dev/null 2>&1; then
+    if git -c core.hooksPath=/dev/null merge --quiet --no-edit --no-verify "$wt_head" > /dev/null 2>&1; then
       head="$(git rev-parse HEAD)"
       log "keeping the unfinished work in ${wt##*/} ($(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null))"
     else
@@ -281,6 +309,7 @@ save_worktrees() {
 # fail_with_partial <result> <summary>: saves partial work, then finishes with the result. The
 # result is written first, so it survives even if the pod is killed during the push.
 fail_with_partial() {
+  trap - ERR
   write_result "$1" "" "$2"
   trap '' TERM  # a SIGTERM now must not interrupt the save; the kubelet's SIGKILL still ends it
   save_partial "$1"
@@ -337,7 +366,14 @@ classify() {
   fi
 }
 
-trap 'finish error "" "entrypoint failed unexpectedly at line $LINENO"' ERR
+# An unexpected failure. Once an agent may have changed the working tree (SAVE_ENABLED, until
+# its work is pushed), keep that work on the work branch as for any other failed run.
+on_err() {
+  local summary="entrypoint failed unexpectedly at line $1"
+  [ -z "$SAVE_ENABLED" ] || fail_with_partial error "$summary"
+  finish error "" "$summary"
+}
+trap 'on_err $LINENO' ERR
 
 if [ "$(id -u)" = "0" ]; then
   finish error "" "The runner must not run as root"
@@ -346,14 +382,25 @@ for var in TASKPOD_REPO TASKPOD_GIT_HOST TASKPOD_BASE_BRANCH TASKPOD_WORK_BRANCH
   [ -n "${!var:-}" ] || finish error "" "$var is not set"
 done
 # Exactly one credential (BUILD_SPEC 10.2): with both set, Claude Code uses ANTHROPIC_API_KEY.
+# The orchestrator mounts the credential as a file (CLAUDE_TOKEN_FILE); claude reads it through a
+# file descriptor. An environment variable (older orchestrators, local runs) is used as is.
+has_token_file() { [ -r "$CLAUDE_TOKEN_FILE" ] && [ -s "$CLAUDE_TOKEN_FILE" ]; }
 case "${TASKPOD_MODEL_AUTH:-subscription}" in
   subscription)
-    [ -z "${ANTHROPIC_API_KEY:-}" ] || finish error "" "ANTHROPIC_API_KEY must not be set in subscription mode" ;;
+    [ -z "${ANTHROPIC_API_KEY:-}" ] || finish error "" "ANTHROPIC_API_KEY must not be set in subscription mode"
+    if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+      has_token_file || finish token_rejected "" "No Claude token was given to the runner"
+      CLAUDE_TOKEN_FD_VAR=CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+    fi ;;
   api_key)
-    [ -n "${ANTHROPIC_API_KEY:-}" ] || finish token_rejected "" "No API key was given to the runner"
-    [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || finish error "" "CLAUDE_CODE_OAUTH_TOKEN must not be set in api_key mode" ;;
+    [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || finish error "" "CLAUDE_CODE_OAUTH_TOKEN must not be set in api_key mode"
+    if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+      has_token_file || finish token_rejected "" "No API key was given to the runner"
+      CLAUDE_TOKEN_FD_VAR=CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
+    fi ;;
   *) finish error "" "Unknown model auth: ${TASKPOD_MODEL_AUTH}" ;;
 esac
+unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
 
 # 1. Git identity and a credential helper that reads the token file on every call, so the
 #    orchestrator's refreshed token is picked up. The token never enters a URL or git config.
@@ -539,9 +586,9 @@ CLAUDE_LOG="$WORKDIR/claude.jsonl"
 SAVE_ENABLED=1
 run_claude "$CLAUDE_LOG" "$TASK_PROMPT"
 classify "$CLAUDE_LOG"
-# Any failure from here on keeps the agent's work on the work branch (plan_limit, max_turns, timeout).
+# Any failure from here on keeps the agent's work on the work branch (plan_limit, max_turns,
+# timeout), and so does an unexpected failure (on_err) or a SIGTERM before the push below is done.
 [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
-SAVE_ENABLED=""
 fi
 
 if [ -n "$MERGE_CONFLICTS" ]; then
@@ -552,8 +599,9 @@ if [ -n "$MERGE_CONFLICTS" ]; then
   done <<< "$MERGE_CONFLICTS"
   [ -z "$left" ] || finish merge_conflicts "" "Conflict markers are left in:${left}"
   if git rev-parse -q --verify MERGE_HEAD > /dev/null; then
+    clear_stale_index_lock
     git add -A
-    git commit --quiet --no-edit || finish merge_conflicts "" "Concluding the merge failed"
+    git -c core.hooksPath=/dev/null commit --quiet --no-edit --no-verify || finish merge_conflicts "" "Concluding the merge failed"
   fi
 fi
 if [ "${TASKPOD_MERGE_BASE:-}" = "1" ] \
@@ -563,20 +611,28 @@ fi
 
 step push "Commit and push ${TASKPOD_WORK_BRANCH}"
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.
+#    A killed git command may have left index.lock behind.
+clear_stale_index_lock
 git add -A
 if git diff --cached --quiet && [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then
   finish no_changes "" "$SUMMARY"
 fi
 
-# 5. Commit and push the work branch only.
+# 5. Commit and push the work branch only, without the project's Git hooks (husky and the like;
+#    core.hooksPath also covers prepare-commit-msg, which --no-verify leaves on): their checks
+#    ran, if at all, while the agent worked, and one that fails here, or needs a tool the
+#    sandbox lacks, must not cost the whole run.
 if ! git diff --cached --quiet; then
-  git commit --quiet -m "$TASKPOD_TITLE" -m "Task: $TASKPOD_TASK_ID"
+  git -c core.hooksPath=/dev/null commit --quiet --no-verify -m "$TASKPOD_TITLE" -m "Task: $TASKPOD_TASK_ID"
 fi
 COMMIT="$(git rev-parse HEAD)"
 log "pushing ${TASKPOD_WORK_BRANCH} (${COMMIT})"
-if ! retry git push --quiet origin "HEAD:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+if ! retry git push --quiet --no-verify origin "HEAD:refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1; then
+  # Partial work would go to the same branch the same way: no second push.
+  SAVE_ENABLED=""
   finish push_failed "$COMMIT" "git push of ${TASKPOD_WORK_BRANCH} failed"
 fi
+SAVE_ENABLED=""
 
 # 6. Result.
 finish ok "$COMMIT" "$SUMMARY"

@@ -72,8 +72,7 @@ def render(request: Request, name: str, user: User | None = None, status: int = 
 
 
 async def page_user(request: Request, s, *, notice: bool = True, admin: bool = False) -> User:
-    uid = sessions.session_user_id(request)
-    user = await s.get(User, uid) if uid else None
+    user = await sessions.current_user(request, s)
     if user is None:
         raise Redirect("/login")
     if not await sessions.csrf_ok(request):
@@ -83,6 +82,15 @@ async def page_user(request: Request, s, *, notice: bool = True, admin: bool = F
     if admin and not user.is_admin:
         raise ServiceError(403, "admin_only", "Only admins can open this page.")
     return user
+
+
+async def _form(request: Request):
+    """A POST's form, read only once the session is known to be valid. Uploads are parsed (and
+    file parts spooled to disk) only for logged-in users; page_user then checks the rest."""
+    async with _db(request) as s:
+        if await sessions.current_user(request, s) is None:
+            raise Redirect("/login")
+    return await sessions.read_form(request)
 
 
 def back(url: str) -> RedirectResponse:
@@ -102,21 +110,22 @@ async def login_page(request: Request):
 async def login_submit(request: Request):
     if request.app.state.settings.auth_mode != "local":
         return back("/login")
+    form = await sessions.read_form(request, max_files=0)  # before anyone is known: no uploads
     if not await sessions.csrf_ok(request):
         return render(request, "login.html", error="Your session expired. Try again.", status=403)
-    form = await request.form()
     async with _db(request) as s, s.begin():
         user = await local.authenticate(s, str(form.get("username", "")), str(form.get("password", "")))
         if user is None:
             return render(request, "login.html", error="Wrong user name or password.", status=401)
-        sessions.login(request, user.id)
+        sessions.login(request, user)
     return back("/")
 
 
 @router.post("/logout")
 async def logout(request: Request):
-    if await sessions.csrf_ok(request):
-        sessions.logout(request)
+    if sessions.session_user_id(request) and await sessions.csrf_ok(request):
+        async with _db(request) as s, s.begin():
+            await sessions.logout(request, s)
     return back("/login")
 
 
@@ -183,7 +192,7 @@ async def tasks_page(request: Request, status: str = "all"):
 
 @router.post("/tasks")
 async def tasks_submit(request: Request):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s:
         try:
             async with s.begin():
@@ -292,7 +301,7 @@ async def task_start(request: Request, task_id: str):
 
 @router.post("/tasks/{task_id}/start-after")
 async def task_start_after(request: Request, task_id: str):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         await service.set_dependency(s, request.app.state.settings, user, task_id,
@@ -304,14 +313,14 @@ async def task_start_after(request: Request, task_id: str):
 async def task_rerun(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
-        fresh = (await request.form()).get("fresh") == "1"
+        fresh = (await sessions.read_form(request)).get("fresh") == "1"
         await service.rerun_task(s, request.app.state.settings, user, task_id, fresh=fresh)
     return back(f"/tasks/{task_id}")
 
 
 @router.post("/tasks/{task_id}/revise")
 async def task_revise(request: Request, task_id: str):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         await service.revise_task(s, request.app.state.settings, request.app.state.git, user, task_id,
@@ -337,7 +346,7 @@ async def task_merge_stop(request: Request, task_id: str):
 
 @router.post("/tasks/{task_id}/answer")
 async def task_answer(request: Request, task_id: str):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         if "answers" in form:  # one free-text box (older pages)
@@ -370,7 +379,7 @@ async def scopes_page(request: Request):
 
 @router.post("/scope")
 async def scope_create(request: Request):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s:
         try:
             async with s.begin():
@@ -417,7 +426,7 @@ async def _render_scope(request: Request, s, user: User, scope_id: str, *, statu
 
 @router.post("/scope/{scope_id}/messages")
 async def scope_message(request: Request, scope_id: str):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s:
         try:
             async with s.begin():
@@ -451,7 +460,7 @@ async def scope_close(request: Request, scope_id: str):
 
 @router.post("/scope/{scope_id}/task")
 async def scope_task(request: Request, scope_id: str):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s:
         try:
             async with s.begin():
@@ -484,7 +493,7 @@ async def token_page(request: Request):
 
 @router.post("/token")
 async def token_save(request: Request):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s:
         try:
             async with s.begin():
@@ -526,7 +535,7 @@ async def releases_page(request: Request):
 
 @router.post("/releases")
 async def releases_create(request: Request):
-    form = await request.form()
+    form = await _form(request)
     repo_name = str(form.get("repo", ""))
     async with _db(request) as s:
         try:
@@ -559,7 +568,7 @@ async def admin_page(request: Request):
 
 @router.post("/admin/users")
 async def admin_create_user(request: Request):
-    form = await request.form()
+    form = await _form(request)
     async with _db(request) as s:
         try:
             async with s.begin():

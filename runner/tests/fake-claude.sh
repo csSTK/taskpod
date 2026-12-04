@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 # Stands in for `claude -p` in the entrypoint tests. FAKE_CLAUDE_MODE picks the behaviour;
 # the stream-json output comes from real CLI captures in fixtures/.
-printf '%s\0' "$@" > /out/claude-args
+# The prompt comes in on stdin (`claude -p` without a prompt argument), never as an argument.
+# /out/claude-args keeps the old layout for the tests: -p, the prompt, the other arguments.
+[ "$1" = -p ] && [ "${2:0:2}" = -- ] || { echo "fake claude: the prompt must come on stdin" >&2; exit 2; }
+prompt="$(cat)"
+printf '%s' "$prompt" > /out/claude-prompt
+printf '%s\0' "$@" > /out/claude-argv
+printf '%s\0' "$1" "$prompt" "${@:2}" > /out/claude-args
 env > /out/claude-env
+# The credential as Claude Code reads it from CLAUDE_CODE_{OAUTH_TOKEN,API_KEY}_FILE_DESCRIPTOR.
+for var in CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR; do
+  [ -z "${!var:-}" ] || printf '%s=%s' "$var" "$(cat "/proc/self/fd/${!var}")" > /out/claude-credential
+done
 case "${FAKE_CLAUDE_MODE:-edit}" in
   edit)      echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
   commit)    echo "hello" >> README.md; git add -A; git commit -qm "agent commit"; cat /fixtures/ok.jsonl ;;
@@ -37,6 +47,26 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   scope)     echo "stray edit" >> README.md
              jq -cn --arg r $'I read README.md.\nTASKPOD_SCOPE {"reply":"Which `README` section?","options":[{"label":"Top","recommended":true}],"draft":{"title":"Docs"}}' \
                '{type:"result",subtype:"success",is_error:false,num_turns:2,result:$r}' ;;
+  # Leaves failing Git hooks behind: a pre-commit hook, and a husky-style core.hooksPath whose
+  # prepare-commit-msg (not skipped by --no-verify) and pre-push hooks fail too.
+  hooks)     echo "hello" >> README.md
+             printf '#!/bin/sh\necho pre-commit failed >&2\nexit 1\n' > .git/hooks/pre-commit
+             mkdir -p .husky/_
+             for h in pre-commit prepare-commit-msg commit-msg pre-push; do
+               printf '#!/bin/sh\necho %s failed >&2\nexit 1\n' "$h" > ".husky/_/$h"
+             done
+             chmod +x .git/hooks/pre-commit .husky/_/*
+             git config core.hooksPath .husky/_
+             cat /fixtures/ok.jsonl ;;
+  # A git command killed with the agent leaves index.lock behind.
+  lock)      echo "hello" >> README.md; : > .git/index.lock; cat /fixtures/ok.jsonl ;;
+  # Commits, edits on, and leaves index.lock held by a process named git that outlives the
+  # session (its own session): the runner's own `git add` then fails after the agent's success.
+  busy_lock) echo "hello" >> README.md; git add -A; git commit -qm "agent commit"
+             echo "more" > more.txt
+             mkdir -p /tmp/busy && cp "$(command -v sleep)" /tmp/busy/git
+             setsid /tmp/busy/git 600 < /dev/null > /dev/null 2>&1 &
+             : > .git/index.lock; cat /fixtures/ok.jsonl ;;
   long)      echo "x" >> README.md
              summary="$(for i in $(seq 1 3000); do printf 'é"\n'; done)"
              jq -cn --arg r "$summary" '{type:"result",subtype:"success",is_error:false,result:$r}' ;;

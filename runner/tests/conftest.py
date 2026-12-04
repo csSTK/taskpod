@@ -19,8 +19,10 @@ def sandbox(tmp_path):
     git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=seed)
     git("push", "-q", str(remote), "main", cwd=seed)
 
-    for d in ("out", "task", "secrets"):
+    for d in ("out", "task", "secrets", "claude-secrets"):
         (tmp_path / d).mkdir()
+    # The Claude credential as the orchestrator mounts it (/secrets/claude/token), no newline.
+    (tmp_path / "claude-secrets" / "token").write_text("sk-ant-oat01-test")
     (tmp_path / "task" / "prompt.md").write_text("Add the line 'hello' to README.md\n")
     (tmp_path / "secrets" / "token").write_text("ghs_first_token_value_0000000000000000\n")
     for p in tmp_path.rglob("*"):

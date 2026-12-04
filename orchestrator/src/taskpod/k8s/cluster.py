@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 
 from kubernetes import client, config
@@ -17,6 +18,9 @@ from kubernetes.client.rest import ApiException
 
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, CONTAINER, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState, job_state_from, parse_log, pod_state_from
+
+# pod_logs(since=…) reads this much further back, for clock skew between the orchestrator and the node.
+LOG_SINCE_MARGIN_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -93,11 +97,17 @@ class Cluster:
         newest = max(pods.items, key=lambda p: p.metadata.creation_timestamp)
         return pod_state_from(newest, CONTAINER)
 
-    async def pod_logs(self, pod_name: str) -> list[LogLine]:
+    async def pod_logs(self, pod_name: str, since: datetime | None = None) -> list[LogLine]:
+        """The runner's log lines; with `since`, only those from about then on (a few seconds
+        earlier, against clock skew: the caller drops lines it already has)."""
+        extra = {}
+        if since is not None:  # the Python client has no sinceTime, only sinceSeconds
+            age = (datetime.now(timezone.utc) - since).total_seconds()
+            extra["since_seconds"] = max(1, math.ceil(age) + LOG_SINCE_MARGIN_SECONDS)
         try:
             raw = await self._call(
                 self._core.read_namespaced_pod_log, pod_name, self.sandbox_ns,
-                container=CONTAINER, timestamps=True,
+                container=CONTAINER, timestamps=True, **extra,
             )
         except ApiException as exc:
             if exc.status in (400, 404):  # container not started yet, or pod gone

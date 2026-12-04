@@ -1,8 +1,15 @@
 # Taskpod runner image (BUILD_SPEC 10.1).
 # Contract for custom images: provide `git`, `claude` and `/entrypoint.sh` behaving like this one.
-FROM ubuntu:24.04
+# Base pinned by digest (multi-arch index); Renovate updates tag and digest.
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
+# Claude Code native build, pinned by version and SHA-256 per architecture. The checksums are in
+# https://downloads.claude.ai/claude-code-releases/<version>/manifest.json (platforms.linux-x64 and
+# linux-arm64); update all three together.
 ARG CLAUDE_CODE_VERSION=2.1.311
+ARG CLAUDE_CODE_SHA256_AMD64=86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada
+ARG CLAUDE_CODE_SHA256_ARM64=2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3
+ARG TARGETARCH
 LABEL org.opencontainers.image.title="taskpod-runner" \
       io.taskpod.claude-code-version="${CLAUDE_CODE_VERSION}"
 
@@ -29,10 +36,25 @@ RUN groupadd --gid 10001 runner \
  && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/runner --shell /bin/bash runner \
  && mkdir -p /work && chown runner:runner /work
 
-# Official native installer, pinned. Installs into the runner user's home.
+# The native build, downloaded directly and checked against the pinned checksum, in the layout the
+# official installer (install.sh) creates: the binary under ~/.local/share/claude/versions and a
+# symlink in ~/.local/bin. install.sh itself is not used: it fetches the latest release first and
+# lets that one download the pinned version, so nothing pinned checks what runs.
 USER runner
-RUN curl -fsSL https://claude.ai/install.sh | bash -s "${CLAUDE_CODE_VERSION}" \
- && /home/runner/.local/bin/claude --version
+RUN set -eu; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) platform=linux-x64; sum="${CLAUDE_CODE_SHA256_AMD64}" ;; \
+      arm64) platform=linux-arm64; sum="${CLAUDE_CODE_SHA256_ARM64}" ;; \
+      *) echo "unsupported architecture" >&2; exit 1 ;; \
+    esac; \
+    dest="/home/runner/.local/share/claude/versions/${CLAUDE_CODE_VERSION}"; \
+    mkdir -p /home/runner/.local/share/claude/versions /home/runner/.local/bin; \
+    curl -fsSLo "${dest}" \
+      "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/${platform}/claude"; \
+    echo "${sum}  ${dest}" | sha256sum -c -; \
+    chmod 0755 "${dest}"; \
+    ln -s "${dest}" /home/runner/.local/bin/claude; \
+    /home/runner/.local/bin/claude --version
 USER root
 RUN ln -s /home/runner/.local/bin/claude /usr/local/bin/claude
 

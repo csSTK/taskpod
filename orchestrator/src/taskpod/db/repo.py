@@ -28,12 +28,21 @@ def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
 
 
 _REF_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+_DOTS = re.compile(r"\.{2,}")
+_SEPARATORS = re.compile(r"[-.]*-[-.]*")  # a dash with dots around it
+MAX_KEY = 60
 
 
 def work_branch_for(task_id: uuid.UUID, ticket_key: str | None) -> str:
-    """`claude/<ticket_key>-<short id>`, or `claude/task-<short id>`. Unique per task."""
+    """`claude/<ticket_key>-<short id>`, or `claude/task-<short id>`. Unique per task.
+
+    Always a valid Git ref name (`git check-ref-format`): the key keeps only letters, digits, `.`,
+    `_` and `-`, runs of dots become one, and it neither starts nor ends with a dot or dash. The
+    short id always follows it, so it can never end in `.lock`.
+    """
     short = task_id.hex[:8]
-    key = _REF_UNSAFE.sub("-", ticket_key or "").strip("-.")
+    key = _REF_UNSAFE.sub("-", ticket_key or "")
+    key = _SEPARATORS.sub("-", _DOTS.sub(".", key)).strip("-.")[:MAX_KEY].strip("-.")
     return f"claude/{key}-{short}" if key else f"claude/task-{short}"
 
 

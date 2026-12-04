@@ -55,6 +55,9 @@ PLAN_LIMIT_MAX_WAIT = timedelta(days=8)
 
 STAGE_RUNNER = "runner"
 STAGE_ORCHESTRATOR = "orchestrator"
+# Events that log retention keeps: the prompts of later attempts are rebuilt from them
+# (repo.question_rounds, revise.compose).
+KEPT_STAGES = ("questions", "answers", revise.STAGE)
 
 
 @dataclass(frozen=True)
@@ -175,6 +178,7 @@ class Worker:
     # tasks with a pending dependency: other `waiting` tasks are left alone.
 
     async def release_dependents(self, *, poll_merges: bool | None = None) -> None:
+        await self.cancel_orphaned_dependents()
         if poll_merges is None:
             poll_merges = time.monotonic() - self._last_merge_poll >= MERGE_POLL_SECONDS
         dep = aliased(Task)
@@ -215,6 +219,30 @@ class Worker:
                                      f"queued: task {task.depends_on.hex[:8]} {what}", Redactor())
                 audit(log, "task_released", task_id=str(task.id), depends_on=str(task.depends_on))
 
+    async def cancel_orphaned_dependents(self) -> None:
+        """Cancels `waiting` tasks whose dependency failed or was cancelled: they would never start.
+        Like any cancelled task without a PR they can run again, e.g. after the dependency did."""
+        dep = aliased(Task)
+        async with self.sessions() as s, s.begin():
+            rows = (await s.execute(
+                select(Task, dep.status).join(dep, dep.id == Task.depends_on)
+                .where(Task.status == TaskStatus.WAITING, Task.depends_pending.is_not(None),
+                       dep.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)))
+                .with_for_update(of=Task, skip_locked=True))).all()
+            for task, dep_status in rows:
+                detail = (f"Task {task.depends_on.hex[:8]}, which this task was set to start after, "
+                          f"{dep_status}. Run that task again, then run this one again.")
+                task.status = TaskStatus.CANCELLED
+                task.depends_pending = None
+                task.failure_detail = detail
+                task.finished_at = now()
+                await usage.end_attempt(s, task, "cancelled", task.finished_at)
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                     f"cancelled: task {task.depends_on.hex[:8]} it starts after {dep_status}",
+                                     Redactor())
+                audit(log, "task_cancelled", task_id=str(task.id), reason="dependency_" + dep_status,
+                      depends_on=str(task.depends_on))
+
     # Merging a task's pull request (BUILD_SPEC 9, "Merge"; taskpod.merging)
 
     async def advance_merges(self, *, poll: bool | None = None) -> None:
@@ -239,6 +267,8 @@ class Worker:
     async def _after_fix(self, s: AsyncSession, task: Task) -> None:
         if task.status == TaskStatus.DONE:
             task.merge_state = MergeState.FIXED
+            if task.commit_sha:  # Taskpod's own commit: the new head to merge, and nothing else
+                task.merge_head_sha = task.commit_sha
             await self._merge_event(s, task, f"{task.base_branch} merged into {task.work_branch}; "
                                              "waiting for the checks of the new head")
         elif task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
@@ -268,6 +298,9 @@ class Worker:
                 hours = self.settings.merge_wait_seconds / 3600
                 await self._merge_failed(s, task, f"Gave up after {hours:g} hours. "
                                                   f"Last state: {task.merge_detail or 'unknown'}")
+                return
+            if not self.settings.repo_allowed(task.repo):
+                await self._merge_failed(s, task, f"{task.repo} is no longer an allowed repository.")
                 return
             number = pr_number(task.pr_url)
             if number is None:
@@ -299,8 +332,12 @@ class Worker:
                 await self._merge_event(s, task, decision.detail)
                 await repo.queue_merge_fix(s, task, decision.detail)
             elif decision.action == "merge":
+                if merging.too_soon(task, at):  # unregistered checks would count as passed
+                    task.merge_detail = "Waiting for GitHub to register the checks of the pull request."
+                    return
                 try:
-                    merge_sha = await self.git.merge_pull_request(task.repo, number, pr.head_sha)
+                    # Only the pinned head: GitHub refuses the merge if the head moved meanwhile.
+                    merge_sha = await self.git.merge_pull_request(task.repo, number, task.merge_head_sha)
                 except MergeRefused as exc:
                     task.merge_detail = Redactor()(str(exc))[:2000]  # e.g. the head moved: read it again
                     return
@@ -403,8 +440,9 @@ class Worker:
                 await self._handle_result(s, task, pod)
                 return
             if job.failed_reason:
+                note = pod.pod_note() if pod is not None else ""
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
-                                   f"The Job failed: {job.failed_reason}")
+                                   f"The Job failed: {job.failed_reason}.{note}")
                 return
             if pod is not None and pod.waiting_reason in IMAGE_ERRORS:
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
@@ -478,11 +516,23 @@ class Worker:
         return select_isolation(self.settings.runtime_class, cached[1])
 
     async def _stream_logs(self, s: AsyncSession, task: Task, pod_name: str) -> None:
+        """Stores the runner's new log lines. Reads only from the last stored line on; lines at
+        exactly that time may be new too (several lines share a timestamp at microsecond
+        precision), so the first as many of them as are stored already are skipped."""
         last = await repo.last_event_time(s, task.id, STAGE_RUNNER)
+        stored_at_last = 0
+        if last is not None:
+            stored_at_last = await s.scalar(select(func.count()).select_from(TaskEvent).where(
+                TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_RUNNER, TaskEvent.at == last))
         redactor = Redactor()
-        for line in await self.cluster.pod_logs(pod_name):
-            if last is None or line.at > last:
-                await repo.add_event(s, task.id, STAGE_RUNNER, line.text, redactor, at=line.at)
+        for line in await self.cluster.pod_logs(pod_name, since=last):
+            if last is not None:
+                if line.at < last:
+                    continue
+                if line.at == last and stored_at_last > 0:
+                    stored_at_last -= 1
+                    continue
+            await repo.add_event(s, task.id, STAGE_RUNNER, line.text, redactor, at=line.at)
 
     async def _handle_result(self, s: AsyncSession, task: Task, pod, *, timed_out: bool = False) -> None:
         result = parse_termination_message(pod.termination_message)
@@ -497,7 +547,8 @@ class Worker:
             await self._check_partial_branch(s, task)
             reason = pod.terminated_reason or "no result"
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
-                               f"The runner ended without a result ({reason}, exit code {pod.exit_code})")
+                               f"The runner ended without a result ({reason}, exit code {pod.exit_code})."
+                               f"{pod.pod_note()}")
             return
         if not timed_out and await self._restart_early_death(s, task, pod, result):
             return
@@ -539,7 +590,7 @@ class Worker:
             await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result], result.summary)
         else:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
-                               result.summary or f"The runner reported {result.result!r}")
+                               (result.summary or f"The runner reported {result.result!r}") + pod.pod_note())
 
     # Early sandbox death (BUILD_SPEC 9): a pod killed right after it started, before the agent
     # did anything, gets a new pod for the same attempt. The restart count is the job name's
@@ -769,7 +820,7 @@ class Worker:
         if result is None:
             await self._end_scope_turn(s, sc, error=(
                 f"The agent's sandbox ended without a result ({pod.terminated_reason or 'no result'}, "
-                f"exit code {pod.exit_code})."))
+                f"exit code {pod.exit_code}).{pod.pod_note()}"))
             return
         if result.result != "ok":
             reasons = {"token_rejected": "Your Claude token was rejected. Save a new one under My token.",
@@ -941,14 +992,17 @@ class Worker:
     async def delete_old_events(self, batch: int = 10_000) -> int:
         """Log lines of tasks that finished more than `event_retention_days` ago; 0 keeps them.
 
-        The task row (status, failure, PR link, last questions and answers) stays. Deletes in
+        The task row (status, failure, PR link, last questions and answers) stays, and so do the
+        events a later attempt's prompt is rebuilt from (KEPT_STAGES: every round of questions and
+        answers, the revision requests), since a finished task can still be revised or merged. Deletes in
         batches so one run never writes a large burst of WAL on a nearly full volume.
         """
         if self.settings.event_retention_days <= 0:
             return 0
         cutoff = now() - timedelta(days=self.settings.event_retention_days)
         old = (select(TaskEvent.id).join(Task, Task.id == TaskEvent.task_id)
-               .where(Task.status.in_(TaskStatus.TERMINAL), Task.finished_at < cutoff).limit(batch))
+               .where(Task.status.in_(TaskStatus.TERMINAL), Task.finished_at < cutoff,
+                      TaskEvent.stage.not_in(KEPT_STAGES)).limit(batch))
         total = 0
         while True:
             async with self.sessions() as s, s.begin():

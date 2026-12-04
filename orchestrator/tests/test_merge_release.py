@@ -47,6 +47,14 @@ async def web(sessions, cluster, git):
         await c.aclose()
 
 
+async def settle(app, task_id):
+    """Moves the merge request and the last attempt back past merging.SETTLE_SECONDS."""
+    back = timedelta(seconds=merging.SETTLE_SECONDS + 1)
+    async with app.state.sessions() as s, s.begin():
+        await s.execute(update(Task).where(Task.id == task_id).values(
+            merge_requested_at=Task.merge_requested_at - back, finished_at=Task.finished_at - back))
+
+
 def job_env(cluster, job):
     return {e["name"]: e.get("value") for e in
             cluster.jobs[job].manifest["spec"]["template"]["spec"]["containers"][0]["env"]}
@@ -80,6 +88,9 @@ async def test_admin_merges_a_clean_pull_request_and_its_branch_is_deleted(web, 
     assert git.merges == []
 
     git.checks = CheckStatus()
+    await worker.advance_merges(poll=True)  # requested just now: CI may not have registered its checks
+    assert (await admin.get(url)).json()["merge_state"] == "requested" and git.merges == []
+    await settle(app, task["id"])
     await worker.advance_merges(poll=True)
     merged = (await admin.get(url)).json()
     assert merged["merge_state"] == "merged" and merged["merged_at"]
@@ -133,7 +144,8 @@ async def test_conflicts_get_one_fix_attempt_then_the_merge(web, cluster, git):
 
     git.mergeable[number] = "clean"
     cluster.start_pod(job)
-    cluster.terminate(job, json.dumps({"result": "ok", "commit": "1234567890ab", "summary": "Resolved README."}))
+    # The fix attempt's commit is the new head of the PR (the fake reports a fixed head).
+    cluster.terminate(job, json.dumps({"result": "ok", "commit": f"{number:040d}", "summary": "Resolved README."}))
     await worker.tick()
     await worker.tick()  # pushing -> done, comments on the PR
     await worker.advance_merges(poll=False)
@@ -144,9 +156,7 @@ async def test_conflicts_get_one_fix_attempt_then_the_merge(web, cluster, git):
 
     await worker.advance_merges(poll=True)  # still settling: GitHub registers the new checks
     assert git.merges == []
-    async with app.state.sessions() as s, s.begin():
-        await s.execute(update(Task).where(Task.id == t["id"]).values(
-            finished_at=Task.finished_at - timedelta(seconds=merging.SETTLE_SECONDS + 1)))
+    await settle(app, t["id"])
     await worker.advance_merges(poll=True)
     assert git.merges == [(number, f"{number:040d}")]
     assert (await admin.get(url)).json()["merge_state"] == "merged"
@@ -202,12 +212,13 @@ async def test_without_checks_permission_githubs_state_decides(web, cluster, git
     t = (await admin.get(url)).json()
     assert t["merge_state"] == "requested" and "Checks: read" in t["merge_detail"]
     git.mergeable[number] = "clean"
+    await settle(app, task["id"])
     await worker.advance_merges(poll=True)
     assert (await admin.get(url)).json()["merge_state"] == "merged"
 
 
 def test_decide_blocked_and_unknown():
-    task = Task(work_branch="claude/x", base_branch="main", merge_state="requested")
+    task = Task(work_branch="claude/x", base_branch="main", merge_state="requested", merge_head_sha="s")
     from taskpod.git.base import PullRequestState
     pr = PullRequestState(number=1, state="open", head="claude/x", url="", head_sha="s", mergeable_state="unknown")
     assert merging.decide(task, pr, CheckStatus()).action == "wait"

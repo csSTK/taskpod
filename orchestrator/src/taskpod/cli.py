@@ -82,8 +82,17 @@ def cmd_serve(args) -> None:
         Cluster(settings.sandbox_namespace, settings.system_namespace),
         GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host),
     )
-    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*",
-                log_config=None, access_log=False)
+    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True,
+                forwarded_allow_ips=forwarded_allow_ips(os.environ), log_config=None, access_log=False)
+
+
+def forwarded_allow_ips(env) -> str:
+    """Peers whose X-Forwarded-For/-Proto headers are trusted: TASKPOD_FORWARDED_ALLOW_IPS, a
+    comma-separated list of IPs or CIDRs (e.g. the ingress controller's pod network), or `*`.
+    Default: only 127.0.0.1, so a client can't pick its own address or scheme. Nothing that
+    matters for security reads them: the OIDC redirect URI comes from TASKPOD_PUBLIC_URL and
+    redirects are relative; with the default, logs show the ingress controller's address."""
+    return env.get("TASKPOD_FORWARDED_ALLOW_IPS", "").strip() or "127.0.0.1"
 
 
 def cmd_preflight(args) -> None:

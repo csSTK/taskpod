@@ -7,6 +7,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Mapping
 
 MODEL_AUTH_VALUES = ("subscription", "api_key", "bedrock", "vertex")
@@ -84,6 +85,72 @@ def _env_vars(value: object, name: str) -> dict[str, str]:
     return out
 
 
+# Kubernetes resource quantities (k8s.io/apimachinery resource.Quantity), enough for task pods.
+_QUANTITY = re.compile(r"^([+]?[0-9]+(?:\.[0-9]*)?|[+]?\.[0-9]+)([a-zA-Z]{0,2}|[eE][+-]?[0-9]+)$")
+_QUANTITY_SUFFIXES = {
+    "": 1, "m": Decimal("0.001"), "k": 10**3, "M": 10**6, "G": 10**9, "T": 10**12, "P": 10**15, "E": 10**18,
+    "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "Pi": 2**50, "Ei": 2**60,
+}
+_RESOURCE_NAME = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_./]*[A-Za-z0-9])?$")
+
+
+def parse_quantity(value: object) -> Decimal:
+    """A Kubernetes quantity ("500m", "4Gi", "2", 1.5) as a number. Raises ValueError."""
+    if isinstance(value, bool):
+        raise ValueError(f"{value!r} is not a quantity")
+    m = _QUANTITY.match(str(value).strip())
+    if not m:
+        raise ValueError(f"{value!r} is not a quantity")
+    number, suffix = m.groups()
+    try:
+        base = Decimal(number)
+    except InvalidOperation as exc:
+        raise ValueError(f"{value!r} is not a quantity") from exc
+    if suffix[:1] in ("e", "E"):
+        return base * (Decimal(10) ** int(suffix[1:]))
+    if suffix not in _QUANTITY_SUFFIXES:
+        raise ValueError(f"{value!r} has an unknown unit {suffix!r}")
+    return base * _QUANTITY_SUFFIXES[suffix]
+
+
+def _resources(value: dict) -> dict:
+    """sandbox.resources: {requests: {name: quantity}, limits: {name: quantity}}. The orchestrator
+    merges it over its defaults (k8s/jobs.py), so a null value drops a default. Numbers (Helm's
+    toJson keeps them) become strings."""
+    name = "TASKPOD_SANDBOX_RESOURCES"
+    unknown = set(value) - {"requests", "limits"}
+    if unknown:
+        raise ConfigError(f"{name}: unknown keys {', '.join(sorted(unknown))} (only requests and limits)")
+    out: dict[str, dict[str, str | None]] = {}
+    for section in ("requests", "limits"):
+        raw = value.get(section)
+        if raw is None:
+            continue
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{name}.{section} must map resource names to quantities")
+        values: dict[str, str | None] = {}
+        for key, quantity in raw.items():
+            if not isinstance(key, str) or not _RESOURCE_NAME.match(key):
+                raise ConfigError(f"{name}.{section}: {key!r} is not a resource name")
+            if quantity is None:
+                values[key] = None
+                continue
+            if isinstance(quantity, (dict, list)):
+                raise ConfigError(f"{name}.{section}.{key} must be a quantity such as 2Gi or 500m")
+            try:
+                if parse_quantity(quantity) < 0:
+                    raise ValueError("negative")
+            except ValueError as exc:
+                raise ConfigError(f"{name}.{section}.{key}: {quantity!r} is not a quantity such as 2Gi or 500m") from exc
+            values[key] = str(quantity)
+        out[section] = values
+    for key, request in out.get("requests", {}).items():
+        limit = out.get("limits", {}).get(key)
+        if request is not None and limit is not None and parse_quantity(request) > parse_quantity(limit):
+            raise ConfigError(f"{name}: the {key} request {request} is above its limit {limit}")
+    return out
+
+
 @dataclass(frozen=True)
 class ReleaseConfig:
     """How a repository is released (git.repoReleases, BUILD_SPEC 9 "Releases").
@@ -154,6 +221,7 @@ class Settings:
     max_parallel_per_user: int = 2
     wavework_max_parallel_per_user: int = 1
     egress_proxy_url: str = ""
+    image_pull_secrets: list[str] = field(default_factory=list)
     pipeline_default: str = "plain"
     repo_pipelines: dict[str, str] = field(default_factory=dict)
     repo_releases: dict[str, ReleaseConfig] = field(default_factory=dict)
@@ -243,6 +311,7 @@ class Settings:
             max_parallel_per_user=_int(env, "TASKPOD_MAX_PARALLEL_PER_USER", 2),
             wavework_max_parallel_per_user=_int(env, "TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER", 1),
             egress_proxy_url=env.get("TASKPOD_EGRESS_PROXY_URL", ""),
+            image_pull_secrets=pull_secret_names(env.get("TASKPOD_IMAGE_PULL_SECRETS", "")),
             pipeline_default=pipeline_default,
             repo_pipelines=repo_pipelines,
             repo_releases=_releases(_json_object(env, "TASKPOD_REPO_RELEASES")),
@@ -264,7 +333,7 @@ class Settings:
             oidc_client_id=env.get("TASKPOD_OIDC_CLIENT_ID", ""),
             oidc_client_secret=env.get("TASKPOD_OIDC_CLIENT_SECRET", ""),
             public_url=env.get("TASKPOD_PUBLIC_URL", "").rstrip("/"),
-            sandbox_resources=_json_object(env, "TASKPOD_SANDBOX_RESOURCES"),
+            sandbox_resources=_resources(_json_object(env, "TASKPOD_SANDBOX_RESOURCES")),
             sandbox_env=_env_vars(_json_object(env, "TASKPOD_SANDBOX_ENV"), "TASKPOD_SANDBOX_ENV"),
             sandbox_repo_env={
                 repo: _env_vars(repo_vars, f"TASKPOD_SANDBOX_REPO_ENV[{repo}]")
@@ -309,3 +378,8 @@ class Settings:
     @property
     def max_timeout_seconds(self) -> int:
         return max(self.task_timeout_seconds, self.wavework_timeout_seconds)
+
+
+def pull_secret_names(value: str) -> list[str]:
+    """TASKPOD_IMAGE_PULL_SECRETS: comma-separated Secret names, set by the chart from image.pullSecrets."""
+    return [n.strip() for n in value.split(",") if n.strip()]

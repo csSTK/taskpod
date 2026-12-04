@@ -7,6 +7,7 @@ reaches a sandbox.
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime
 from urllib.parse import quote
@@ -15,12 +16,20 @@ import httpx
 import jwt
 
 from taskpod.git.base import (REVISION_MARKER, CheckStatus, Comparison, Feedback, GitHostError, MergeRefused,
-                              PullRequestSpec, PullRequestState, Release)
+                              PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
 
 # Only feedback from people with write access to the repository reaches the agent: on a public
 # repository anyone can comment, and the run uses the submitter's Claude seat and push token.
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 MAX_PAGES = 10
+# Check runs and commit statuses are read up to this many pages of 100; past that the rest count
+# as pending, so a merge never goes ahead on checks Taskpod did not see.
+MAX_CHECK_PAGES = 10
+TOO_MANY_CHECKS = "(more checks than Taskpod reads)"
+# Branch names the ruleset check asks GitHub about; they never need to exist.
+RULES_PROBE_BRANCH = "taskpod-ruleset-check"
+RULES_PROBE_WORK_BRANCH = "claude/taskpod-ruleset-check"
+_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Check run conclusions that count as passed; anything else that is completed failed.
 PASSED_CONCLUSIONS = ("success", "neutral", "skipped")
 # A push that changes .github/workflows needs this App permission on top of Contents.
@@ -30,6 +39,20 @@ WORKFLOWS_HINT = (" If the change touches .github/workflows, the GitHub App also
 
 def api_base_for(host: str) -> str:
     return "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
+
+
+def _check_repo(repo: str) -> None:
+    """owner/name only: no `.` or `..` part that would move an API path to another endpoint."""
+    if not _REPO.match(repo or "") or any(part in (".", "..") for part in repo.split("/")):
+        raise GitHostError(f"not a repository name: {repo!r}")
+
+
+def _ref(ref: str) -> str:
+    """A branch or tag name for an API URL path: a valid Git ref name, percent-encoded except '/'.
+    Raises GitHostError for anything else, so a ref cannot reach another API endpoint."""
+    if not valid_ref_name(ref):
+        raise GitHostError(f"not a valid branch or tag name: {ref!r}")
+    return quote(ref, safe="/")
 
 
 class GitHubApp:
@@ -56,7 +79,11 @@ class GitHubApp:
         except httpx.HTTPError as exc:
             raise GitHostError(f"{method} {url}: {type(exc).__name__}") from exc
 
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
     async def _installation_token(self, repo: str, permissions: dict[str, str]) -> str:
+        _check_repo(repo)
         app_jwt = self._app_jwt()
         resp = await self._request("GET", f"/repos/{repo}/installation", app_jwt)
         if resp.status_code == 404:
@@ -142,7 +169,8 @@ class GitHubApp:
             mergeable_state = "unknown"  # GitHub computes it in the background after a push
         return PullRequestState(number=number, state=state, head=head.get("ref", "") if same_repo else "",
                                 url=data.get("html_url", ""), head_sha=str(head.get("sha") or ""),
-                                mergeable_state=mergeable_state)
+                                mergeable_state=mergeable_state,
+                                base=str((data.get("base") or {}).get("ref") or ""))
 
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
         token = await self._installation_token(repo, {"pull_requests": "read"})
@@ -181,8 +209,9 @@ class GitHubApp:
     async def delete_branch(self, repo: str, branch: str) -> bool:
         if not branch.startswith("claude/"):
             raise GitHostError(f"refusing to delete {branch}: not a Taskpod work branch")
+        path = f"/repos/{repo}/git/refs/heads/{_ref(branch)}"
         token = await self._installation_token(repo, {"contents": "write"})
-        resp = await self._request("DELETE", f"/repos/{repo}/git/refs/heads/{branch}", token)
+        resp = await self._request("DELETE", path, token)
         if resp.status_code == 204:
             return True
         if resp.status_code in (404, 422):  # already gone
@@ -190,8 +219,10 @@ class GitHubApp:
         raise GitHostError(f"could not delete {branch} (HTTP {resp.status_code}) {_message(resp)}".strip())
 
     async def branch_exists(self, repo: str, branch: str) -> bool:
+        if not valid_ref_name(branch):
+            return False  # no branch can have this name
         token = await self._installation_token(repo, {"contents": "read"})
-        resp = await self._request("GET", f"/repos/{repo}/git/ref/heads/{branch}", token)
+        resp = await self._request("GET", f"/repos/{repo}/git/ref/heads/{_ref(branch)}", token)
         if resp.status_code == 200:
             return True
         if resp.status_code == 404:
@@ -205,31 +236,46 @@ class GitHubApp:
 
     # Merging and releasing (BUILD_SPEC 9, "Merge" and "Releases")
 
+    async def _all_pages(self, url: str, token: str, key: str, what: str,
+                         params: dict | None = None) -> tuple[list[dict], bool]:
+        """Items under `key` of every page of an endpoint that answers {total_count, key: [...]}, up
+        to MAX_CHECK_PAGES pages of 100. The flag is True when there were more than that."""
+        items: list[dict] = []
+        for page in range(1, MAX_CHECK_PAGES + 1):
+            resp = await self._request("GET", url, token, params={**(params or {}), "per_page": 100, "page": page})
+            if resp.status_code != 200:
+                raise GitHostError(f"could not read {what} (HTTP {resp.status_code}) {_message(resp)}".strip())
+            data = resp.json()
+            batch = data.get(key) or []
+            items += batch
+            total = data.get("total_count")
+            if len(batch) < 100 or (isinstance(total, int) and len(items) >= total):
+                return items, False
+        return items, True
+
     async def check_status(self, repo: str, sha: str) -> CheckStatus:
         token = await self._installation_token(repo, {"checks": "read", "statuses": "read"})
         pending: list[str] = []
         failed: list[str] = []
-        resp = await self._request("GET", f"/repos/{repo}/commits/{sha}/check-runs", token,
-                                   params={"per_page": 100, "filter": "latest"})
-        if resp.status_code != 200:
-            raise GitHostError(f"could not read the checks of {sha[:12]} (HTTP {resp.status_code}) "
-                               f"{_message(resp)}".strip())
-        for run in resp.json().get("check_runs") or []:
+        commit = quote(sha, safe="")
+        runs, more_runs = await self._all_pages(f"/repos/{repo}/commits/{commit}/check-runs", token, "check_runs",
+                                                f"the checks of {sha[:12]}", {"filter": "latest"})
+        for run in runs:
             name = str(run.get("name") or "check")
             if run.get("status") != "completed":
                 pending.append(name)
             elif run.get("conclusion") not in PASSED_CONCLUSIONS:
                 failed.append(name)
-        resp = await self._request("GET", f"/repos/{repo}/commits/{sha}/status", token)
-        if resp.status_code != 200:
-            raise GitHostError(f"could not read the statuses of {sha[:12]} (HTTP {resp.status_code}) "
-                               f"{_message(resp)}".strip())
-        for st in resp.json().get("statuses") or []:
+        statuses, more_statuses = await self._all_pages(f"/repos/{repo}/commits/{commit}/status", token, "statuses",
+                                                        f"the statuses of {sha[:12]}")
+        for st in statuses:
             name = str(st.get("context") or "status")
             if st.get("state") == "pending":
                 pending.append(name)
             elif st.get("state") in ("failure", "error"):
                 failed.append(name)
+        if more_runs or more_statuses:
+            pending.append(TOO_MANY_CHECKS)
         return CheckStatus(pending=tuple(sorted(set(pending))), failed=tuple(sorted(set(failed))))
 
     async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:
@@ -247,16 +293,17 @@ class GitHubApp:
 
     async def _commit_sha(self, repo: str, ref: str, token: str) -> str:
         resp = await self._client.request(
-            "GET", f"/repos/{repo}/commits/{quote(ref, safe='/')}",
+            "GET", f"/repos/{repo}/commits/{_ref(ref)}",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github.sha"})
         if resp.status_code != 200:
             raise GitHostError(f"could not resolve {ref} (HTTP {resp.status_code}) {_message(resp)}".strip())
         return resp.text.strip()
 
     async def compare(self, repo: str, base: str, head: str) -> Comparison:
+        path = f"/repos/{repo}/compare/{_ref(base)}...{_ref(head)}"
         token = await self._installation_token(repo, {"contents": "read"})
         resp = await self._request(
-            "GET", f"/repos/{repo}/compare/{quote(base, safe='/')}...{quote(head, safe='/')}", token,
+            "GET", path, token,
             params={"per_page": 100})
         if resp.status_code != 200:
             raise GitHostError(f"could not compare {base} with {head} (HTTP {resp.status_code}) "
@@ -272,8 +319,9 @@ class GitHubApp:
                           behind_by=int(data.get("behind_by") or 0), head_sha=head_sha, commits=commits)
 
     async def fast_forward(self, repo: str, branch: str, sha: str) -> None:
+        path = f"/repos/{repo}/git/refs/heads/{_ref(branch)}"
         token = await self._installation_token(repo, {"contents": "write"})
-        resp = await self._request("PATCH", f"/repos/{repo}/git/refs/heads/{quote(branch, safe='/')}", token,
+        resp = await self._request("PATCH", path, token,
                                    json={"sha": sha, "force": False})
         if resp.status_code != 200:
             hint = WORKFLOWS_HINT if resp.status_code in (403, 422) else ""
@@ -291,8 +339,9 @@ class GitHubApp:
         return Release(tag=str(data.get("tag_name") or ""), url=str(data.get("html_url") or ""))
 
     async def tag_exists(self, repo: str, tag: str) -> bool:
+        path = f"/repos/{repo}/git/ref/tags/{_ref(tag)}"
         token = await self._installation_token(repo, {"contents": "read"})
-        resp = await self._request("GET", f"/repos/{repo}/git/ref/tags/{quote(tag, safe='/')}", token)
+        resp = await self._request("GET", path, token)
         if resp.status_code == 200:
             return True
         if resp.status_code == 404:
@@ -300,12 +349,49 @@ class GitHubApp:
         raise GitHostError(f"could not look up tag {tag} (HTTP {resp.status_code}) {_message(resp)}".strip())
 
     async def create_release(self, repo: str, tag: str, sha: str) -> str:
+        _ref(tag)
         token = await self._installation_token(repo, {"contents": "write"})
         resp = await self._request("POST", f"/repos/{repo}/releases", token, json={
             "tag_name": tag, "target_commitish": sha, "name": tag, "generate_release_notes": True})
         if resp.status_code != 201:
             raise GitHostError(f"could not create release {tag} (HTTP {resp.status_code}) {_message(resp)}".strip())
         return str(resp.json().get("html_url") or "")
+
+    # The claude/** ruleset (README, Install step 1), checked with read-only calls
+
+    async def _rule_types(self, repo: str, branch: str, token: str) -> frozenset[str]:
+        rules = await self._list(f"/repos/{repo}/rules/branches/{_ref(branch)}", token)
+        return frozenset(str(r.get("type") or "") for r in rules if isinstance(r, dict))
+
+    async def push_rules(self, repo: str) -> PushRules:
+        token = await self._installation_token(repo, {"contents": "read", "metadata": "read"})
+        resp = await self._request("GET", f"/repos/{repo}", token)
+        if resp.status_code != 200:
+            raise GitHostError(f"could not read {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
+        default = str(resp.json().get("default_branch") or "main")
+        resp = await self._request("GET", f"/repos/{repo}/branches/{_ref(default)}", token)
+        protected = resp.status_code == 200 and bool(resp.json().get("protected"))
+        return PushRules(
+            repo=repo, default_branch=default,
+            default_branch_rules=await self._rule_types(repo, default, token),
+            default_branch_protected=protected,
+            other_branch_rules=await self._rule_types(repo, RULES_PROBE_BRANCH, token),
+            work_branch_rules=await self._rule_types(repo, RULES_PROBE_WORK_BRANCH, token),
+        )
+
+    async def installed_repos(self) -> list[str]:
+        app_jwt = self._app_jwt()
+        found: list[str] = []
+        for inst in await self._list("/app/installations", app_jwt):
+            resp = await self._request("POST", f"/app/installations/{inst['id']}/access_tokens", app_jwt,
+                                       json={"permissions": {"metadata": "read"}})
+            if resp.status_code != 201:
+                raise GitHostError(f"could not mint an installation token (HTTP {resp.status_code}) "
+                                   f"{_message(resp)}".strip())
+            repos, _ = await self._all_pages("/installation/repositories", resp.json()["token"], "repositories",
+                                             "the installation's repositories")
+            found += [str(r["full_name"]) for r in repos if isinstance(r, dict) and r.get("full_name")]
+        return sorted(set(found))
 
 
 def _feedback(item: dict, kind: str, at: str | None, body: str, **extra) -> Feedback | None:

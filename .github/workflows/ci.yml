@@ -1,13 +1,16 @@
 # Unit tests, runner image tests and chart checks on every pull request to main (plus manual runs).
 # No separate run on the push to main: a PR run already tests the merge result, so the push run was a duplicate.
 # The end-to-end suites need a cluster, a GitHub App and a Claude token; they run on kind
-# (tests/e2e, see README). Images are built here but not pushed; release.yml publishes them.
+# (tests/e2e, see README). Images are built here but not pushed; release.yml publishes them, and
+# calls this workflow first so a release only ships what passes these tests.
+# Actions are pinned to commit SHAs (Renovate updates them, renovate.json).
 name: ci
 
 on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 # A new push to a PR cancels the still-running run of the previous push; manual runs are never cancelled.
 concurrency:
@@ -23,7 +26,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
         env:
           POSTGRES_USER: taskpod
           POSTGRES_PASSWORD: taskpod
@@ -32,8 +35,10 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U taskpod" --health-interval 2s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: pip install -e "orchestrator[dev]" pyflakes
@@ -43,10 +48,10 @@ jobs:
         env:
           TASKPOD_TEST_DATABASE_URL: postgresql+asyncpg://taskpod:taskpod@localhost:5432/taskpod
         run: python -m pytest -q
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # Layer cache in the Actions cache (one scope per image, so the images do not evict each other's layers).
       - name: Orchestrator image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: orchestrator
           push: false
@@ -60,15 +65,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: pip install pytest
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # `load: true` puts the images into the runner's Docker daemon for the entrypoint tests below.
       - name: Runner image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: runner
           load: true
@@ -84,7 +91,7 @@ jobs:
         run: python -m pytest -q -p no:asyncio
       - name: shellcheck
         run: shellcheck -x -P SCRIPTDIR runner/entrypoint.sh runner/wavework.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Chart lint and render
         run: |
           cat > /tmp/values.yaml <<'VALUES'
@@ -100,7 +107,29 @@ jobs:
           helm template taskpod chart/taskpod -n taskpod-system -f /tmp/values.yaml \
             --set auth.mode=oidc --set auth.oidc.issuer=https://idp.example.com \
             --set auth.oidc.clientId=taskpod --set auth.oidc.clientSecretRef=taskpod-oidc \
-            --set ingress.enabled=true --set ingress.host=taskpod.example.com > /dev/null
+            --set ingress.enabled=true --set ingress.host=taskpod.example.com \
+            --set ingress.tls.secretName=taskpod-tls > /dev/null
+          # Ingress without TLS is refused unless allowed explicitly; externalTls keeps https.
+          if helm template taskpod chart/taskpod -f /tmp/values.yaml \
+            --set ingress.enabled=true --set ingress.host=taskpod.example.com 2>/tmp/err; then
+            echo "ingress without tls must be rejected"; exit 1
+          fi
+          grep -q "allowInsecure" /tmp/err
+          helm template taskpod chart/taskpod -f /tmp/values.yaml \
+            --set ingress.enabled=true --set ingress.host=taskpod.example.com --set ingress.externalTls=true \
+            | grep -qF '{name: TASKPOD_PUBLIC_URL, value: "https://taskpod.example.com"}'
+          # Pull Secrets reach every pod of the chart and the orchestrator (for task pods).
+          helm template taskpod chart/taskpod -n taskpod-system -f /tmp/values.yaml \
+            --set 'image.pullSecrets[0]=regcred' --set 'image.pullSecrets[1].name=other' > /tmp/pull.yaml
+          test "$(grep -c '^      imagePullSecrets:' /tmp/pull.yaml)" -eq 5
+          grep -qF '{name: TASKPOD_IMAGE_PULL_SECRETS, value: "regcred,other"}' /tmp/pull.yaml
+          # existingSecret replaces the generated Secret everywhere.
+          helm template taskpod chart/taskpod -n taskpod-system -f /tmp/values.yaml \
+            --set secrets.existingSecret=my-taskpod > /tmp/existing.yaml
+          if grep -q 'name: taskpod-generated' /tmp/existing.yaml; then echo "existingSecret must replace taskpod-generated"; exit 1; fi
+          grep -q 'name: my-taskpod, key: master-key' /tmp/existing.yaml
+          # The generated Secret survives `helm uninstall` and GitOps re-renders cannot delete it.
+          grep -q 'helm.sh/resource-policy: keep' /tmp/rendered.yaml
           if helm template taskpod chart/taskpod -f /tmp/values.yaml --set modelAuth=bedrock 2>/tmp/err; then
             echo "modelAuth=bedrock must be rejected"; exit 1
           fi
