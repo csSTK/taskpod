@@ -45,7 +45,7 @@ _OWNER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 # with it, a sandbox could push a workflow to a claude/** branch, which then runs with the
 # repository's Actions secrets.
 PERMISSIONS = {"contents": "write", "pull_requests": "write", "checks": "read", "statuses": "read",
-               "issues": "write", "metadata": "read"}
+               "issues": "write", "actions": "read", "metadata": "read"}
 
 
 class SetupError(Exception):

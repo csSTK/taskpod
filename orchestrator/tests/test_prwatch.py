@@ -100,3 +100,94 @@ async def test_automation_setting(web):
     r = await c.post("/token/automation", data={"csrf_token": c.csrf})
     assert r.status_code == 303
     assert (await c.get("/api/me")).json()["auto_revise"] is False
+
+
+# Fixing failing checks
+
+from taskpod.git.base import CheckFailure, CheckStatus  # noqa: E402
+from taskpod.prwatch import MAX_CI_FIXES, ci_instructions  # noqa: E402
+
+
+async def ci_task(sessions, user, cluster, git):
+    _, task_id = await done_task(sessions, user, cluster, git, opt_in=False)
+    async with sessions() as s, s.begin():
+        await s.execute(update(User).values(auto_fix_ci_since=repo.now() - timedelta(minutes=5)))
+    git.head_shas[1] = "abc123" + "0" * 34  # the task's own commit (ok_message reports abc123)
+    git.checks = CheckStatus(failed=("tests",))
+    git.check_failures = [CheckFailure(name="tests", conclusion="failure", url="https://ci/1",
+                                       output="2 failed", annotations=("app.py:3: failure: boom",),
+                                       log_tail="E   assert 1 == 2")]
+    return task_id
+
+
+def test_ci_instructions():
+    text = ci_instructions("abc123def4567", [CheckFailure(name="lint", conclusion="failure", output="x" * 30_000)])
+    assert "`abc123def456`" in text and "### lint (failure)" in text and text.endswith("[cut: more output than fits]")
+    assert len(text) < 18_100
+
+
+async def test_failing_checks_start_one_fix_per_head(sessions, user, cluster, git):
+    task_id = await ci_task(sessions, user, cluster, git)
+    watch = PRWatch(make_settings(), sessions, git)
+    git.checks = CheckStatus(pending=("tests",), failed=("lint",))
+    assert await watch.poll() == 0  # wait until every check finished
+    git.checks = CheckStatus(failed=("tests",))
+    assert await watch.poll() == 1
+    task = await load(sessions, task_id)
+    assert (task.ci_fixes, task.ci_fixed_sha, task.status) == (1, "abc123" + "0" * 34, TaskStatus.QUEUED)
+    async with sessions() as s:
+        from taskpod.db.models import TaskEvent
+        from sqlalchemy import select
+        lines = [e.line for e in (await s.execute(select(TaskEvent).where(TaskEvent.task_id == task_id))).scalars()]
+    assert any("fix of failing checks 1 of 2: failing checks: tests" in line for line in lines)
+    revision = next(line for line in lines if line.startswith("## Revision requested"))
+    assert "E   assert 1 == 2" in revision and "app.py:3: failure: boom" in revision
+
+    # Done again on the same head (nothing new pushed): no second fix for it.
+    async with sessions() as s, s.begin():
+        await s.execute(update(Task).values(status=TaskStatus.DONE))
+    assert await watch.poll() == 0
+
+
+async def test_ci_fix_skips_foreign_heads_and_caps(sessions, user, cluster, git):
+    task_id = await ci_task(sessions, user, cluster, git)
+    watch = PRWatch(make_settings(), sessions, git)
+    git.head_shas[1] = "f" * 40  # someone else pushed
+    assert await watch.poll() == 0
+    git.head_shas[1] = "abc123" + "0" * 34
+    async with sessions() as s, s.begin():
+        await s.execute(update(Task).values(ci_fixes=MAX_CI_FIXES))
+    assert await watch.poll() == 0
+    assert git.failed_check_reads == []
+    assert (await load(sessions, task_id)).ci_fixes == MAX_CI_FIXES
+
+
+async def test_github_failed_checks():
+    import httpx
+    from test_sec_github import mock_app
+
+    calls = []
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={"total_count": 2, "check_runs": [
+                {"id": 5, "name": "tests", "status": "completed", "conclusion": "failure", "html_url": "https://gh/5",
+                 "app": {"slug": "github-actions"}, "output": {"title": "2 failed", "summary": "see log",
+                                                                "annotations_count": 1}},
+                {"id": 6, "name": "lint", "status": "completed", "conclusion": "success", "output": {}}]})
+        if path.endswith("/check-runs/5/annotations"):
+            return httpx.Response(200, json=[{"path": "a.py", "start_line": 3, "annotation_level": "failure",
+                                              "message": "boom"}])
+        if path.endswith("/actions/jobs/5/logs"):
+            return httpx.Response(404)
+        if path.endswith("/status"):
+            return httpx.Response(200, json={"statuses": [{"context": "ci/ext", "state": "error",
+                                                           "description": "timed out", "target_url": "https://x"}]})
+        raise AssertionError(path)
+
+    gh = mock_app(handler, calls)
+    found = await gh.failed_checks("acme/shop", "a" * 40)
+    assert [(f.name, f.conclusion) for f in found] == [("tests", "failure"), ("ci/ext", "error")]
+    assert found[0].output == "2 failed\n\nsee log" and found[0].annotations == ("a.py:3: failure: boom",)
+    assert found[0].log_tail == "" and found[1].output == "timed out"

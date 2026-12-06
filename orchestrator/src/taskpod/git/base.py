@@ -70,6 +70,18 @@ class CheckStatus:
 
 
 @dataclass(frozen=True)
+class CheckFailure:
+    """A failed check run or commit status of a commit, with what it reported (BUILD_SPEC 9,
+    "Fixing failing checks")."""
+    name: str
+    conclusion: str  # failure, timed_out, cancelled, action_required, error (status) ...
+    url: str = ""
+    output: str = ""  # the check run's title, summary and text, or the status's description
+    annotations: tuple[str, ...] = ()  # "path:line: level: message"
+    log_tail: str = ""  # last lines of the GitHub Actions job log (with Actions: read)
+
+
+@dataclass(frozen=True)
 class Comparison:
     """`head` compared with `base`: `ahead` when head only adds commits (a fast-forward)."""
     status: str  # ahead, behind, diverged, identical
@@ -213,6 +225,11 @@ class GitHost(Protocol):
 
     async def check_status(self, repo: str, sha: str) -> CheckStatus:
         """Pending and failed check runs and commit statuses of a commit (every page of both)."""
+        ...
+
+    async def failed_checks(self, repo: str, sha: str) -> list[CheckFailure]:
+        """The failed check runs (latest per name) and commit statuses of a commit, with their
+        output, annotations and, for GitHub Actions jobs when the App may read Actions, log tails."""
         ...
 
     async def push_rules(self, repo: str) -> PushRules:

@@ -3,6 +3,22 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Fixing failing checks
+
+- **Separate opt-in** from automatic revisions: a red check is not a reviewer's request, and
+  some teams have flaky checks they would rather rerun than "fix".
+- **Only Taskpod's own head.** When someone else pushed to the PR, its checks are theirs to fix.
+- **Only when nothing is pending**, so one fix sees every failure, and **once per head**: if the
+  fix does not change the head (the run found nothing to change), the same failures do not start
+  another. At most 2 per task.
+- **What the agent sees:** check-run output and annotations (Checks: read, already granted) and,
+  for GitHub Actions, the last 150 log lines, which is where test failures actually are. The log
+  endpoint redirects to a signed blob URL; it is fetched with a separate client and no token, so
+  the installation token never leaves for another host. *Actions: read* is optional: without it
+  the log tail is skipped.
+- **"Do not disable or weaken checks"** is in the instructions: the easiest way to green is to
+  skip a test.
+
 ## Automatic revisions
 
 - **Opt-in by the token owner.** A revision runs on the submitter's seat; a reviewer starting one

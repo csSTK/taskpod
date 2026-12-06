@@ -187,6 +187,9 @@ class FakeGit:
         self.installed: list[str] = []
         self.installed_lookups = 0
         self.installed_down = False
+        self.check_failures: list = []  # what failed_checks reports
+        self.failed_check_reads: list[str] = []
+        self.head_shas: dict[int, str] = {}  # number -> PR head sha (default f"{number:040d}")
         self.issues: dict = {}
         self.label_events: dict = {}
         self.issue_comment_list: dict = {}
@@ -269,8 +272,13 @@ class FakeGit:
     async def pull_request(self, repo: str, number: int) -> PullRequestState:
         spec = self._pr(number)
         return PullRequestState(number=number, state=self.pr_states.get(number, "open"), head=spec.head,
-                                url=f"https://github.com/{repo}/pull/{number}", head_sha=f"{number:040d}",
+                                url=f"https://github.com/{repo}/pull/{number}",
+                                head_sha=self.head_shas.get(number, f"{number:040d}"),
                                 mergeable_state=self.mergeable.get(number, "clean"), base=spec.base)
+
+    async def failed_checks(self, repo: str, sha: str):
+        self.failed_check_reads.append(sha)
+        return list(self.check_failures)
 
     async def check_status(self, repo: str, sha: str) -> CheckStatus:
         from taskpod.git.base import GitHostError

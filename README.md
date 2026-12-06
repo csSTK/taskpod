@@ -56,7 +56,8 @@ installation uses its own GitHub App; Taskpod can create it for you.
    GitHub App* (for your own account, or name an organization). GitHub asks you to confirm and sends
    you back; Taskpod stores the App's private key in Postgres, encrypted with the master key. The App
    is private, has no webhook, and gets *Contents: read and write*, *Pull requests: read and write*,
-   *Issues: read and write* (issue intake), *Checks: read* and *Commit statuses: read*. Tick *Workflows: write* only if tasks must change
+   *Issues: read and write* (issue intake), *Checks: read*, *Commit statuses: read* and
+   *Actions: read* (job logs for fixing failing checks). Tick *Workflows: write* only if tasks must change
    `.github/workflows`: a sandbox could then push a workflow that runs with the repository's Actions
    secrets.
 3. **Add repositories:** install the App on them and import their rulesets. The admin page's
@@ -179,7 +180,10 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    so Taskpod checks for that itself only if you turn on *Revise my tasks when a reviewer asks for
    it* on **My token**: then a reviewer's **Request changes**, or a comment starting with
    `/taskpod revise` (plus optional instructions), starts the revision within a minute, at most 3
-   times per task, on your token.
+   times per task, on your token. *Fix failing checks on my tasks' pull requests* does the same
+   when the checks of a pull request your task pushed fail: Taskpod runs one revision per commit
+   with the failed checks' output and, if the App has *Actions: read*, the end of each failed
+   job's log (at most 2 per task).
 
 ### Tasks from GitHub issues
 
