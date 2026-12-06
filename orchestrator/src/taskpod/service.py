@@ -19,8 +19,8 @@ from sqlalchemy.orm import defer
 from taskpod import attachments, branches, notifications, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import (FailureReason, MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus,
-                               Task, TaskStatus, TaskTemplate, User)
+from taskpod.db.models import (ApiToken, FailureReason, MergeState, ScopeAttachment, ScopeMessage, ScopeSession,
+                               ScopeStatus, Task, TaskStatus, TaskTemplate, User)
 from taskpod.git.base import GitHostError, pr_number, valid_ref_name
 from taskpod.logs import audit
 from taskpod.redact import Redactor
@@ -347,6 +347,55 @@ async def batch_of(s: AsyncSession, task: Task) -> list[Task]:
         return []
     rows = await s.execute(select(Task).where(Task.batch_id == task.batch_id).order_by(Task.repo))
     return list(rows.scalars())
+
+
+# API tokens (BUILD_SPEC 14, "API tokens")
+
+MAX_API_TOKENS = 20
+TOKEN_DAYS = (30, 90, 365)
+
+
+async def list_api_tokens(s: AsyncSession, user: User) -> list[ApiToken]:
+    rows = await s.execute(select(ApiToken).where(ApiToken.user_id == user.id).order_by(ApiToken.created_at.desc()))
+    return list(rows.scalars())
+
+
+async def create_api_token(s: AsyncSession, user: User, name: str, days: int) -> tuple[ApiToken, str]:
+    """A new token for the user; the plain token is returned once and never stored."""
+    import secrets as _secrets
+
+    from taskpod.auth import sessions as _sessions
+    name = (name or "").strip()[:100]
+    if not name:
+        raise ServiceError(422, "invalid_token_name", "Give the token a name, e.g. the machine it is for.")
+    if days not in TOKEN_DAYS:
+        raise ServiceError(422, "invalid_token_days", "A token is valid for 30, 90 or 365 days.")
+    if len(await list_api_tokens(s, user)) >= MAX_API_TOKENS:
+        raise ServiceError(422, "too_many_tokens", f"You have {MAX_API_TOKENS} API tokens; revoke one first.")
+    plain = _sessions.TOKEN_PREFIX + _secrets.token_urlsafe(32)
+    row = ApiToken(user_id=user.id, name=name, prefix=plain[:10], token_hash=_sessions.hash_token(plain),
+                   expires_at=repo.now() + timedelta(days=days))
+    s.add(row)
+    await s.flush()
+    audit(log, "api_token_created", user_id=str(user.id), token_id=str(row.id), days=days)
+    return row, plain
+
+
+async def delete_api_token(s: AsyncSession, user: User, token_id: str) -> None:
+    try:
+        tid = uuid.UUID(str(token_id))
+    except ValueError:
+        raise ServiceError(404, "not_found", "No such token.") from None
+    row = await s.get(ApiToken, tid)
+    if row is None or row.user_id != user.id:
+        raise ServiceError(404, "not_found", "No such token.")
+    await s.delete(row)
+    audit(log, "api_token_revoked", user_id=str(user.id), token_id=str(row.id))
+
+
+def api_token_json(row: ApiToken) -> dict:
+    return {"id": str(row.id), "name": row.name, "prefix": row.prefix, "created_at": row.created_at.isoformat()
+            if row.created_at else None, "expires_at": row.expires_at.isoformat()}
 
 
 # Templates (BUILD_SPEC 15, "Templates")

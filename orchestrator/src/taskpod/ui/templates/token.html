@@ -27,6 +27,33 @@
   </form>
   {% endif %}
 </section>
+<section class="card narrow" id="api-tokens">
+  <h2>API tokens</h2>
+  <p>For the <code>taskpod</code> command line tool and scripts, which send it as <code>Authorization: Bearer …</code>. A token can do everything you can in Taskpod except make more tokens. Revoke it when you no longer use it.</p>
+  {% if new_api_token %}
+  <div class="notice" id="new-api-token">
+    <p><strong>{{ new_api_token_name }}</strong>: copy it now, it is not shown again.</p>
+    <p><code>{{ new_api_token }}</code></p>
+    <p class="muted small">Then run <code>taskpod login --url {{ settings.public_url or "https://your-taskpod" }}</code> and paste it.</p>
+  </div>
+  {% endif %}
+  {% if api_tokens %}
+  <table>
+    <thead><tr><th>Name</th><th>Token</th><th>Expires</th><th></th></tr></thead>
+    <tbody>{% for t in api_tokens %}
+      <tr><td>{{ t.name }}</td><td><code>{{ t.prefix }}…</code></td><td>{{ t.expires_at.strftime("%Y-%m-%d") }}</td>
+        <td><form method="post" action="/token/api-tokens/{{ t.id }}/delete" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Revoke</button></form></td></tr>
+    {% endfor %}</tbody>
+  </table>
+  {% endif %}
+  <form method="post" action="/token/api-tokens">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Name <input name="name" maxlength="100" placeholder="laptop" required></label>
+    <label>Valid for <select name="days"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">1 year</option></select></label>
+    <button type="submit">Create token</button>
+  </form>
+</section>
 <section class="card narrow" id="automation">
   <h2>Automation</h2>
   <form method="post" action="/token/automation">

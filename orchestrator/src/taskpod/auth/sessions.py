@@ -8,21 +8,49 @@ user's session epoch and a CSRF token. State-changing requests must echo that to
 The cookie lives in the browser, so logging out alone could not revoke a copied cookie. Logout
 therefore bumps `User.session_epoch`, and a session counts only while its epoch matches: logging
 out ends all of that user's sessions.
+
+Scripts and the CLI use personal API tokens instead (`Authorization: Bearer tp_...`, table
+`api_tokens`, only their SHA-256 stored). A request with such a header is authenticated by the
+token alone, never by a cookie it may also carry, and needs no CSRF token: a browser never adds
+that header by itself.
 """
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import secrets
 import time
 import uuid
 
-from sqlalchemy import update
+from datetime import datetime, timezone
+
+from sqlalchemy import select, update
 from starlette.datastructures import FormData
 from starlette.requests import Request
 
 from taskpod import attachments
-from taskpod.db.models import User
+from taskpod.db.models import ApiToken, User
+
+TOKEN_PREFIX = "tp_"
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def bearer(request: Request) -> str | None:
+    """The API token of an `Authorization: Bearer` header; "" for any other Authorization."""
+    header = request.headers.get("authorization")
+    if header is None:
+        return None
+    scheme, _, value = header.partition(" ")
+    value = value.strip()
+    return value if scheme.lower() == "bearer" and value.startswith(TOKEN_PREFIX) else ""
+
+
+def token_auth(request: Request) -> bool:
+    return bool(getattr(request.state, "token_auth", False))
 
 SESSION_SECONDS = 12 * 60 * 60
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
@@ -74,7 +102,17 @@ def session_user_id(request: Request) -> uuid.UUID | None:
 
 
 async def current_user(request: Request, s) -> User | None:
-    """The logged-in user, or None: no session, expired, unknown user or logged out since."""
+    """The logged-in user, or None: no session, expired, unknown user or logged out since. With an
+    Authorization header: the owner of that unexpired API token, or None."""
+    token = bearer(request)
+    if token is not None:
+        if not token:
+            return None
+        row = (await s.execute(select(ApiToken).where(ApiToken.token_hash == hash_token(token)))).scalar_one_or_none()
+        if row is None or row.expires_at <= datetime.now(timezone.utc):
+            return None
+        request.state.token_auth = True
+        return await s.get(User, row.user_id)
     uid = session_user_id(request)
     user = await s.get(User, uid) if uid else None
     if user is None or request.session.get("ep", 0) != (user.session_epoch or 0):
@@ -83,7 +121,7 @@ async def current_user(request: Request, s) -> User | None:
 
 
 async def csrf_ok(request: Request) -> bool:
-    if request.method in SAFE_METHODS:
+    if request.method in SAFE_METHODS or token_auth(request):
         return True
     expected = request.session.get("csrf")
     if not expected:

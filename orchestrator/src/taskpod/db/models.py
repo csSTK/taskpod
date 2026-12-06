@@ -312,6 +312,20 @@ class ScopeAttachment(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ApiToken(Base):
+    """A personal API token (BUILD_SPEC 14, "API tokens"): `Authorization: Bearer tp_...`. Only
+    its SHA-256 is stored; the token is shown once."""
+    __tablename__ = "api_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(Text)
+    prefix: Mapped[str] = mapped_column(Text)  # "tp_" and the first characters, to recognise it
+    token_hash: Mapped[str] = mapped_column(Text, unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class TaskTemplate(Base):
     """A saved task form (BUILD_SPEC 15, "Templates"): the user's own, or shared by an admin."""
     __tablename__ = "task_templates"
