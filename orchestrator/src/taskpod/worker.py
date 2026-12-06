@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import attachments, early_death, merging, metrics, partial, revise, scope, usage, vault
+from taskpod import attachments, early_death, merging, metrics, notifications, partial, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
@@ -139,6 +139,7 @@ class Worker:
         self._last_housekeeping = 0.0
         self._last_merge_poll = 0.0
         self._last_merge_advance = 0.0
+        self.notify_transport = None  # httpx transport for webhooks; tests replace it
 
     # Loop
 
@@ -165,6 +166,7 @@ class Worker:
             await self._guard(task.id, self.open_pull_request)
         await self.reconcile_scopes()
         await self.sweep()
+        await self.notify()
         if time.monotonic() - self._last_housekeeping >= self.settings.housekeeping_interval_seconds:
             self._last_housekeeping = time.monotonic()
             await self.housekeeping()
@@ -945,8 +947,27 @@ class Worker:
             await self.delete_stale_screenshots()
             await self.delete_stale_branches()
             await self.delete_old_events()
+            await self.delete_old_notifications()
         except Exception:
             log.exception("housekeeping failed")
+
+    # Notifications (BUILD_SPEC 15.3): after every step that changes tasks, so they go out in the
+    # same tick.
+
+    async def notify(self) -> None:
+        try:
+            async with self.sessions() as s, s.begin():
+                await notifications.scan(s, now())
+            await notifications.deliver_due(self.sessions, self.notify_transport, self.master_key,
+                                            self.settings.public_url, now(),
+                                            allow_private=self.settings.notify_allow_private_hosts)
+        except Exception:
+            log.exception("notifications failed")
+
+    async def delete_old_notifications(self) -> int:
+        days = self.settings.event_retention_days or 30
+        async with self.sessions() as s, s.begin():
+            return await notifications.delete_old(s, now() - timedelta(days=days))
 
     async def expire_needs_input(self) -> None:
         cutoff = now() - timedelta(days=self.settings.needs_input_days)

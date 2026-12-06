@@ -3,6 +3,31 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Notifications
+
+- **Channels: webhook and browser.** The user's choice. Slack, Discord and Mattermost are covered
+  by the webhook's `text`/`content` line instead of their own integrations; no email (no SMTP
+  settings to add).
+- **Compare states, do not hook transitions.** Status changes happen in a dozen places (worker,
+  service, housekeeping). The worker compares each task with `tasks.notified_state` once per tick
+  instead, so a new transition cannot forget to notify. The comparison is limited to unfinished
+  tasks and those finished in the last 7 days. NULL marks tasks from before the migration: they
+  take their state silently, so an upgrade sends no burst.
+- **Cancelled is not notified.** Usually the submitter did it. The housekeeping cancel after
+  `needsInputDays` follows a `needs_input` notification.
+- **Browser: polling, not Web Push.** Web Push needs VAPID keys, a service worker and a push
+  service the orchestrator must reach; polling an endpoint every 20 s while a page is open needs
+  none of that. Notifications arrive only while a Taskpod tab is open; the webhook covers the rest.
+- **SSRF.** A webhook URL makes the orchestrator send a request wherever a user says, and the
+  orchestrator can reach Postgres, the Kubernetes API and cloud metadata. By default only https
+  to hosts whose every address is public; the request goes to the checked address with
+  `sni_hostname` and the `Host` header set to the URL's host (verified against httpbin.org: the
+  request succeeds, a wrong host name fails TLS verification). A new HTTP client per request, as
+  a pool would key connections by address and could reuse one host's TLS connection for another.
+  `notifications.allowPrivateHosts` lifts both rules for in-network targets.
+- **No signature header.** The URL is the credential, as with Slack's own webhooks. A signing
+  secret can be added later without changing the body.
+
 ## wavework: runs that finish without bead edits
 
 Three runs on a test repository failed at `next-task`'s bead check after a full planning run: an epic whose

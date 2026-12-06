@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Notifications · Taskpod{% endblock %}
+{% block main %}
+<section class="card narrow">
+  <h1>Notifications</h1>
+  <p>Taskpod tells you when one of your tasks opened or updated its pull request, failed, stopped, needs your answers, paused at the plan limit, or when its pull request was merged or could not be merged.</p>
+  {% if error %}<p class="error" id="notify-error">{{ error }}</p>{% endif %}
+  {% if info %}<p id="notify-info">{{ info }}</p>{% endif %}
+
+  <h2>In this browser</h2>
+  <p class="muted">Desktop notifications while a Taskpod page is open in this browser. Turn them on in every browser you want them in.</p>
+  <p id="browser-notify-state" class="muted"></p>
+  <button type="button" id="browser-notify-toggle" hidden>Turn on</button>
+
+  <h2>Webhook</h2>
+  <p class="muted">Taskpod sends a JSON POST for every notification. Slack, Mattermost and Discord incoming webhooks show its <code>text</code>/<code>content</code> line as a message; other tools read <code>event</code> and <code>task</code>. The URL is stored encrypted and not shown again.</p>
+  {% if me.webhook_host %}
+    <p id="webhook-state">Webhook saved, sending to <strong>{{ me.webhook_host }}</strong>.</p>
+    <form method="post" action="/notifications/webhook/test" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit">Send a test</button>
+    </form>
+    <form method="post" action="/notifications/webhook/delete" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="danger">Delete webhook</button>
+    </form>
+  {% else %}
+    <p id="webhook-state">No webhook saved.</p>
+  {% endif %}
+  <form method="post" action="/notifications/webhook">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>{{ "Replace" if me.webhook_host else "Save" }} webhook URL <input name="url" type="password" autocomplete="off" placeholder="https://hooks.slack.com/services/…" required></label>
+    <button type="submit">Save</button>
+  </form>
+</section>
+
+<section class="card narrow">
+  <h2>Recent</h2>
+  {% if items %}
+  <ul class="notify-list" id="notify-list">
+    {% for n, t in items %}
+    <li>
+      <span class="muted">{{ n.at.strftime("%Y-%m-%d %H:%M") }} UTC</span>
+      <a href="/tasks/{{ n.task_id }}">{{ t.title }}</a> <span class="muted">({{ t.repo }})</span>: {{ n.text }}
+      {% if n.webhook_state == "failed" %}<span class="error">· webhook failed: {{ n.webhook_error }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Nothing yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

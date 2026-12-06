@@ -155,6 +155,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.cluster = cluster
     app.state.git = git
     app.state.repos = RepoCatalog(settings, git)
+    app.state.notify_transport = None  # httpx transport for webhook tests; tests replace it
     app.state.isolation_mode = lambda: state["isolation"]
     app.state.egress_warning = lambda: " ".join(w for w in (
         None if getattr(git, "configured", True) else NO_APP_WARNING,

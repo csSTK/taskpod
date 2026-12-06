@@ -99,6 +99,12 @@ egress:
   # only the HTTP port to the orchestrator.
   networkPolicies: true
 
+notifications:
+  # Users' webhooks may go to private, loopback or in-cluster addresses and use plain http (for
+  # example an ntfy or Mattermost inside the network). Off: only https to public addresses, so a
+  # user cannot make the orchestrator call internal services.
+  allowPrivateHosts: false
+
 postgres:
   bundled: true
   image: { repository: postgres, tag: "16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a" }  # digest-pinned, Renovate updates it

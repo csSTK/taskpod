@@ -79,6 +79,10 @@ class User(Base):
     accepted_notice_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Bumped to revoke every session of the user (log out everywhere); sessions carry the epoch.
     session_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Notifications (BUILD_SPEC 15.3): the user's webhook URL, encrypted (vault, purpose "webhook"),
+    # and its host for display. The URL itself is never shown again: it is often a secret.
+    notify_webhook: Mapped[str | None] = mapped_column(Text)
+    notify_webhook_host: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -126,6 +130,9 @@ class Task(Base):
     # commit is merged. A head pushed by anyone else stops the merge.
     merge_head_sha: Mapped[str | None] = mapped_column(Text)
     merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The last state the submitter was notified of (taskpod.notifications.state_key). NULL: a task
+    # from before notifications, which takes its current state without a notification.
+    notified_state: Mapped[str | None] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -174,6 +181,30 @@ class TaskAttempt(Base):
     cost_usd: Mapped[float | None] = mapped_column(Float)  # API-equivalent estimate, not a bill
     models: Mapped[str | None] = mapped_column(Text)  # comma-separated
     usage_partial: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+
+
+class WebhookState:
+    NONE = "none"  # the user had no webhook when the notification was made
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"  # gave up after the retries; see webhook_error
+
+
+class Notification(Base):
+    """Something the submitter of a task should hear about (BUILD_SPEC 15.3). The browser polls
+    these; the worker sends each to the user's webhook."""
+    __tablename__ = "notifications"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    kind: Mapped[str] = mapped_column(Text)  # see taskpod.notifications.KINDS
+    text: Mapped[str] = mapped_column(Text)
+    webhook_state: Mapped[str] = mapped_column(Text, default=WebhookState.NONE, index=True)
+    webhook_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    webhook_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    webhook_error: Mapped[str | None] = mapped_column(Text)
 
 
 class ScopeStatus:

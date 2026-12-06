@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from taskpod import attachments, branches, partial, questions, revise, scope, usage, vault
+from taskpod import attachments, branches, notifications, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus,
@@ -106,6 +106,7 @@ def me(user: User, settings: Settings) -> dict:
         "token_expires_at": user.token_expires_at.isoformat() if user.token_expires_at else None,
         "token_expiring": expiring,
         "accepted_notice": user.accepted_notice_at is not None,
+        "webhook_host": user.notify_webhook_host,  # never the URL
     }
 
 
@@ -195,6 +196,22 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
     user.token_saved_at = None
     user.token_expires_at = None
     audit(log, "token_deleted", user_id=str(user.id))
+
+
+async def save_webhook(settings: Settings, user: User, url: str) -> None:
+    try:
+        await notifications.save_webhook(user, url, vault.load_master_key(settings.master_key),
+                                         allow_private=settings.notify_allow_private_hosts)
+    except notifications.WebhookError as exc:
+        raise ServiceError(422, "invalid_webhook", str(exc)) from None
+
+
+async def test_webhook(settings: Settings, user: User, transport=None) -> None:
+    try:
+        await notifications.send_test(user, vault.load_master_key(settings.master_key), transport,
+                                      allow_private=settings.notify_allow_private_hosts)
+    except notifications.WebhookError as exc:
+        raise ServiceError(422, "webhook_failed", str(exc)) from None
 
 
 async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, title: str,

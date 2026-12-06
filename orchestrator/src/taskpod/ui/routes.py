@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.templating import Jinja2Templates
 from starlette.datastructures import UploadFile
 
-from taskpod import attachments, partial, releases, revise, usage, wavework
+from taskpod import attachments, notifications, partial, releases, revise, usage, wavework
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service
@@ -513,6 +513,62 @@ async def token_save(request: Request):
                 return render(request, "token.html", await page_user(request, s2), error=exc.message,
                               status=exc.status)
     return back("/token?saved=1")
+
+
+# Notifications (BUILD_SPEC 15.3)
+
+async def _render_notifications(request: Request, s, user: User, *, status: int = 200, **extra) -> HTMLResponse:
+    rows = await notifications.for_user(s, user, limit=20)
+    return render(request, "notifications.html", user, status=status, items=rows, **extra)
+
+
+@router.get("/notifications")
+async def notifications_page(request: Request, msg: str = ""):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        info = {"saved": "Webhook saved.", "deleted": "Webhook deleted.",
+                "tested": "Test notification sent."}.get(msg)
+        return await _render_notifications(request, s, user, info=info)
+
+
+async def _webhook_action(request: Request, action) -> HTMLResponse | RedirectResponse:
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                msg = await action(s, user, form)
+        except ServiceError as exc:
+            if exc.code == "csrf":
+                raise
+            async with _db(request) as s2:
+                return await _render_notifications(request, s2, await page_user(request, s2), error=exc.message,
+                                                   status=exc.status)
+    return back(f"/notifications?msg={msg}")
+
+
+@router.post("/notifications/webhook")
+async def webhook_save(request: Request):
+    async def action(s, user, form):
+        await service.save_webhook(request.app.state.settings, user, str(form.get("url", "")))
+        return "saved"
+    return await _webhook_action(request, action)
+
+
+@router.post("/notifications/webhook/delete")
+async def webhook_delete(request: Request):
+    async def action(s, user, form):
+        notifications.delete_webhook(user)
+        return "deleted"
+    return await _webhook_action(request, action)
+
+
+@router.post("/notifications/webhook/test")
+async def webhook_test(request: Request):
+    async def action(s, user, form):
+        await service.test_webhook(request.app.state.settings, user, request.app.state.notify_transport)
+        return "tested"
+    return await _webhook_action(request, action)
 
 
 @router.post("/token/delete")

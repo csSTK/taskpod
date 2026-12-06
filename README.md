@@ -147,6 +147,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.planLimitMaxResumes` | `6` | How often a task that hit the Claude plan limit resumes on its own after the reset; `0` fails it at once |
 | `sandbox.planLimitRetrySeconds` | `3600` | Wait before resuming when Claude Code reports no reset time |
 | `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries. Newer Playwright versions (seen with 1.58 and 1.65) get Chromium through a redirect to `storage.googleapis.com`; that host is shared by all Google Cloud Storage buckets, so it is not on by default |
+| `notifications.allowPrivateHosts` | `false` | Let users' webhooks go to private, loopback or in-cluster addresses, and over plain `http` |
 | `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
 | `postgres.appArmorProfile` | `""` | AppArmor profile type of the bundled Postgres. Set `Unconfined` (Kubernetes 1.30+) if the node log shows AppArmor denying `signal` for `postgres`: it then hangs in recovery |
 | `postgres.storage` | `20Gi` | Size of a new volume claim. An existing claim keeps its size; grow it in place |
@@ -174,6 +175,16 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    Taskpod adds one comment with the run's summary. A merged or closed PR cannot be revised, and
    without new feedback or instructions there is nothing to revise. GitHub does not notify Taskpod,
    so start the revision yourself.
+
+### Notifications
+
+Under **Notifications**, turn on desktop notifications for this browser, or save a webhook URL.
+Taskpod then tells you when your task opened or updated its pull request, failed, stopped, needs
+your answers, paused at the plan limit, or when its pull request was merged or could not be.
+The webhook gets a JSON POST whose `text`/`content` line shows up as is in Slack, Mattermost and
+Discord incoming webhooks; other tools read `event` and `task` (see [BUILD_SPEC.md](BUILD_SPEC.md)
+§15.3). Only `https` URLs to public addresses are accepted unless an admin sets
+`notifications.allowPrivateHosts` (for example for an ntfy inside your network).
 
 ### Adding a repository
 
