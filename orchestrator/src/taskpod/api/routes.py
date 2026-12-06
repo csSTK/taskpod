@@ -43,6 +43,11 @@ class GitHubLoginBody(Strict):
     login: str = Field(default="", max_length=100)
 
 
+class ApiTokenBody(Strict):
+    name: str = Field(max_length=100)
+    days: int = 90
+
+
 class AutomationBody(Strict):
     auto_revise: bool | None = None
     auto_fix_ci: bool | None = None
@@ -247,6 +252,32 @@ async def put_github_login(request: Request, body: GitHubLoginBody):
         return service.me(user, request.app.state.settings)
 
 
+@router.get("/api/me/tokens")
+async def get_api_tokens(request: Request):
+    async with _db(request) as s:
+        user = await _user(request, s)
+        return {"tokens": [service.api_token_json(t) for t in await service.list_api_tokens(s, user)]}
+
+
+@router.post("/api/me/tokens", status_code=201)
+async def post_api_token(request: Request, body: ApiTokenBody):
+    """A new API token, returned once. Only from a browser session: a token cannot make tokens."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        if sessions.token_auth(request):
+            raise ServiceError(403, "session_required", "Create API tokens from Taskpod's My token page.")
+        row, plain = await service.create_api_token(s, user, body.name, body.days)
+        return {**service.api_token_json(row), "token": plain}
+
+
+@router.delete("/api/me/tokens/{token_id}", status_code=204)
+async def delete_api_token(request: Request, token_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.delete_api_token(s, user, token_id)
+    return Response(status_code=204)
+
+
 @router.put("/api/me/automation")
 async def put_automation(request: Request, body: AutomationBody):
     async with _db(request) as s, s.begin():
@@ -362,6 +393,14 @@ async def _with_overlaps(s, user: User, task: Task) -> dict:
     """The new task, plus the submitter's other unfinished tasks on the same repo and base branch."""
     others = await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
     return {**service.task_json(task), "overlaps": [service.overlap_json(t) for t in others]}
+
+
+@router.get("/api/repos")
+async def list_repos(request: Request):
+    """The repositories tasks can be submitted for (the task form's list)."""
+    async with _db(request) as s:
+        await _user(request, s)
+    return {"repos": await request.app.state.repos.available()}
 
 
 @router.get("/api/repos/{owner}/{name}/branches")

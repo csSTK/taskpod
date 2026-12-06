@@ -291,6 +291,8 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `DELETE /api/me/webhook` | Remove the user's webhook |
 | `PUT /api/me/jira` | Link the Jira account for Jira intake. Body `{"account": "..."}`: an account ID, a Jira profile URL (`…/people/<id>`) or an email; `""` unlinks. 422 `invalid_jira_account`, 409 `account_taken` |
 | `PUT /api/me/automation` | Body `{"auto_revise": true\|false, "auto_fix_ci": true\|false}` (either may be left out): let reviewers' change requests and `/taskpod revise` comments, or failing checks, revise the user's done tasks (section 9) |
+| `GET`, `POST /api/me/tokens`, `DELETE /api/me/tokens/{id}` | The user's API tokens (section 14); `POST` returns `token` once, only from a browser session |
+| `GET /api/repos` | The repositories tasks can be submitted for (the task form's list) |
 | `PUT /api/me/github` | Link the GitHub account for issue intake (section 15.4). Body `{"login": "octocat"}`; `""` unlinks. 422 `invalid_github_login`, 409 `login_taken`. The task JSON has `source` (`kind`, `ref`, `url`) for tasks from an issue, else `null` |
 | `POST /api/me/webhook/test` | Send a test body (`event: "test"`, `task: null`) to the saved webhook now. 422 `webhook_failed` with the reason |
 | `POST /api/tasks` | Create a task. Body below |
@@ -630,6 +632,7 @@ If the cluster's network plugin does not enforce NetworkPolicy, the proxy is sti
 - `local` mode: the chart creates one admin account with a generated password, printed in `NOTES.txt` as a command to read it from a Secret. Admins create further accounts in the UI.
 - Sessions: signed, `HttpOnly`, `Secure`, `SameSite=Lax` cookies; 12-hour lifetime. CSRF protection on all state-changing routes.
 - Optional `auth.allowedEmailDomains` in chart values restricts who may log in.
+- **API tokens** for scripts and the CLI (`cli/`, command `taskpod`): a user creates them on My token or with `POST /api/me/tokens` `{"name", "days": 30|90|365}`, which returns the token (`tp_` + 32 random bytes, URL-safe base64) once; table `api_tokens` keeps its SHA-256, a 10-character prefix to recognise it, the name and `expires_at`. At most 20 per user; `DELETE /api/me/tokens/{id}` revokes one. A request with `Authorization: Bearer tp_...` is authenticated by that token alone (a wrong, expired or revoked token is a 401; a cookie on the same request is ignored) and needs no CSRF token, since a browser never sends that header by itself. A token can do everything its user can, except create tokens (403 `session_required`): a leaked token cannot make a longer-lived one. Logging out does not revoke tokens.
 
 ---
 

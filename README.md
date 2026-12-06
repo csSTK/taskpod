@@ -207,6 +207,22 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
    job's log (at most 2 per task).
 
+### Command line
+
+The `taskpod` command submits and follows tasks from a terminal or a script. Install it with
+[uv](https://docs.astral.sh/uv/) (or pipx), create an API token on **My token** and log in:
+
+```bash
+uv tool install "git+https://github.com/csSTK/taskpod@v0.2.7#subdirectory=cli"
+taskpod login --url https://taskpod.example.com      # paste the API token
+taskpod submit your-org/app -m "Fix the date format in the invoice PDF" --wait
+taskpod list
+taskpod logs 1a2b3c4d -f
+```
+
+See [cli/README.md](cli/README.md) for every command. Scripts can call the JSON API directly with
+`Authorization: Bearer <token>`.
+
 ### Dashboard
 
 **Dashboard** shows what Taskpod did for the team in the last 7, 30 or 90 days: tasks, pull

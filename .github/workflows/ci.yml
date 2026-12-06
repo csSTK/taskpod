@@ -41,8 +41,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install -e "orchestrator[dev]" pyflakes
-      - run: python -m pyflakes orchestrator runner/tests tests
+      - run: pip install -e "orchestrator[dev]" -e cli pyflakes
+      - run: python -m pyflakes orchestrator cli runner/tests tests
       - name: Tests
         working-directory: orchestrator
         env:

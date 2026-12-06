@@ -559,7 +559,7 @@ async def scope_task(request: Request, scope_id: str):
 async def token_page(request: Request):
     async with _db(request) as s:
         user = await page_user(request, s)
-        return render(request, "token.html", user)
+        return render(request, "token.html", user, api_tokens=await service.list_api_tokens(s, user))
 
 
 @router.post("/token")
@@ -651,6 +651,44 @@ async def token_github(request: Request):
                 return render(request, "token.html", await page_user(request, s2), error=exc.message,
                               status=exc.status)
     return back("/token")
+
+
+@router.post("/token/api-tokens")
+async def api_token_create(request: Request):
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                if sessions.token_auth(request):
+                    raise ServiceError(403, "session_required", "Create API tokens from a browser session.")
+                try:
+                    days = int(str(form.get("days", "90")))
+                except ValueError:
+                    days = 0
+                row, plain = await service.create_api_token(s, user, str(form.get("name", "")), days)
+        except ServiceError as exc:
+            if exc.code == "csrf":
+                raise
+            async with _db(request) as s2:
+                u = await page_user(request, s2)
+                return render(request, "token.html", u, error=exc.message, status=exc.status,
+                              api_tokens=await service.list_api_tokens(s2, u))
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        # Shown once, in this response only, which is not cached.
+        resp = render(request, "token.html", user, new_api_token=plain, new_api_token_name=row.name,
+                      api_tokens=await service.list_api_tokens(s, user))
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+
+@router.post("/token/api-tokens/{token_id}/delete")
+async def api_token_delete(request: Request, token_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.delete_api_token(s, user, token_id)
+    return back("/token#api-tokens")
 
 
 @router.post("/token/automation")

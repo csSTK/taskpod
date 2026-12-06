@@ -3,6 +3,19 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## API tokens and the CLI
+
+- **Tokens instead of logging in from the terminal**: OIDC users have no password to give a
+  CLI, and a copied session cookie would expire after 12 hours.
+- **Only the hash is stored**, as for passwords; the token is high-entropy, so a plain SHA-256 is
+  enough (no slow hash needed) and allows a lookup by hash.
+- **Bearer requests skip CSRF**: CSRF exists because browsers attach cookies by themselves; they
+  never attach an Authorization header. A bearer request ignores any cookie, so a page cannot
+  mix the two.
+- **Tokens cannot make tokens**, and they always expire (30, 90 or 365 days).
+- **The CLI is a separate package** (`cli/`, only `httpx`), installed from the Git tag with
+  `uv tool install`, not published to PyPI: one release process instead of two.
+
 ## Dashboard
 
 - **Visible to everyone, per person only for admins.** Team figures help everyone decide what to
