@@ -195,7 +195,8 @@ async def tasks_page(request: Request, status: str = "all"):
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
                       task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                       repos=await request.app.state.repos.available(),
-                      candidates=await service.dependency_candidates(s, user))
+                      candidates=await service.dependency_candidates(s, user),
+                      templates=await service.list_templates(s, user))
 
 
 @router.post("/tasks")
@@ -205,6 +206,16 @@ async def tasks_submit(request: Request):
         try:
             async with s.begin():
                 user = await page_user(request, s)
+                also = [str(r) for r in form.getlist("also_repos") if str(r) != str(form.get("repo", ""))]
+                if also:  # a batch: the same task in every picked repository (BUILD_SPEC 9, "Batch")
+                    if _start_after(form)["start_after"]:
+                        raise ServiceError(422, "invalid_task", "Start after works for one repository at a time.")
+                    tasks = await service.create_batch(
+                        s, request.app.state.settings, user, repos=[str(form.get("repo", ""))] + also,
+                        title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
+                        ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
+                        hold="hold" in form, git=request.app.state.git)
+                    return back(f"/tasks/{tasks[0].id}")
                 task = await service.create_task(
                     s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
                     title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
@@ -220,7 +231,48 @@ async def tasks_submit(request: Request):
                 return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter="all",
                               error=exc.message, form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
                               repos=await request.app.state.repos.available(), status=exc.status,
-                              candidates=await service.dependency_candidates(s2, user))
+                              candidates=await service.dependency_candidates(s2, user),
+                              templates=await service.list_templates(s2, user))
+
+
+# Templates (BUILD_SPEC 15, "Templates")
+
+@router.get("/templates")
+async def templates_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return render(request, "templates.html", user, templates=await service.list_templates(s, user))
+
+
+@router.post("/templates")
+async def template_save(request: Request):
+    """Save the task form as a template (the form's own fields, plus `template_name`)."""
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                await service.create_template(
+                    s, request.app.state.settings, user, name=str(form.get("template_name", "")),
+                    title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
+                    repo_name=str(form.get("repo", "")) or None, base_branch=str(form.get("base_branch", "")) or None,
+                    shared=form.get("template_shared") == "on")
+        except ServiceError as exc:
+            if exc.code == "csrf":
+                raise
+            async with _db(request) as s2:
+                user = await page_user(request, s2)
+                return render(request, "templates.html", user, templates=await service.list_templates(s2, user),
+                              error=exc.message, status=exc.status)
+    return back("/templates?saved=1")
+
+
+@router.post("/templates/{template_id}/delete")
+async def template_delete(request: Request, template_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.delete_template(s, user, template_id)
+    return back("/templates")
 
 
 def _base_branch(form) -> str:
@@ -261,6 +313,7 @@ async def task_page(request: Request, task_id: str):
         return render(request, "task.html", user, task=task, questions=questions,
                       screenshots=shots, scope_id=scope_id,
                       dependency=await service.dependency_of(s, task), dependents=dependents, overlaps=overlaps,
+                      batch=await service.batch_of(s, task),
                       start_when=service.START_WHEN,
                       cancellable=task.status in service.CANCELLABLE,
                       startable=task.user_id == user.id and task.status == TaskStatus.WAITING,

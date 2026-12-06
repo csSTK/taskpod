@@ -12,15 +12,15 @@ import re
 import uuid
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from taskpod import attachments, branches, notifications, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
-from taskpod.db.models import (FailureReason, MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskStatus,
-                               User)
+from taskpod.db.models import (FailureReason, MergeState, ScopeAttachment, ScopeMessage, ScopeSession, ScopeStatus,
+                               Task, TaskStatus, TaskTemplate, User)
 from taskpod.git.base import GitHostError, pr_number, valid_ref_name
 from taskpod.logs import audit
 from taskpod.redact import Redactor
@@ -153,6 +153,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "depends_pending": task.depends_pending,
         "pr_url": task.pr_url,
         "auto_revisions": task.auto_revisions,
+        "batch_id": str(task.batch_id) if task.batch_id else None,
         "ci_fixes": task.ci_fixes,
         "source": {"kind": task.source, "ref": task.source_ref, "url": task.source_url} if task.source else None,
         "commit_sha": task.commit_sha,
@@ -299,6 +300,111 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
         await _wait_for(s, task, dependency, when)
     audit(log, "task_submitted", user_id=str(user.id), task_id=str(task.id), repo=repo_name, pipeline=task.pipeline)
     return task
+
+
+# Batch: one task per repository (BUILD_SPEC 9, "Batch")
+
+MAX_BATCH = 20
+
+
+async def create_batch(s: AsyncSession, settings: Settings, user: User, *, repos: list[str], title: str, prompt: str,
+                       ticket_key: str | None = None, base_branch: str | None = None, hold: bool = False,
+                       git=None) -> list[Task]:
+    """The same task for several repositories, all or none. Each repository gets `base_branch` if
+    it has that branch, else its default branch (the Git host is asked; without one, as given)."""
+    names = list(dict.fromkeys((r or "").strip() for r in repos if (r or "").strip()))
+    if not names:
+        raise ServiceError(422, "invalid_task", "Pick at least one repository.")
+    if len(names) > MAX_BATCH:
+        raise ServiceError(422, "invalid_task", f"A batch can have at most {MAX_BATCH} repositories.")
+    for name in names:
+        if not _valid_repo(name) or not settings.repo_allowed(name):
+            raise ServiceError(403, "repo_not_allowed", f"{name} is not an allowed repository.")
+    wanted = (base_branch or "").strip()
+    bases = {}
+    for name in names:
+        bases[name] = wanted or "main"
+        if git is None:
+            continue
+        try:
+            if not wanted or not await git.branch_exists(name, wanted):
+                bases[name] = await git.default_branch(name)
+        except GitHostError as exc:
+            log.warning("batch: could not check the base branch", extra={"repo": name, "error": str(exc)})
+    batch_id = uuid.uuid4()
+    tasks = []
+    for name in names:
+        task = await create_task(s, settings, user, repo_name=name, title=title, prompt=prompt, ticket_key=ticket_key,
+                                 base_branch=bases[name], hold=hold)
+        task.batch_id = batch_id
+        tasks.append(task)
+    audit(log, "batch_submitted", user_id=str(user.id), batch_id=str(batch_id), repos=len(tasks))
+    return tasks
+
+
+async def batch_of(s: AsyncSession, task: Task) -> list[Task]:
+    if task.batch_id is None:
+        return []
+    rows = await s.execute(select(Task).where(Task.batch_id == task.batch_id).order_by(Task.repo))
+    return list(rows.scalars())
+
+
+# Templates (BUILD_SPEC 15, "Templates")
+
+MAX_TEMPLATES = 100
+
+
+async def list_templates(s: AsyncSession, user: User) -> list[TaskTemplate]:
+    """The user's own templates and those an admin shared, by name."""
+    rows = await s.execute(select(TaskTemplate).where(
+        (TaskTemplate.user_id == user.id) | TaskTemplate.shared).order_by(TaskTemplate.name, TaskTemplate.created_at))
+    return list(rows.scalars())
+
+
+async def create_template(s: AsyncSession, settings: Settings, user: User, *, name: str, title: str, prompt: str,
+                          repo_name: str | None = None, base_branch: str | None = None,
+                          shared: bool = False) -> TaskTemplate:
+    name, title, prompt = (name or "").strip()[:100], (title or "").strip()[:300], (prompt or "").strip()
+    if not name or not title or not prompt:
+        raise ServiceError(422, "invalid_template", "A template needs a name, a title and a task text.")
+    if len(prompt) > 100_000:
+        raise ServiceError(422, "invalid_template", "The task text is too long for a template.")
+    repo_name = (repo_name or "").strip() or None
+    if repo_name and (not _valid_repo(repo_name) or not settings.repo_allowed(repo_name)):
+        raise ServiceError(403, "repo_not_allowed", f"{repo_name} is not an allowed repository.")
+    base_branch = (base_branch or "").strip() or None
+    if base_branch and (not _BRANCH.match(base_branch) or not valid_ref_name(base_branch)):
+        raise ServiceError(422, "invalid_template", "That is not a valid branch name.")
+    if shared and not user.is_admin:
+        raise ServiceError(403, "admin_only", "Only admins can share templates with everyone.")
+    count = (await s.execute(select(func.count()).select_from(TaskTemplate)
+                             .where(TaskTemplate.user_id == user.id))).scalar_one()
+    if count >= MAX_TEMPLATES:
+        raise ServiceError(422, "too_many_templates", f"You have {MAX_TEMPLATES} templates already; delete some first.")
+    existing = (await s.execute(select(TaskTemplate).where(TaskTemplate.user_id == user.id,
+                                                           TaskTemplate.name == name))).scalar_one_or_none()
+    t = existing or TaskTemplate(user_id=user.id, name=name)
+    t.title, t.prompt, t.repo, t.base_branch, t.shared = title, prompt, repo_name, base_branch, shared
+    if existing is None:
+        s.add(t)
+    await s.flush()
+    return t
+
+
+async def delete_template(s: AsyncSession, user: User, template_id: str) -> None:
+    try:
+        tid = uuid.UUID(str(template_id))
+    except ValueError:
+        raise ServiceError(404, "not_found", "No such template.") from None
+    t = await s.get(TaskTemplate, tid)
+    if t is None or not (t.user_id == user.id or (t.shared and user.is_admin)):
+        raise ServiceError(404, "not_found", "No such template.")
+    await s.delete(t)
+
+
+def template_json(t: TaskTemplate, user: User) -> dict:
+    return {"id": str(t.id), "name": t.name, "title": t.title, "prompt": t.prompt, "repo": t.repo,
+            "base_branch": t.base_branch, "shared": t.shared, "mine": t.user_id == user.id}
 
 
 # Start after (dependencies) and overlap warnings

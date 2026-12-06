@@ -67,6 +67,24 @@ class TaskBody(Strict):
     start_when: Literal["done", "merged"] = "done"
 
 
+class BatchBody(Strict):
+    repos: list[Annotated[str, Field(max_length=200)]] = Field(min_length=1, max_length=20)
+    title: str = Field(max_length=300)
+    prompt: str = Field(max_length=100_000)
+    ticket_key: str | None = Field(default=None, max_length=100)
+    base_branch: str | None = Field(default=None, max_length=200)
+    hold: bool = False
+
+
+class TemplateBody(Strict):
+    name: str = Field(max_length=100)
+    title: str = Field(max_length=300)
+    prompt: str = Field(max_length=100_000)
+    repo: str | None = Field(default=None, max_length=200)
+    base_branch: str | None = Field(default=None, max_length=200)
+    shared: bool = False
+
+
 class DependsBody(Strict):
     task_id: str | None = Field(default=None, max_length=64)  # null: stop waiting
     when: Literal["done", "merged"] = "done"
@@ -292,6 +310,43 @@ async def create_task(request: Request, body: TaskBody):
             ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold,
             start_after=body.start_after, start_when=body.start_when, git=request.app.state.git)
         return await _with_overlaps(s, user, task)
+
+
+@router.post("/api/tasks/batch", status_code=201)
+async def create_batch(request: Request, body: BatchBody):
+    """The same task for several repositories (BUILD_SPEC 9, "Batch"), all or none."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        tasks = await service.create_batch(
+            s, request.app.state.settings, user, repos=body.repos, title=body.title, prompt=body.prompt,
+            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold, git=request.app.state.git)
+        return {"batch_id": str(tasks[0].batch_id), "tasks": [service.task_json(t) for t in tasks]}
+
+
+@router.get("/api/templates")
+async def get_templates(request: Request):
+    async with _db(request) as s:
+        user = await _user(request, s)
+        return {"templates": [service.template_json(t, user) for t in await service.list_templates(s, user)]}
+
+
+@router.post("/api/templates", status_code=201)
+async def post_template(request: Request, body: TemplateBody):
+    """Create a template, or replace the user's template of the same name."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        t = await service.create_template(s, request.app.state.settings, user, name=body.name, title=body.title,
+                                          prompt=body.prompt, repo_name=body.repo, base_branch=body.base_branch,
+                                          shared=body.shared)
+        return service.template_json(t, user)
+
+
+@router.delete("/api/templates/{template_id}", status_code=204)
+async def remove_template(request: Request, template_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.delete_template(s, user, template_id)
+    return Response(status_code=204)
 
 
 async def _with_overlaps(s, user: User, task: Task) -> dict:

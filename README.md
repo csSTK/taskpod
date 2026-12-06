@@ -207,6 +207,13 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
    job's log (at most 2 per task).
 
+### Templates and batches
+
+Tasks you run often can be saved as templates: *Save as template* below the task form, then pick
+them in the form's *Template* list (**Templates** lists and deletes them; admins can share one with
+everyone). *Also run in other repositories* creates the same task in up to 20 repositories at once,
+each with its own pull request, for example to bump a dependency everywhere.
+
 ### Tasks from GitHub issues
 
 Add the label `taskpod` (Helm `intake.github.label`) to an open issue in an allowed repository,

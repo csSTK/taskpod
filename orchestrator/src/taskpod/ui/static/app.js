@@ -699,3 +699,23 @@
   poll();
   setInterval(poll, INTERVAL);
 })();
+
+// Task templates (BUILD_SPEC 15): picking one fills the new-task form.
+(function () {
+  const pick = document.getElementById("template-pick");
+  if (!pick) return;
+  pick.addEventListener("change", () => {
+    const o = pick.selectedOptions[0];
+    if (!o || !o.value) return;
+    const form = pick.form;
+    form.elements.title.value = o.dataset.title;
+    form.elements.prompt.value = o.dataset.prompt;
+    if (o.dataset.repo && [...form.elements.repo.options].some((x) => x.value === o.dataset.repo)) {
+      form.elements.repo.value = o.dataset.repo;
+      form.elements.repo.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (o.dataset.base) form.elements.base_branch.value = o.dataset.base;
+    const name = form.elements.template_name;
+    if (name && !name.value) name.value = o.textContent.replace(/ \(shared\)$/, "");
+  });
+})();

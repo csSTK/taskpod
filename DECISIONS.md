@@ -3,6 +3,19 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Templates and batches
+
+- **Templates are plain saved forms**, no placeholders: a template filled in by the form is easy
+  to edit before submitting, and placeholders would need their own syntax and validation.
+- **Personal by default, shared only by admins**, so one user cannot put text into everyone's
+  picker.
+- **A batch is just tasks with a shared id.** Each keeps its own branch, PR, queue slot and
+  retries, so nothing in the worker changes; the per-user parallel limit spreads them out.
+- **All or nothing**: a batch with one disallowed repository creates no task, so a resubmit does
+  not duplicate the others.
+- **Base branch per repository**: the given branch where it exists, else the default branch,
+  because repositories of one team rarely share every branch name.
+
 ## Per-repository setup and toolchain images
 
 - **`.taskpod/setup.sh` in the repository**, not in Helm values: the people who know how to

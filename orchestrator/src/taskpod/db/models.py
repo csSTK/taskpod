@@ -153,6 +153,8 @@ class Task(Base):
     # Fixes of failing checks started by Taskpod, and the PR head the last one was for: one per head.
     ci_fixes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     ci_fixed_sha: Mapped[str | None] = mapped_column(Text)
+    # Tasks submitted together for several repositories share this id (BUILD_SPEC 9, "Batch").
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
     source_ref: Mapped[str | None] = mapped_column(Text)
     source_url: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -308,6 +310,22 @@ class ScopeAttachment(Base):
     size: Mapped[int] = mapped_column(Integer)
     data: Mapped[bytes | None] = mapped_column(LargeBinary)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TaskTemplate(Base):
+    """A saved task form (BUILD_SPEC 15, "Templates"): the user's own, or shared by an admin."""
+    __tablename__ = "task_templates"
+    __table_args__ = (UniqueConstraint("user_id", "name"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    prompt: Mapped[str] = mapped_column(Text)
+    repo: Mapped[str | None] = mapped_column(Text)
+    base_branch: Mapped[str | None] = mapped_column(Text)
+    shared: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Release(Base):
