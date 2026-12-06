@@ -27,6 +27,16 @@
   </form>
   {% endif %}
 </section>
+<section class="card narrow" id="automation">
+  <h2>Automation</h2>
+  <form method="post" action="/token/automation">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="check"><input type="checkbox" name="auto_revise" {% if me.auto_revise %}checked{% endif %}>
+      Revise my tasks when a reviewer asks for it</label>
+    <p class="muted">A reviewer with write access submits <em>Request changes</em> on the pull request of one of your done tasks, or comments <code>/taskpod revise</code> (optionally followed by instructions). Taskpod then runs a revision on your {{ what }}, at most 3 times per task, only for feedback written after you turn this on.</p>
+    <button type="submit">Save</button>
+  </form>
+</section>
 {% if settings.intake_label %}
 <section class="card narrow" id="github-link">
   <h2>GitHub account</h2>

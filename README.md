@@ -176,7 +176,10 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    and runs the task again on the PR's branch. The new commits update the same pull request, and
    Taskpod adds one comment with the run's summary. A merged or closed PR cannot be revised, and
    without new feedback or instructions there is nothing to revise. GitHub does not notify Taskpod,
-   so start the revision yourself.
+   so Taskpod checks for that itself only if you turn on *Revise my tasks when a reviewer asks for
+   it* on **My token**: then a reviewer's **Request changes**, or a comment starting with
+   `/taskpod revise` (plus optional instructions), starts the revision within a minute, at most 3
+   times per task, on your token.
 
 ### Tasks from GitHub issues
 

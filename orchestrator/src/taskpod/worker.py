@@ -18,7 +18,8 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import attachments, early_death, intake, jira, merging, metrics, notifications, partial, revise, scope, usage, vault
+from taskpod import (attachments, early_death, intake, jira, merging, metrics, notifications, partial, prwatch,
+                     revise, scope, usage, vault)
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
@@ -146,8 +147,8 @@ class Worker:
 
     async def run_forever(self) -> None:
         log.info("reconcile loop started", extra={"interval": self.settings.reconcile_interval_seconds})
-        if self.settings.intake_label or self.settings.jira_enabled:  # own loop: a slow host must not delay tasks
-            self._intake_task = asyncio.create_task(self.run_intake_forever())
+        # Its own loop (issue intake, watching PRs): a slow Git host or Jira must not delay task steps.
+        self._intake_task = asyncio.create_task(self.run_intake_forever())
         while True:
             try:
                 await self.tick()
@@ -156,7 +157,7 @@ class Worker:
             await asyncio.sleep(self.settings.reconcile_interval_seconds)
 
     async def run_intake_forever(self) -> None:
-        sources = []
+        sources = [prwatch.PRWatch(self.settings, self.sessions, self.git)]
         if self.settings.intake_label:
             sources.append(intake.Intake(self.settings, self.sessions, self.git))
         if self.settings.jira_enabled:

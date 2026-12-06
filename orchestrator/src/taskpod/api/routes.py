@@ -43,6 +43,10 @@ class GitHubLoginBody(Strict):
     login: str = Field(default="", max_length=100)
 
 
+class AutomationBody(Strict):
+    auto_revise: bool
+
+
 class JiraAccountBody(Strict):
     account: str = Field(default="", max_length=300)
 
@@ -221,6 +225,14 @@ async def put_github_login(request: Request, body: GitHubLoginBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         await service.set_github_login(s, user, body.login)
+        return service.me(user, request.app.state.settings)
+
+
+@router.put("/api/me/automation")
+async def put_automation(request: Request, body: AutomationBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        service.set_automation(user, auto_revise=body.auto_revise)
         return service.me(user, request.app.state.settings)
 
 

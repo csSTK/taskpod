@@ -109,6 +109,7 @@ def me(user: User, settings: Settings) -> dict:
         "webhook_host": user.notify_webhook_host,  # never the URL
         "github_login": user.github_login,
         "jira_account": user.jira_account,
+        "auto_revise": user.auto_revise_since is not None,
     }
 
 
@@ -150,6 +151,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "depends_on": str(task.depends_on) if task.depends_on else None,
         "depends_pending": task.depends_pending,
         "pr_url": task.pr_url,
+        "auto_revisions": task.auto_revisions,
         "source": {"kind": task.source, "ref": task.source_ref, "url": task.source_url} if task.source else None,
         "commit_sha": task.commit_sha,
         "continue_branch": task.continue_branch,
@@ -234,6 +236,15 @@ async def set_jira_account(s: AsyncSession, user: User, value: str | None) -> No
             raise ServiceError(409, "account_taken", "Another Taskpod user linked this Jira account. Ask an admin if that is wrong.")
     user.jira_account = account
     audit(log, "jira_account_linked" if account else "jira_account_unlinked", user_id=str(user.id))
+
+
+def set_automation(user: User, *, auto_revise: bool) -> None:
+    """Let reviewers' change requests revise this user's tasks on their token (BUILD_SPEC 9)."""
+    if auto_revise and user.auto_revise_since is None:
+        user.auto_revise_since = repo.now()
+    elif not auto_revise:
+        user.auto_revise_since = None
+    audit(log, "automation_set", user_id=str(user.id), auto_revise=auto_revise)
 
 
 async def save_webhook(settings: Settings, user: User, url: str) -> None:
