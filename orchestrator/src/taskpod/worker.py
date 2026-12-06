@@ -18,8 +18,8 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import (attachments, early_death, intake, jira, merging, metrics, notifications, partial, prwatch,
-                     revise, scope, usage, vault)
+from taskpod import (accounts, attachments, early_death, intake, jira, merging, metrics, notifications, partial,
+                     prwatch, revise, scope, usage, vault)
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
@@ -55,6 +55,7 @@ MERGE_ADVANCE_SECONDS = 30  # how often a requested merge reads its pull request
 PLAN_LIMIT_MARGIN = timedelta(seconds=60)
 # A reported reset further away than this is not trusted (the weekly limit resets within 7 days).
 PLAN_LIMIT_MAX_WAIT = timedelta(days=8)
+SWITCH_EVENT = "plan limit of Claude account"  # a run moved on to the user's next account
 
 STAGE_RUNNER = "runner"
 STAGE_ORCHESTRATOR = "orchestrator"
@@ -400,10 +401,13 @@ class Worker:
     async def promote_queued(self) -> None:
         async with self.sessions() as s:
             user_ids = await repo.users_with_queued_tasks(s)
-            # The plan limit is per user: while one task waits for it, the others would hit it too.
-            paused = await repo.plan_limit_pauses(s, now())
+            # The plan limit is per account: while all of a user's accounts are at it, a new run
+            # would hit it too.
+            at = now()
+            limited = {u for u in user_ids
+                       if (pool := await accounts.pool(s, u)) and not any(a.free(at) for a in pool)}
         for user_id in user_ids:
-            if user_id in paused:
+            if user_id in limited:
                 continue
             async with self.sessions() as s, s.begin():
                 total, wavework = await repo.active_counts(s, user_id)
@@ -487,16 +491,17 @@ class Worker:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
             return
 
-        stored = await self.cluster.read_user_secret(vault.user_secret_name(task.user_id))
-        if stored is None:
-            await self._finish(s, task, TaskStatus.FAILED, FailureReason.NO_TOKEN,
-                               "The submitting user has no Claude token saved")
-            return
         try:
-            claude_token = vault.decrypt(self.master_key, task.user_id, stored)
+            chosen = await accounts.read_token(s, self.cluster, self.master_key, task.user_id, now())
         except vault.VaultError as exc:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
             return
+        if chosen is None:
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.NO_TOKEN,
+                               "The submitting user has no Claude token saved")
+            return
+        account, claude_token = chosen
+        task.claude_slot = account.slot
         try:
             git_token = await self.git.sandbox_token(task.repo)
         except GitHostError as exc:
@@ -527,8 +532,9 @@ class Worker:
         if job is not None:
             await self.cluster.set_secret_owner(task.job_name, job)
         task.isolation = isolation.mode
+        on = f", on Claude account {account.label}" if account.slot != 1 else ""
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
-                             f"job {task.job_name} created, isolation {isolation.mode}", Redactor())
+                             f"job {task.job_name} created, isolation {isolation.mode}{on}", Redactor())
         audit(log, "job_created", task_id=str(task.id), user_id=str(task.user_id),
               repo=task.repo, isolation=isolation.mode)
 
@@ -600,6 +606,8 @@ class Worker:
             task.questions = questions
             await repo.add_event(s, task.id, "questions", questions or "", Redactor())
             await self._finish(s, task, TaskStatus.NEEDS_INPUT, None, None)
+        elif result.result == "plan_limit" and await self._switch_account(s, task, result):
+            pass
         elif result.result == "plan_limit" and task.plan_limit_resumes < self.settings.plan_limit_max_resumes:
             await self._pause_for_plan_limit(s, task, result)
         elif result.result == "plan_limit" and task.plan_limit_resumes:
@@ -659,14 +667,49 @@ class Worker:
             TaskEvent.line.startswith(early_death.RESTART_EVENT)).order_by(TaskEvent.id.desc()).limit(1))
         return at is not None and now() < at + timedelta(seconds=early_death.backoff(n))
 
+    async def _switch_account(self, s: AsyncSession, task: Task, result: RunnerResult) -> bool:
+        """Marks the account of the run as limited until its reset. When another account of the user
+        is free, queues the task again on it at once (not counted as an automatic resume)."""
+        at = now()
+        until = plan_limit_resume_at(result.resets_at, at, self.settings.plan_limit_retry_seconds)
+        await accounts.mark_limited(s, task.user_id, task.claude_slot, until)
+        pool = await accounts.pool(s, task.user_id)
+        free = next((a for a in pool if a.slot != task.claude_slot and a.free(at)), None)
+        if free is None or await self._switches_since_pause(s, task) >= len(pool) - 1:
+            return False  # pause; at most one round through the accounts between pauses
+        task.summary = None
+        message = (result.summary or "").strip()[:300]
+        detail = f" ({message})" if message else ""
+        await repo.add_event(
+            s, task.id, STAGE_ORCHESTRATOR,
+            f"{SWITCH_EVENT} {accounts.label_of(pool, task.claude_slot)} reached{detail}, "
+            f"it is free again at {format_utc(until)}; continuing on Claude account {free.label}", Redactor())
+        await self._finish(s, task, TaskStatus.WAITING, None, None)
+        await repo.resume_task(s, task, "switched Claude account")
+        audit(log, "claude_account_switched", task_id=str(task.id), user_id=str(task.user_id),
+              from_slot=task.claude_slot, to_slot=free.slot)
+        return True
+
+    async def _switches_since_pause(self, s: AsyncSession, task: Task) -> int:
+        last_pause = await s.scalar(select(func.max(TaskEvent.id)).where(
+            TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR,
+            TaskEvent.line.startswith("paused: plan limit reached")))
+        return await s.scalar(select(func.count()).select_from(TaskEvent).where(
+            TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR,
+            TaskEvent.id > (last_pause or 0), TaskEvent.line.startswith(SWITCH_EVENT)))
+
     async def _pause_for_plan_limit(self, s: AsyncSession, task: Task, result: RunnerResult) -> None:
-        """running -> waiting until the plan limit resets; the worker queues it again then."""
+        """running -> waiting until the plan limit resets; the worker queues it again then. With
+        several accounts (all limited, see _switch_account): until the first of them resets."""
         at, retry = now(), self.settings.plan_limit_retry_seconds
         task.resume_at = plan_limit_resume_at(result.resets_at, at, retry)
+        resets = [a.limited_until for a in await accounts.pool(s, task.user_id) if not a.free(at)]
+        if len(resets) > 1:
+            task.resume_at = max(at, min(resets))
         task.plan_limit_resumes += 1
         task.summary = None
         source = ("no reset time reported, retry delay" if task.resume_at == at + timedelta(seconds=retry)
-                  else "reported reset")
+                  else "first reset of your Claude accounts" if len(resets) > 1 else "reported reset")
         message = (result.summary or "").strip()[:300]
         detail = f" ({message})" if message else ""
         await repo.add_event(
@@ -793,16 +836,17 @@ class Worker:
         except RuntimeClassMissing as exc:
             await self._end_scope_turn(s, sc, error=str(exc))
             return
-        stored = await self.cluster.read_user_secret(vault.user_secret_name(sc.user_id))
-        if stored is None:
-            await self._end_scope_turn(s, sc, error="You have no Claude token saved. Save it under My token.")
-            return
         try:
-            claude_token = vault.decrypt(self.master_key, sc.user_id, stored)
+            chosen = await accounts.read_token(s, self.cluster, self.master_key, sc.user_id, now())
+            if chosen is None:
+                await self._end_scope_turn(s, sc, error="You have no Claude token saved. Save it under My token.")
+                return
             git_token = await self.git.read_token(sc.repo)
         except (vault.VaultError, GitHostError) as exc:
             await self._end_scope_turn(s, sc, error=str(exc))
             return
+        account, claude_token = chosen
+        sc.claude_slot = account.slot
         messages = (await s.execute(select(ScopeMessage.id, ScopeMessage.role, ScopeMessage.text)
                                     .where(ScopeMessage.session_id == sc.id).order_by(ScopeMessage.id))).all()
         draft = scope.load_draft(sc.draft)
@@ -846,6 +890,14 @@ class Worker:
                 f"The agent's sandbox ended without a result ({pod.terminated_reason or 'no result'}, "
                 f"exit code {pod.exit_code}).{pod.pod_note()}"))
             return
+        if result.result == "plan_limit":
+            await accounts.mark_limited(s, sc.user_id, sc.claude_slot, plan_limit_resume_at(
+                result.resets_at, now(), self.settings.plan_limit_retry_seconds))
+            if any(a.free(now()) for a in await accounts.pool(s, sc.user_id)):
+                await self._end_scope_turn(s, sc, error=(
+                    "The usage limit of this Claude account is reached. Send your message again: "
+                    "it runs on your next account."))
+                return
         if result.result != "ok":
             reasons = {"token_rejected": "Your Claude token was rejected. Save a new one under My token.",
                        "plan_limit": "Your Claude plan's usage limit is reached. Try again later.",

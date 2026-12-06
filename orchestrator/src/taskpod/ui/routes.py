@@ -14,7 +14,8 @@ from starlette.datastructures import UploadFile
 
 from sqlalchemy import select
 
-from taskpod import attachments, dashboard, intake, jira, notifications, partial, releases, revise, usage, wavework
+from taskpod import (accounts, attachments, dashboard, intake, jira, notifications, partial, releases, revise,
+                     usage, wavework)
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service
@@ -34,9 +35,9 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 templates.env.filters["draft"] = scope_mod.load_draft
 
 
-def _resume_time(at: datetime) -> str:
+def _resume_time(at: datetime | str) -> str:
     """`HH:MM UTC`, with the date when it is not within the next day."""
-    at = at.astimezone(timezone.utc)
+    at = (datetime.fromisoformat(at) if isinstance(at, str) else at).astimezone(timezone.utc)
     return at.strftime("%H:%M UTC" if at - repo.now() < timedelta(hours=20) else "%Y-%m-%d %H:%M UTC")
 
 
@@ -555,11 +556,16 @@ async def scope_task(request: Request, scope_id: str):
 # Token
 # Token
 
+async def _render_token(request: Request, s, user: User, *, status: int = 200, **extra) -> HTMLResponse:
+    return render(request, "token.html", user, status=status, accounts=await service.list_accounts(s, user),
+                  max_accounts=accounts.MAX_SLOTS, api_tokens=await service.list_api_tokens(s, user), **extra)
+
+
 @router.get("/token")
 async def token_page(request: Request):
     async with _db(request) as s:
         user = await page_user(request, s)
-        return render(request, "token.html", user, api_tokens=await service.list_api_tokens(s, user))
+        return await _render_token(request, s, user)
 
 
 @router.post("/token")
@@ -575,8 +581,8 @@ async def token_save(request: Request):
             if exc.code == "csrf":
                 raise
             async with _db(request) as s2:
-                return render(request, "token.html", await page_user(request, s2), error=exc.message,
-                              status=exc.status)
+                return await _render_token(request, s2, await page_user(request, s2), error=exc.message,
+                                           status=exc.status)
     return back("/token?saved=1")
 
 
@@ -648,8 +654,8 @@ async def token_github(request: Request):
             if exc.code == "csrf":
                 raise
             async with _db(request) as s2:
-                return render(request, "token.html", await page_user(request, s2), error=exc.message,
-                              status=exc.status)
+                return await _render_token(request, s2, await page_user(request, s2), error=exc.message,
+                                           status=exc.status)
     return back("/token")
 
 
@@ -672,13 +678,11 @@ async def api_token_create(request: Request):
                 raise
             async with _db(request) as s2:
                 u = await page_user(request, s2)
-                return render(request, "token.html", u, error=exc.message, status=exc.status,
-                              api_tokens=await service.list_api_tokens(s2, u))
+                return await _render_token(request, s2, u, error=exc.message, status=exc.status)
     async with _db(request) as s:
         user = await page_user(request, s)
         # Shown once, in this response only, which is not cached.
-        resp = render(request, "token.html", user, new_api_token=plain, new_api_token_name=row.name,
-                      api_tokens=await service.list_api_tokens(s, user))
+        resp = await _render_token(request, s, user, new_api_token=plain, new_api_token_name=row.name)
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
@@ -713,8 +717,8 @@ async def token_jira(request: Request):
             if exc.code == "csrf":
                 raise
             async with _db(request) as s2:
-                return render(request, "token.html", await page_user(request, s2), error=exc.message,
-                              status=exc.status)
+                return await _render_token(request, s2, await page_user(request, s2), error=exc.message,
+                                           status=exc.status)
     return back("/token")
 
 
@@ -724,6 +728,35 @@ async def token_delete(request: Request):
         user = await page_user(request, s)
         await service.delete_token(s, request.app.state.cluster, user)
     return back("/token")
+
+
+@router.post("/token/accounts")
+async def token_account_add(request: Request):
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                await service.add_account(s, request.app.state.cluster, request.app.state.settings, user,
+                                          str(form.get("token", "")), str(form.get("label", "")))
+        except ServiceError as exc:
+            if exc.code == "csrf":
+                raise
+            async with _db(request) as s2:
+                return await _render_token(request, s2, await page_user(request, s2), error=exc.message,
+                                           status=exc.status)
+    return back("/token#accounts")
+
+
+@router.post("/token/accounts/{slot}/delete")
+async def token_account_delete(request: Request, slot: int):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        try:
+            await service.delete_account(s, request.app.state.cluster, user, slot)
+        except ServiceError:
+            pass  # already deleted, e.g. in another tab
+    return back("/token#accounts")
 
 
 # Releases (BUILD_SPEC 9, "Releases"): admins only

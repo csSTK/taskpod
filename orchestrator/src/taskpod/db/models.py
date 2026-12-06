@@ -76,6 +76,8 @@ class User(Base):
     has_token: Mapped[bool] = mapped_column(Boolean, default=False)
     token_saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Until when the plan limit of this token (account 1, see taskpod.accounts) is reached; NULL: free.
+    token_limited_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     accepted_notice_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Bumped to revoke every session of the user (log out everywhere); sessions carry the epoch.
     session_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -128,6 +130,8 @@ class Task(Base):
     # Plan limit (BUILD_SPEC 9): a `waiting` task with `resume_at` is queued again at that time.
     resume_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     plan_limit_resumes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # The submitter's Claude account (taskpod.accounts slot) the current attempt runs on.
+    claude_slot: Mapped[int | None] = mapped_column(Integer)
     # Branch the next attempt starts from instead of base_branch (a revision continues its PR branch).
     continue_branch: Mapped[str | None] = mapped_column(Text)
     # When the submitter last asked for a revision: review feedback older than this was already sent.
@@ -275,6 +279,7 @@ class ScopeSession(Base):
     job_name: Mapped[str | None] = mapped_column(Text)
     isolation: Mapped[str | None] = mapped_column(Text)
     draft: Mapped[str | None] = mapped_column(Text)
+    claude_slot: Mapped[int | None] = mapped_column(Integer)  # the account the current turn runs on
     task_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("tasks.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -370,3 +375,16 @@ class GitHubAppRow(Base):
     private_key: Mapped[str] = mapped_column(Text)  # encrypted, see taskpod.git.app_setup
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ClaudeAccount(Base):
+    """A user's extra Claude account (slot 2 and up; slot 1 is the token on `users`). The token
+    itself is in the vault, Secret `taskpod-user-<user id>-<slot>` (taskpod.accounts)."""
+    __tablename__ = "claude_accounts"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    slot: Mapped[int] = mapped_column(Integer, primary_key=True)
+    label: Mapped[str] = mapped_column(Text)
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    limited_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -190,16 +190,6 @@ async def lock_due_resumes(session: AsyncSession, at: datetime) -> list[Task]:
     return list(rows.scalars())
 
 
-async def plan_limit_pauses(session: AsyncSession, at: datetime) -> dict[uuid.UUID, datetime]:
-    """Users with a task paused by the plan limit after `at`, and the latest `resume_at` of each."""
-    rows = await session.execute(
-        select(Task.user_id, func.max(Task.resume_at))
-        .where(Task.status == TaskStatus.WAITING, Task.resume_at > at)
-        .group_by(Task.user_id)
-    )
-    return dict(rows.all())
-
-
 async def revise_task(session: AsyncSession, task: Task, section: str, stage: str) -> None:
     """Requeue a task with a PR as its next attempt, continuing the PR branch (BUILD_SPEC 9).
 

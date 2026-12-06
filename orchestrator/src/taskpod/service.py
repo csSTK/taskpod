@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from taskpod import attachments, branches, notifications, partial, questions, revise, scope, usage, vault
+from taskpod import accounts, attachments, branches, notifications, partial, questions, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (ApiToken, FailureReason, MergeState, ScopeAttachment, ScopeMessage, ScopeSession,
@@ -181,13 +181,19 @@ async def accept_notice(s: AsyncSession, user: User) -> None:
         audit(log, "notice_accepted", user_id=str(user.id))
 
 
-async def save_token(s: AsyncSession, cluster, settings: Settings, user: User, token: str) -> None:
+def _checked_token(settings: Settings, token: str | None) -> str:
     token = (token or "").strip()
     kind = settings.credential_kind
     if not _TOKEN_SHAPES[kind].match(token):
         expected = "an Anthropic API key (sk-ant-api…)" if kind == "api_key" else \
             "a token from `claude setup-token` (sk-ant-oat…)"
         raise ServiceError(422, "invalid_token", f"That doesn't look like {expected}.")
+    return token
+
+
+async def save_token(s: AsyncSession, cluster, settings: Settings, user: User, token: str) -> None:
+    token = _checked_token(settings, token)
+    kind = settings.credential_kind
     stored = vault.encrypt(vault.load_master_key(settings.master_key), user.id, token)
     await cluster.write_user_secret(vault.user_secret_name(user.id), stored)
     saved = repo.now()
@@ -195,6 +201,7 @@ async def save_token(s: AsyncSession, cluster, settings: Settings, user: User, t
     user.token_saved_at = saved
     # Setup tokens are valid for a year; API keys have no fixed expiry.
     user.token_expires_at = saved + TOKEN_LIFETIME if kind == "token" else None
+    user.token_limited_until = None  # possibly another account
     audit(log, "token_saved", user_id=str(user.id), kind=kind)
 
 
@@ -203,7 +210,34 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
     user.has_token = False
     user.token_saved_at = None
     user.token_expires_at = None
+    user.token_limited_until = None
     audit(log, "token_deleted", user_id=str(user.id))
+
+
+async def list_accounts(s: AsyncSession, user: User) -> list[dict]:
+    """The user's Claude accounts in the order runs use them (taskpod.accounts); never a token."""
+    at = repo.now()
+    return [accounts.as_json(a, at) for a in await accounts.pool(s, user.id)]
+
+
+async def add_account(s: AsyncSession, cluster, settings: Settings, user: User, token: str,
+                      label: str | None) -> None:
+    """Saves an extra Claude account, used when the plan limit of the ones before it is reached."""
+    if settings.credential_kind != "token":
+        raise ServiceError(409, "not_plan_tokens", "Extra accounts are for Claude plan tokens, not API keys.")
+    if not user.has_token:
+        raise ServiceError(409, "no_token", "Save your main token first.")
+    token = _checked_token(settings, token)
+    try:
+        await accounts.add(s, cluster, vault.load_master_key(settings.master_key), user, token, label,
+                           at=repo.now(), expires=True)
+    except ValueError as exc:
+        raise ServiceError(422, "invalid_account", str(exc)) from exc
+
+
+async def delete_account(s: AsyncSession, cluster, user: User, slot: int) -> None:
+    if not await accounts.remove(s, cluster, user, slot):
+        raise ServiceError(404, "not_found", "No such extra account.")
 
 
 _GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
@@ -608,6 +642,7 @@ async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: s
     note = " without waiting for the task before it" if task.depends_pending else ""
     task.depends_pending = None
     if task.resume_at is not None:  # paused by the plan limit: start before it resets
+        await accounts.clear_limits(s, user.id)  # the user says the limit is over
         await repo.resume_task(s, task, "started by its submitter")
     else:
         task.status = TaskStatus.QUEUED
