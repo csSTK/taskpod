@@ -110,6 +110,7 @@ def me(user: User, settings: Settings) -> dict:
         "github_login": user.github_login,
         "jira_account": user.jira_account,
         "auto_revise": user.auto_revise_since is not None,
+        "auto_fix_ci": user.auto_fix_ci_since is not None,
     }
 
 
@@ -152,6 +153,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "depends_pending": task.depends_pending,
         "pr_url": task.pr_url,
         "auto_revisions": task.auto_revisions,
+        "ci_fixes": task.ci_fixes,
         "source": {"kind": task.source, "ref": task.source_ref, "url": task.source_url} if task.source else None,
         "commit_sha": task.commit_sha,
         "continue_branch": task.continue_branch,
@@ -238,13 +240,15 @@ async def set_jira_account(s: AsyncSession, user: User, value: str | None) -> No
     audit(log, "jira_account_linked" if account else "jira_account_unlinked", user_id=str(user.id))
 
 
-def set_automation(user: User, *, auto_revise: bool) -> None:
-    """Let reviewers' change requests revise this user's tasks on their token (BUILD_SPEC 9)."""
-    if auto_revise and user.auto_revise_since is None:
-        user.auto_revise_since = repo.now()
-    elif not auto_revise:
-        user.auto_revise_since = None
-    audit(log, "automation_set", user_id=str(user.id), auto_revise=auto_revise)
+def set_automation(user: User, *, auto_revise: bool | None = None, auto_fix_ci: bool | None = None) -> None:
+    """What may start revisions of this user's tasks on their token (BUILD_SPEC 9): reviewers'
+    change requests, failing checks. None leaves a setting as it is."""
+    for attr, on in (("auto_revise_since", auto_revise), ("auto_fix_ci_since", auto_fix_ci)):
+        if on and getattr(user, attr) is None:
+            setattr(user, attr, repo.now())
+        elif on is False:
+            setattr(user, attr, None)
+    audit(log, "automation_set", user_id=str(user.id), auto_revise=auto_revise, auto_fix_ci=auto_fix_ci)
 
 
 async def save_webhook(settings: Settings, user: User, url: str) -> None:

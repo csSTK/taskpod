@@ -91,6 +91,8 @@ class User(Base):
     # Automatic revisions (BUILD_SPEC 9): since when the user lets reviewers' change requests revise
     # their tasks on their token; NULL: off. Only feedback after this time counts.
     auto_revise_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Fixing failing checks: since when the user lets failed checks on their tasks' PRs start a fix.
+    auto_fix_ci_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -148,6 +150,9 @@ class Task(Base):
     # is no longer open (merged or closed: no longer watched).
     auto_revisions: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     pr_state: Mapped[str | None] = mapped_column(Text)
+    # Fixes of failing checks started by Taskpod, and the PR head the last one was for: one per head.
+    ci_fixes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    ci_fixed_sha: Mapped[str | None] = mapped_column(Text)
     source_ref: Mapped[str | None] = mapped_column(Text)
     source_url: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

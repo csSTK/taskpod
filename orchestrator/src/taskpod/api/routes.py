@@ -44,7 +44,8 @@ class GitHubLoginBody(Strict):
 
 
 class AutomationBody(Strict):
-    auto_revise: bool
+    auto_revise: bool | None = None
+    auto_fix_ci: bool | None = None
 
 
 class JiraAccountBody(Strict):
@@ -232,7 +233,7 @@ async def put_github_login(request: Request, body: GitHubLoginBody):
 async def put_automation(request: Request, body: AutomationBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        service.set_automation(user, auto_revise=body.auto_revise)
+        service.set_automation(user, auto_revise=body.auto_revise, auto_fix_ci=body.auto_fix_ci)
         return service.me(user, request.app.state.settings)
 
 

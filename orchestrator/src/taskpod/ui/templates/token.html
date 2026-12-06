@@ -34,6 +34,9 @@
     <label class="check"><input type="checkbox" name="auto_revise" {% if me.auto_revise %}checked{% endif %}>
       Revise my tasks when a reviewer asks for it</label>
     <p class="muted">A reviewer with write access submits <em>Request changes</em> on the pull request of one of your done tasks, or comments <code>/taskpod revise</code> (optionally followed by instructions). Taskpod then runs a revision on your {{ what }}, at most 3 times per task, only for feedback written after you turn this on.</p>
+    <label class="check"><input type="checkbox" name="auto_fix_ci" {% if me.auto_fix_ci %}checked{% endif %}>
+      Fix failing checks on my tasks' pull requests</label>
+    <p class="muted">When the checks of a pull request your task opened finish and some failed, Taskpod runs a revision with their output (and, with the App's <em>Actions: read</em>, the end of each failed job's log), at most 2 times per task and once per commit. Only while the pull request's head is Taskpod's own commit.</p>
     <button type="submit">Save</button>
   </form>
 </section>

@@ -15,8 +15,8 @@ from urllib.parse import quote
 import httpx
 import jwt
 
-from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, CheckStatus, Comparison, Feedback,
-                              GitHostError, Issue, LabelEvent, MergeRefused, PullRequestSpec, PullRequestState,
+from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, CheckFailure, CheckStatus, Comparison,
+                              Feedback, GitHostError, Issue, LabelEvent, MergeRefused, PullRequestSpec, PullRequestState,
                               PushRules, Release, valid_ref_name)
 
 # Only feedback from people with write access to the repository reaches the agent: on a public
@@ -33,6 +33,10 @@ RULES_PROBE_WORK_BRANCH = "claude/taskpod-ruleset-check"
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Check run conclusions that count as passed; anything else that is completed failed.
 PASSED_CONCLUSIONS = ("success", "neutral", "skipped")
+CHECK_OUTPUT_CHARS = 6_000
+LOG_TAIL_LINES = 150
+LOG_TAIL_BYTES = 200_000
+_LOG_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z ")
 # A push that changes .github/workflows needs this App permission on top of Contents.
 # Tokens that write commits ask for it whenever the installation has it (WORKFLOWS_IF_GRANTED).
 WORKFLOWS_IF_GRANTED = {"workflows": "write"}
@@ -343,6 +347,59 @@ class GitHubApp:
         if more_runs or more_statuses:
             pending.append(TOO_MANY_CHECKS)
         return CheckStatus(pending=tuple(sorted(set(pending))), failed=tuple(sorted(set(failed))))
+
+    async def failed_checks(self, repo: str, sha: str) -> list[CheckFailure]:
+        token = await self._installation_token(repo, {"checks": "read", "statuses": "read"}, {"actions": "read"})
+        commit = quote(sha, safe="")
+        runs, _ = await self._all_pages(f"/repos/{repo}/commits/{commit}/check-runs", token, "check_runs",
+                                        f"the checks of {sha[:12]}", {"filter": "latest"})
+        found: list[CheckFailure] = []
+        for run in runs:
+            if run.get("status") != "completed" or run.get("conclusion") in PASSED_CONCLUSIONS:
+                continue
+            out = run.get("output") or {}
+            text = "\n\n".join(str(out.get(k) or "").strip() for k in ("title", "summary", "text") if out.get(k))
+            annotations: list[str] = []
+            if out.get("annotations_count"):
+                resp = await self._request("GET", f"/repos/{repo}/check-runs/{int(run['id'])}/annotations", token,
+                                           params={"per_page": 50})
+                if resp.status_code == 200:
+                    for a in resp.json():
+                        annotations.append(f"{a.get('path')}:{a.get('start_line')}: {a.get('annotation_level')}: "
+                                           f"{str(a.get('message') or '').strip()[:1000]}")
+            log_tail = ""
+            if (run.get("app") or {}).get("slug") == "github-actions":
+                log_tail = await self._job_log_tail(repo, int(run["id"]), token)
+            found.append(CheckFailure(name=str(run.get("name") or "check"), conclusion=str(run.get("conclusion")),
+                                      url=str(run.get("html_url") or run.get("details_url") or ""),
+                                      output=text[:CHECK_OUTPUT_CHARS], annotations=tuple(annotations),
+                                      log_tail=log_tail))
+        statuses, _ = await self._all_pages(f"/repos/{repo}/commits/{commit}/status", token, "statuses",
+                                            f"the statuses of {sha[:12]}")
+        for st in statuses:
+            if st.get("state") in ("failure", "error"):
+                found.append(CheckFailure(name=str(st.get("context") or "status"), conclusion=str(st.get("state")),
+                                          url=str(st.get("target_url") or ""),
+                                          output=str(st.get("description") or "")[:CHECK_OUTPUT_CHARS]))
+        return found
+
+    async def _job_log_tail(self, repo: str, job_id: int, token: str) -> str:
+        """The last lines of an Actions job's log; "" without Actions: read or when it is gone.
+        GitHub answers with a redirect to a short-lived signed URL, fetched without the token."""
+        resp = await self._request("GET", f"/repos/{repo}/actions/jobs/{job_id}/logs", token, follow_redirects=False)
+        location = resp.headers.get("location", "")
+        if resp.status_code != 302 or not location.startswith("https://"):
+            return ""
+        try:
+            async with httpx.AsyncClient(timeout=30) as plain:
+                log_resp = await plain.get(location)
+        except httpx.HTTPError:
+            return ""
+        if log_resp.status_code != 200:
+            return ""
+        lines = log_resp.text[-LOG_TAIL_BYTES:].splitlines()[-LOG_TAIL_LINES:]
+        # Each line starts with an ISO timestamp; drop it.
+        return "\n".join(_LOG_TIMESTAMP.sub("", line) for line in lines)
 
     async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:
         token = await self._installation_token(repo, {"pull_requests": "write", "contents": "write"},

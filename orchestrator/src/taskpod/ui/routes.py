@@ -595,7 +595,8 @@ async def token_automation(request: Request):
     form = await _form(request)
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
-        service.set_automation(user, auto_revise=form.get("auto_revise") == "on")
+        service.set_automation(user, auto_revise=form.get("auto_revise") == "on",
+                               auto_fix_ci=form.get("auto_fix_ci") == "on")
     return back("/token")
 
 
