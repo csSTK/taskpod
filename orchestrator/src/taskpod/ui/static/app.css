@@ -304,3 +304,10 @@ button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
 
 /* Batch repositories */
 .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 4px 16px; margin: 8px 0; }
+
+/* Dashboard */
+.stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 20px; }
+.stat-row .card { margin-bottom: 0; }
+.stat { display: flex; flex-direction: column; gap: 4px; }
+.stat strong { font-size: 1.8rem; font-variant-numeric: tabular-nums; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }

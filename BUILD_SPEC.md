@@ -308,6 +308,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `POST /api/tasks/{id}/cancel` | Cancel a `waiting`, `queued`, `starting`, `running` or `needs_input` task |
 | `POST /api/tasks/{id}/answer` | Answer the questions of a `needs_input` task. Body: `{"answers": [{"id": "...", "choice": "<option label>", "note": "..."}]}`, one item per entry of the task's `question_items` (section 10.5), or plain text `{"answers": "..."}`. Requeues the task |
 | `POST /api/tasks/batch` | The same task for several repositories (section 9, "Batch"). Returns `{"batch_id", "tasks"}`. 403 `repo_not_allowed`, 422 for more than 20 |
+| `GET /api/dashboard` | Team figures, `?days=7\|30\|90` (section 15, "Dashboard") |
 | `GET`, `POST /api/templates`, `DELETE /api/templates/{id}` | Task templates (section 15.0) |
 | `GET /api/repos/{owner}/{name}/branches` | Branch names of an allowed repository, for the base branch field: `{"repo", "branches", "available"}`. Read through the GitHub App, cached for 60 seconds; `available: false` and no branches when the Git host cannot be reached |
 | `GET /api/admin/preflight` | Latest preflight report (admin) |
@@ -644,6 +645,12 @@ Server-rendered. Pages:
 6. **Admin**: users, all tasks, preflight report, the GitHub App (created here with GitHub's manifest flow when the Helm values name none: owner, name, optional Workflows permission; the key is stored encrypted with the master key; until then tasks and scoping chats are refused with `no_github_app`), the repositories (from `git.allowedRepos`, wildcards expanded to the App's installed repositories: App installed, last ruleset result, pipeline, release, the `claude/**` rulesets as JSON to import on GitHub, installed repositories outside `git.allowedRepos`, and a step-by-step guide to add one), and a summary of the runs (attempts that got a sandbox) of the last 30 days per pipeline: tasks, runs, median and p90 run time and turns, the share that hit `max_turns` and the time limit, the total API-equivalent cost, and tuning hints (a limit hit by at least 10% of the runs, or a limit that 90% of at least 10 runs stayed under by half).
 
 There is no control to choose another user for a task.
+
+### Dashboard
+
+Page **Dashboard** (every user) and `GET /api/dashboard?days=7|30|90` (default 30): the tasks submitted in the period, by everyone. Totals: tasks (done, failed, cancelled, still active), pull requests (merged, closed unmerged, open), merge rate = merged / (merged + closed), median time from submission to the first pull request (the first attempt that ended `ok`) and to the merge, and the sum of Claude Code's API-equivalent cost of all attempts. The same per repository, per week (tasks, PRs opened, merged, cost of attempts ended that week), where tasks came from (form or API, GitHub issues, Jira), batches, automatic revisions and CI fixes, and failure reasons. Per person only for admins (`users` is `null` otherwise). Medians are nearest-rank, as on the admin page.
+
+To know about merges done on GitHub, the PR watcher reads, every 15 minutes per PR and at most 40 per poll, the PRs of `done` tasks of the last 60 days that are not known to be merged or closed, for every user, and records `pr_state` and `merged_at` (GitHub's merge time).
 
 ### 15.0 Templates
 

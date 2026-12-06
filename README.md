@@ -207,6 +207,12 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
    job's log (at most 2 per task).
 
+### Dashboard
+
+**Dashboard** shows what Taskpod did for the team in the last 7, 30 or 90 days: tasks, pull
+requests, merge rate, median time to PR and to merge, cost per repository and per week, why tasks
+failed, and (for admins) per person. Merges done on GitHub are picked up within about 15 minutes.
+
 ### Templates and batches
 
 Tasks you run often can be saved as templates: *Save as template* below the task form, then pick

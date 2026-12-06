@@ -44,6 +44,7 @@ class PullRequestState:
     # draft, or unknown while GitHub still computes it.
     mergeable_state: str = "unknown"
     base: str = ""  # base branch name; "" when unknown
+    merged_at: datetime | None = None  # when GitHub merged it
 
 
 @dataclass(frozen=True)

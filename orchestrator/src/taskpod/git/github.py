@@ -182,10 +182,16 @@ class GitHubApp:
         mergeable_state = str(data.get("mergeable_state") or "unknown")
         if data.get("mergeable") is None and mergeable_state not in ("draft",):
             mergeable_state = "unknown"  # GitHub computes it in the background after a push
+        merged_at = None
+        if data.get("merged_at"):
+            try:
+                merged_at = datetime.fromisoformat(str(data["merged_at"]).replace("Z", "+00:00"))
+            except ValueError:
+                pass
         return PullRequestState(number=number, state=state, head=head.get("ref", "") if same_repo else "",
                                 url=data.get("html_url", ""), head_sha=str(head.get("sha") or ""),
                                 mergeable_state=mergeable_state,
-                                base=str((data.get("base") or {}).get("ref") or ""))
+                                base=str((data.get("base") or {}).get("ref") or ""), merged_at=merged_at)
 
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
         token = await self._installation_token(repo, {"pull_requests": "read"})

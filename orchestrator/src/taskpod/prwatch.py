@@ -37,6 +37,9 @@ MAX_AUTO_REVISIONS = 3
 MAX_CI_FIXES = 2
 MAX_CI_CHARS = 18_000  # the revision's instructions may hold 20,000
 WINDOW = timedelta(days=14)  # done tasks older than this are no longer watched
+STATE_WINDOW = timedelta(days=60)  # PRs whose merge or close the dashboard still waits for
+STATE_INTERVAL = timedelta(minutes=15)
+STATE_BATCH = 40  # PR reads per poll, at most
 
 
 def trigger(feedback: list[Feedback]) -> tuple[str | None, str]:
@@ -83,6 +86,7 @@ class PRWatch:
         self.settings = settings
         self.sessions = sessions
         self.git = git
+        self._checked: dict = {}  # task id -> when its PR was last read
 
     async def candidates(self, at: datetime) -> list[tuple[Task, User]]:
         async with self.sessions() as s:
@@ -101,11 +105,43 @@ class PRWatch:
         at = datetime.now(timezone.utc)
         started = 0
         for task, user in await self.candidates(at):
+            self._checked[task.id] = at
             try:
                 started += await self._check(task, user)
             except GitHostError as exc:
                 log.warning("watching a pull request failed", extra={"task_id": str(task.id), "error": str(exc)})
+        await self.refresh_states(at)
         return started
+
+    async def refresh_states(self, at: datetime) -> int:
+        """Record which PRs of recent done tasks were merged or closed, and when (the dashboard's
+        merge rate and time to merge), for every user, every STATE_INTERVAL per PR."""
+        async with self.sessions() as s:
+            rows = (await s.execute(
+                select(Task).where(
+                    Task.status == TaskStatus.DONE, Task.pr_url.is_not(None),
+                    or_(Task.pr_state.is_(None), Task.pr_state == "open"),
+                    or_(Task.merge_state.is_(None), Task.merge_state == MergeState.FAILED),
+                    Task.finished_at > at - STATE_WINDOW,
+                ).order_by(Task.finished_at.desc()))).scalars().all()
+        due = [t for t in rows if at - self._checked.get(t.id, at - STATE_INTERVAL) >= STATE_INTERVAL][:STATE_BATCH]
+        changed = 0
+        for task in due:
+            self._checked[task.id] = at
+            try:
+                pr = await self.git.pull_request(task.repo, pr_number(task.pr_url))
+            except GitHostError as exc:
+                log.warning("reading a pull request failed", extra={"task_id": str(task.id), "error": str(exc)})
+                continue
+            if pr.state == "open":
+                continue
+            async with self.sessions() as s, s.begin():
+                t = await s.get(Task, task.id)
+                t.pr_state = pr.state
+                if pr.state == "merged" and t.merged_at is None:
+                    t.merged_at = pr.merged_at or at
+            changed += 1
+        return changed
 
     async def _check(self, task: Task, user: User) -> int:
         number = pr_number(task.pr_url)
@@ -114,6 +150,8 @@ class PRWatch:
             async with self.sessions() as s, s.begin():
                 t = await s.get(Task, task.id)
                 t.pr_state = pr.state  # merged or closed: never watched again
+                if pr.state == "merged" and t.merged_at is None:
+                    t.merged_at = pr.merged_at or datetime.now(timezone.utc)
             return 0
         if user.auto_revise_since is not None and task.auto_revisions < MAX_AUTO_REVISIONS:
             feedback = await self.git.pull_request_feedback(task.repo, number, _since(task, user))

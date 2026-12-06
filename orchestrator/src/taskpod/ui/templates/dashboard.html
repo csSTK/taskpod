@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Dashboard · Taskpod{% endblock %}
+{% macro pct(v) %}{{ "%.0f%%"|format(v * 100) if v is not none else "–" }}{% endmacro %}
+{% macro hours(v) %}{% if v is none %}–{% elif v < 48 %}{{ v }} h{% else %}{{ "%.1f"|format(v / 24) }} d{% endif %}{% endmacro %}
+{% macro figures_head(first) %}<tr><th>{{ first }}</th><th>Tasks</th><th>Done</th><th>Failed</th><th>PRs</th><th>Merged</th><th>Closed</th><th>Merge rate</th><th>To PR</th><th>To merge</th><th>Cost</th></tr>{% endmacro %}
+{% macro figures_row(name, f) %}<tr><td>{{ name }}</td><td>{{ f.tasks }}</td><td>{{ f.done }}</td><td>{{ f.failed }}</td><td>{{ f.prs }}</td><td>{{ f.merged }}</td><td>{{ f.closed }}</td><td>{{ pct(f.merge_rate) }}</td><td>{{ hours(f.median_hours_to_pr) }}</td><td>{{ hours(f.median_hours_to_merge) }}</td><td>{{ f.cost_usd|cost }}</td></tr>{% endmacro %}
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>Dashboard</h1>
+    <p class="muted">Tasks submitted in the last {{ d.days }} days, by everyone.</p>
+  </div>
+  <nav class="chips" aria-label="Period">
+    {% for p in periods %}<a href="/dashboard?days={{ p }}" {% if p == d.days %}aria-current="page"{% endif %}>{{ p }} days</a>{% endfor %}
+  </nav>
+</div>
+
+{% set t = d.totals %}
+<section class="stat-row" id="totals">
+  <div class="card stat"><span class="muted">Tasks</span><strong>{{ t.tasks }}</strong><span class="muted small">{{ t.active }} still running or waiting</span></div>
+  <div class="card stat"><span class="muted">Pull requests</span><strong>{{ t.prs }}</strong><span class="muted small">{{ t.open_prs }} open</span></div>
+  <div class="card stat"><span class="muted">Merge rate</span><strong>{{ pct(t.merge_rate) }}</strong><span class="muted small">{{ t.merged }} merged, {{ t.closed }} closed unmerged</span></div>
+  <div class="card stat"><span class="muted">Median time to merge</span><strong>{{ hours(t.median_hours_to_merge) }}</strong><span class="muted small">to PR: {{ hours(t.median_hours_to_pr) }}</span></div>
+  <div class="card stat"><span class="muted">API-equivalent cost</span><strong>{{ t.cost_usd|cost }}</strong><span class="muted small">Claude Code's estimate, not a bill</span></div>
+</section>
+
+<section class="card" id="by-repo">
+  <h2>By repository</h2>
+  {% if d.repos %}
+  <div class="table-scroll"><table>
+    <thead>{{ figures_head("Repository") }}</thead>
+    <tbody>{% for r in d.repos %}{{ figures_row(r.repo, r) }}{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="muted">No tasks in this period.</p>{% endif %}
+</section>
+
+{% if d.users is not none %}
+<section class="card" id="by-user">
+  <h2>By person <span class="muted small">(admins only)</span></h2>
+  {% if d.users %}
+  <div class="table-scroll"><table>
+    <thead>{{ figures_head("Person") }}</thead>
+    <tbody>{% for u in d.users %}{{ figures_row(u.user, u) }}{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="muted">No tasks in this period.</p>{% endif %}
+</section>
+{% endif %}
+
+<div class="grid-2">
+<section class="card" id="weeks">
+  <h2>By week</h2>
+  <table>
+    <thead><tr><th>Week of</th><th>Tasks</th><th>PRs opened</th><th>Merged</th><th>Cost</th></tr></thead>
+    <tbody>{% for w in d.weeks %}<tr><td>{{ w.week }}</td><td>{{ w.tasks }}</td><td>{{ w.prs }}</td><td>{{ w.merged }}</td><td>{{ w.cost_usd|cost }}</td></tr>{% endfor %}</tbody>
+  </table>
+</section>
+<section class="card" id="sources">
+  <h2>Where tasks came from</h2>
+  {% if d.sources %}
+  <table><tbody>{% for x in d.sources %}<tr><td>{{ x.source }}</td><td>{{ x.tasks }}</td></tr>{% endfor %}</tbody></table>
+  {% endif %}
+  <p class="muted small">{{ d.batches }} batch{{ "es" if d.batches != 1 }} · {{ d.automatic.revisions }} automatic revision{{ "s" if d.automatic.revisions != 1 }} · {{ d.automatic.ci_fixes }} fix{{ "es" if d.automatic.ci_fixes != 1 }} of failing checks</p>
+  <h2>Why tasks failed</h2>
+  {% if d.failures %}
+  <table><tbody>{% for f in d.failures %}<tr><td>{{ f.reason }} <code class="muted">{{ f.code }}</code></td><td>{{ f.tasks }}</td></tr>{% endfor %}</tbody></table>
+  {% else %}<p class="muted">No failed tasks.</p>{% endif %}
+</section>
+</div>
+<p class="muted small">"To PR" and "to merge" are medians from submission. Merges done on GitHub are picked up within about 15 minutes. Costs are summed per task over all its attempts.</p>
+{% endblock %}
