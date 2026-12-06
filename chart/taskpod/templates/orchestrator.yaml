@@ -99,6 +99,7 @@ spec:
             - {name: TASKPOD_PLAN_LIMIT_RETRY_SECONDS, value: {{ .Values.sandbox.planLimitRetrySeconds | quote }}}
             - {name: TASKPOD_PLAN_LIMIT_MAX_RESUMES, value: {{ .Values.sandbox.planLimitMaxResumes | quote }}}
             - {name: TASKPOD_EVENT_RETENTION_DAYS, value: {{ .Values.sandbox.eventRetentionDays | quote }}}
+            - {name: TASKPOD_NOTIFY_ALLOW_PRIVATE_HOSTS, value: {{ .Values.notifications.allowPrivateHosts | quote }}}
             {{- with .Values.sandbox.resources }}
             - {name: TASKPOD_SANDBOX_RESOURCES, value: {{ toJson . | quote }}}
             {{- end }}

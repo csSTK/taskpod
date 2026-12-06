@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import attachments, branches, releases, service, usage, wavework
+from taskpod import attachments, branches, notifications, releases, service, usage, wavework
 from taskpod.auth import local, sessions
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
@@ -37,6 +37,10 @@ class Strict(BaseModel):
 
 class TokenBody(Strict):
     token: str = Field(max_length=4096)
+
+
+class WebhookBody(Strict):
+    url: str = Field(max_length=4096)
 
 
 class TaskBody(Strict):
@@ -201,6 +205,41 @@ async def delete_token(request: Request):
         user = await _user(request, s)
         await service.delete_token(s, request.app.state.cluster, user)
         return service.me(user, request.app.state.settings)
+
+
+# Notifications (BUILD_SPEC 15.3)
+
+@router.get("/api/me/notifications")
+async def get_notifications(request: Request, after: int | None = None):
+    """Without `after`: the 50 newest, newest first. With it: newer ones, oldest first (polling)."""
+    async with _db(request) as s:
+        user = await _user(request, s, notice=False)
+        rows = await notifications.for_user(s, user, after=after)
+        return {"items": [notifications.notification_json(n, t) for n, t in rows]}
+
+
+@router.put("/api/me/webhook")
+async def put_webhook(request: Request, body: WebhookBody):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.save_webhook(request.app.state.settings, user, body.url)
+        return service.me(user, request.app.state.settings)  # never the URL
+
+
+@router.delete("/api/me/webhook")
+async def delete_webhook(request: Request):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        notifications.delete_webhook(user)
+        return service.me(user, request.app.state.settings)
+
+
+@router.post("/api/me/webhook/test")
+async def test_webhook(request: Request):
+    async with _db(request) as s:
+        user = await _user(request, s)
+    await service.test_webhook(request.app.state.settings, user, request.app.state.notify_transport)
+    return {"ok": True}
 
 
 # Tasks

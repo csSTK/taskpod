@@ -249,6 +249,9 @@ class Settings:
     housekeeping_interval_seconds: int = 300
     plan_limit_retry_seconds: int = 3600
     plan_limit_max_resumes: int = 6
+    # Webhooks may go to private, loopback or cluster addresses, and over plain http (off: only
+    # https to public addresses, so a user cannot make the orchestrator call internal services).
+    notify_allow_private_hosts: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -339,6 +342,7 @@ class Settings:
             oidc_client_id=env.get("TASKPOD_OIDC_CLIENT_ID", ""),
             oidc_client_secret=env.get("TASKPOD_OIDC_CLIENT_SECRET", ""),
             public_url=env.get("TASKPOD_PUBLIC_URL", "").rstrip("/"),
+            notify_allow_private_hosts=_bool(env, "TASKPOD_NOTIFY_ALLOW_PRIVATE_HOSTS", False),
             sandbox_resources=_resources(_json_object(env, "TASKPOD_SANDBOX_RESOURCES")),
             sandbox_env=_env_vars(_json_object(env, "TASKPOD_SANDBOX_ENV"), "TASKPOD_SANDBOX_ENV"),
             sandbox_repo_env={

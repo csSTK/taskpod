@@ -296,3 +296,8 @@ button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
 .shots img { display: block; max-width: 180px; max-height: 120px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); }
 .shots-preview li { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
 .shot-gone { opacity: .75; font-style: italic; }
+
+/* Notifications page */
+.notify-list { list-style: none; padding: 0; margin: 0; }
+.notify-list li { padding: 6px 0; border-bottom: 1px solid var(--line); }
+.notify-list li:last-child { border-bottom: 0; }

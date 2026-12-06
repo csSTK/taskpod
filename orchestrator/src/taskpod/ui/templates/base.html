@@ -9,7 +9,7 @@
   <script src="/static/htmx.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
-<body hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
+<body {% if user %}data-notify-poll="yes" {% endif %}hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
   <header class="top">
     <div class="top-inner">
       <a class="brand" href="/">
@@ -22,6 +22,7 @@
         <a href="/" {% if path == "/" or path.startswith("/tasks") %}aria-current="page"{% endif %}>Tasks</a>
         <a href="/scope" {% if path.startswith("/scope") %}aria-current="page"{% endif %}>Scope</a>
         <a href="/token" {% if path == "/token" %}aria-current="page"{% endif %}>{{ "My API key" if credential_kind == "api_key" else "My token" }}</a>
+        <a href="/notifications" {% if path == "/notifications" %}aria-current="page"{% endif %}>Notifications</a>
         {% if user.is_admin and settings.repo_releases %}<a href="/releases" {% if path == "/releases" %}aria-current="page"{% endif %}>Releases</a>{% endif %}
         {% if user.is_admin %}<a href="/admin" {% if path == "/admin" %}aria-current="page"{% endif %}>Admin</a>{% endif %}
       </nav>

@@ -631,3 +631,71 @@
     }
   });
 })();
+
+// Browser notifications (BUILD_SPEC 15.3): while a Taskpod page is open and the user turned them
+// on in this browser, poll /api/me/notifications and show each new one. The newest id seen is kept
+// in localStorage, shared by the open tabs; the first poll in a browser only records it.
+(function () {
+  if (document.body.dataset.notifyPoll !== "yes" || !("Notification" in window)) {
+    const state = document.getElementById("browser-notify-state");
+    if (state && !("Notification" in window)) state.textContent = "This browser does not support notifications.";
+    return;
+  }
+  const ON = "taskpod-notify", SEEN = "taskpod-notify-seen", INTERVAL = 20000;
+  const enabled = () => localStorage.getItem(ON) === "on" && Notification.permission === "granted";
+
+  const state = document.getElementById("browser-notify-state");
+  const toggle = document.getElementById("browser-notify-toggle");
+  function render() {
+    if (!state) return;
+    toggle.hidden = false;
+    if (Notification.permission === "denied") {
+      state.textContent = "Blocked in this browser's site settings. Allow notifications for this site to turn them on.";
+      toggle.hidden = true;
+    } else if (enabled()) {
+      state.textContent = "On in this browser.";
+      toggle.textContent = "Turn off";
+    } else {
+      state.textContent = "Off in this browser.";
+      toggle.textContent = "Turn on";
+    }
+  }
+  if (toggle) {
+    toggle.addEventListener("click", async () => {
+      if (enabled()) {
+        localStorage.removeItem(ON);
+      } else if ((await Notification.requestPermission()) === "granted") {
+        localStorage.setItem(ON, "on");
+        poll();
+      }
+      render();
+    });
+    render();
+  }
+
+  async function poll() {
+    if (!enabled()) return;
+    const seen = localStorage.getItem(SEEN);
+    const url = seen === null ? "/api/me/notifications" : "/api/me/notifications?after=" + encodeURIComponent(seen);
+    let items;
+    try {
+      const resp = await fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } });
+      if (!resp.ok) return;
+      items = (await resp.json()).items;
+    } catch (e) {
+      return;
+    }
+    if (seen === null) {  // newest first: only remember where we are
+      localStorage.setItem(SEEN, String(items.length ? items[0].id : 0));
+      return;
+    }
+    for (const n of items) {
+      if (Number(localStorage.getItem(SEEN)) >= n.id) continue;  // another tab showed it
+      localStorage.setItem(SEEN, String(n.id));
+      const shown = new Notification(n.text, { body: n.task.title + " (" + n.task.repo + ")", tag: "taskpod-" + n.id });
+      shown.onclick = () => { window.focus(); location.href = n.task.url; };
+    }
+  }
+  poll();
+  setInterval(poll, INTERVAL);
+})();

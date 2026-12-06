@@ -194,6 +194,8 @@ Postgres. All timestamps are UTC.
 | `token_saved_at` | timestamptz, null | |
 | `token_expires_at` | timestamptz, null | saved_at + 365 days, for the expiry warning |
 | `accepted_notice_at` | timestamptz, null | usage notice confirmation |
+| `notify_webhook` | text, null | webhook URL, AES-GCM under the master key (section 15.3) |
+| `notify_webhook_host` | text, null | its host, the only part shown |
 | `created_at` | timestamptz | |
 
 ### `tasks`
@@ -280,6 +282,10 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `POST /api/me/accept-notice` | Record the usage notice confirmation |
 | `PUT /api/me/token` | Save or replace the user's Claude token. Body: `{"token": "..."}` |
 | `DELETE /api/me/token` | Remove the user's token |
+| `GET /api/me/notifications` | The user's notifications (section 15.3): the 50 newest, newest first; with `?after=<id>` the newer ones, oldest first. Items: `id`, `at`, `kind`, `text`, `task` (`id`, `title`, `repo`, `url`), `webhook` (`state`, `error`) |
+| `PUT /api/me/webhook` | Save or replace the user's webhook. Body `{"url": "https://..."}`. 422 `invalid_webhook`. Returns `/api/me`, whose `webhook_host` names the host; the URL is never returned |
+| `DELETE /api/me/webhook` | Remove the user's webhook |
+| `POST /api/me/webhook/test` | Send a test body (`event: "test"`, `task: null`) to the saved webhook now. 422 `webhook_failed` with the reason |
 | `POST /api/tasks` | Create a task. Body below |
 | `GET /api/tasks` | List own tasks (admins: all, with `?all=1`) |
 | `GET /api/tasks/{id}` | Task detail |
@@ -648,6 +654,18 @@ A user message of a scoping chat can carry screenshots, e.g. of a bug or a desig
 - **Viewing.** `GET /scope/{id}/screenshots/{n}` and `GET /api/scopes/{id}/screenshots/{n}` return an image of the user's own chat, with its sniffed type, `nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and `Cache-Control: private, no-store`. The chat shows thumbnails; the task page tells its submitter how many screenshots go with the task.
 - **Deletion.** The bytes are deleted (the row stays, so the chat can show "Screenshot deleted"): when the task created from the chat becomes `done`, i.e. its pull request was opened or updated, with a task event; when the chat is closed without a task; and by housekeeping, for `failed` and `cancelled` tasks after `TASKPOD_BRANCH_RETENTION_DAYS` (until then "Run again" still has them) and for chats without a task untouched for `TASKPOD_NEEDS_INPUT_DAYS`. A revision of a done task runs without them.
 - **Data.** Table `scope_attachments` (chat, message, name, MIME type, size, bytes or NULL, deleted at).
+
+### 15.3 Notifications
+
+The submitter of a task hears when it needs them or is finished, without keeping its page open.
+
+- **What.** One notification per new notable state of a task: `pr_opened`, `pr_updated` (done after a revision), `failed` (with the reason), `stopped` (soft failure), `needs_input`, `paused` (plan limit, with the resume time), `merged`, `merge_failed` (with the first line of `merge_detail`). Nothing while a merge is open: its fix attempt's end is not news, the merge's is. Cancelled tasks are not notified: the submitter cancelled them, or the housekeeping that cancels them follows a `needs_input` that was.
+- **How.** Every tick, after the steps that change tasks, the worker compares each task's notable state with `tasks.notified_state` and adds a `notifications` row when it changed. The state key holds the attempt (and the resume time, the merge request time), so a rerun that ends the same way notifies again. Tasks finished more than 7 days ago (or whose merge was requested that long ago) are not compared. Tasks from before this feature have `notified_state` NULL and take their current state silently, so an upgrade sends nothing.
+- **Browser.** The **Notifications** page turns on desktop notifications per browser (the Notification API; the choice is kept in `localStorage`). While any Taskpod page is open, it polls `GET /api/me/notifications?after=<newest seen>` every 20 s and shows each new one; clicking it opens the task. The first poll in a browser only records the newest id.
+- **Webhook.** A user can save one URL. Each notification is POSTed as JSON: `event` (`task.<kind>`), `id`, `at`, `text` and `content` (one readable line with the task title, repository and the PR or task link, so Slack, Mattermost and Discord incoming webhooks show it as is), `task` (`id`, `title`, `repo`, `ticket_key`, `status`, `failure_reason`, `attempt`, `pr_url`, `url`). Links are absolute when `TASKPOD_PUBLIC_URL` is set. A 2xx answer within 5 s is success; otherwise retries after 1, 5 and 30 minutes, then the row is `failed` with the reason, shown in the page's list. Redirects are not followed.
+- **URL rules.** The URL is often a secret (Slack and Discord put the credential in the path): it is encrypted like the token (vault, with the purpose in the associated data), shown only by its host, and never logged or put in an error. Unless `TASKPOD_NOTIFY_ALLOW_PRIVATE_HOSTS` (Helm `notifications.allowPrivateHosts`) is set, only `https` URLs whose host resolves to public addresses only are accepted, checked when saved and again before each send, and the request goes to the checked address (TLS still verifies the certificate for the URL's host), so a second DNS answer cannot redirect it to an internal service. No user info in the URL.
+- **Retention.** Notifications older than `TASKPOD_EVENT_RETENTION_DAYS` (30 when that is 0) are deleted by housekeeping.
+- **Data.** Table `notifications` (user, task, at, kind, text, webhook state, attempts, next try, error); `tasks.notified_state`; `users.notify_webhook`, `users.notify_webhook_host`.
 
 ---
 

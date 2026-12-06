@@ -30,16 +30,22 @@ def load_master_key(encoded: str) -> bytes:
     return key
 
 
-def encrypt(master_key: bytes, user_id: uuid.UUID, token: str) -> str:
+def _aad(user_id: uuid.UUID, purpose: str) -> bytes:
+    """The user id, plus what the value is for when it is not the Claude token: a stored value
+    cannot be passed off as another kind of value of the same user."""
+    return user_id.bytes + (b":" + purpose.encode() if purpose else b"")
+
+
+def encrypt(master_key: bytes, user_id: uuid.UUID, token: str, purpose: str = "") -> str:
     nonce = os.urandom(NONCE_BYTES)
-    sealed = AESGCM(master_key).encrypt(nonce, token.encode(), user_id.bytes)
+    sealed = AESGCM(master_key).encrypt(nonce, token.encode(), _aad(user_id, purpose))
     return base64.b64encode(nonce + sealed).decode()
 
 
-def decrypt(master_key: bytes, user_id: uuid.UUID, stored: str) -> str:
+def decrypt(master_key: bytes, user_id: uuid.UUID, stored: str, purpose: str = "") -> str:
     raw = base64.b64decode(stored)
     try:
-        return AESGCM(master_key).decrypt(raw[:NONCE_BYTES], raw[NONCE_BYTES:], user_id.bytes).decode()
+        return AESGCM(master_key).decrypt(raw[:NONCE_BYTES], raw[NONCE_BYTES:], _aad(user_id, purpose)).decode()
     except Exception as exc:  # InvalidTag; never include the value in the message
         raise VaultError("stored token could not be decrypted") from exc
 
