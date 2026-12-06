@@ -3,6 +3,24 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Per-repository setup and toolchain images
+
+- **`.taskpod/setup.sh` in the repository**, not in Helm values: the people who know how to
+  install a project's dependencies own the repository, and the script versions with the code.
+  It runs with the same rights as the agent, which could run it anyway.
+- **A failing setup does not fail the task.** Often the agent can still do the work (or fix the
+  setup); it is told what failed. A hard failure would cost a whole attempt for a flaky registry.
+- **Its files stay out of the commit** through `.git/info/exclude`, so a project without a
+  `.gitignore` entry for `node_modules` does not get it pushed. Tracked files it changes are
+  only named to the agent: reverting them could undo something the setup needed.
+- **Per-repository images replace the pipeline's image** for that repository, wavework included:
+  one value per repository is simpler than one per repository and pipeline.
+- **Four toolchain images** (node, python, jvm, go) built in the release workflow on top of the
+  runner, so the first try of a team with a common stack needs no image of their own. Versions
+  were the current ones on Docker Hub when added (Node 26 LTS, Go 1.27, uv 0.13.13); Renovate
+  pins and updates the `FROM` digests. Node 25+ no longer bundles corepack, so it is installed
+  from npm.
+
 ## Fixing failing checks
 
 - **Separate opt-in** from automatic revisions: a red check is not a reviewer's request, and

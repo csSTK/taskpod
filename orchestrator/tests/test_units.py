@@ -304,3 +304,30 @@ def test_parse_termination_message():
     assert parse_termination_message("") is None
     assert parse_termination_message("not json") is None
     assert parse_termination_message('{"no":"result"}') is None
+
+
+def test_repo_images_and_setup_timeout():
+    settings = make_settings(sandbox_repo_images={"acme/shop": "ghcr.io/csstk/taskpod-runner-node:0.2.5"},
+                             setup_timeout_seconds=120)
+    m = jobs.job_manifest(_task(), settings, runtime_class=None)
+    container = m["spec"]["template"]["spec"]["containers"][0]
+    assert container["image"] == "ghcr.io/csstk/taskpod-runner-node:0.2.5"
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    assert env["TASKPOD_SETUP_TIMEOUT_SECONDS"] == "120"
+    other = _task()
+    other.repo = "acme/other"
+    assert jobs.job_manifest(other, settings, runtime_class=None)["spec"]["template"]["spec"]["containers"][0][
+        "image"] == "taskpod-runner:test"
+    assert settings.image_for("ACME/Shop", "wavework") == "ghcr.io/csstk/taskpod-runner-node:0.2.5"
+    assert settings.image_for("acme/x", "wavework") == "taskpod-runner-wavework:test"
+
+
+def test_repo_images_config():
+    from taskpod.config import ConfigError, Settings
+    env = {"TASKPOD_DATABASE_URL": "x", "TASKPOD_MASTER_KEY": "x", "TASKPOD_ALLOWED_REPOS": "acme/*",
+           "TASKPOD_RUNNER_IMAGE": "r"}
+    s = Settings.from_env({**env, "TASKPOD_SANDBOX_REPO_IMAGES": '{"acme/shop": "reg.io/img@sha256:abc"}'})
+    assert s.sandbox_repo_images == {"acme/shop": "reg.io/img@sha256:abc"} and s.setup_timeout_seconds == 900
+    for bad in ('{"shop": "img"}', '{"acme/shop": "img with space"}', '{"acme/shop": 3}'):
+        with pytest.raises(ConfigError):
+            Settings.from_env({**env, "TASKPOD_SANDBOX_REPO_IMAGES": bad})

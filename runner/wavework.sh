@@ -201,6 +201,11 @@ run_wavework() {
   models="$(jq -r '[.models.planning // "opus", .models.orchestration // "opus"] | join(" ")' .claude/wavework.json)"
   local plan_model="${models% *}" orch_model="${models#* }"
 
+  # Per-repository setup, in the main clone (wavework's worktrees share what it installs outside
+  # the repository, e.g. in $HOME).
+  run_setup
+  [ -z "$SETUP_NOTE" ] || UNATTENDED_PROMPT="${UNATTENDED_PROMPT} ${SETUP_NOTE}"
+
   step beads "Bootstrap beads"
   git config beads.role maintainer
   log "bootstrapping beads"

@@ -86,6 +86,11 @@ sandbox:
   # are rejected. repoEnv entries apply to that repository only and win over env.
   env: {}                # e.g. {TZ: Europe/Berlin}
   repoEnv: {}            # "owner/name": {SPRING_PROFILES_ACTIVE: taskpod}
+  # Per repository: the image its tasks run in instead of image.runner / image.runnerWavework,
+  # e.g. ghcr.io/csstk/taskpod-runner-node:<version> (runner/images). For a wavework repository,
+  # build it FROM taskpod-runner-wavework.
+  repoImages: {}         # "owner/name": registry/image:tag
+  setupTimeoutSeconds: 900  # limit for a repository's .taskpod/setup.sh (README)
 
 egress:
   # Plus the Git host and its API host. The last two serve Playwright's browser builds.

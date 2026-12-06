@@ -757,3 +757,40 @@ def test_merge_fix_that_aborts_the_merge_fails(sandbox):
     _, result = run_entrypoint(sandbox, "abort", extra_env=MERGE_ENV)
     assert result["result"] == "merge_conflicts" and "was not merged" in result["summary"]
     assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-parse", "claude/task-11111111") == pr
+
+
+# Per-repository setup (.taskpod/setup.sh, BUILD_SPEC 10.3)
+
+def add_setup_script(sandbox: Path, script: str) -> None:
+    seed = sandbox / "seed"
+    (seed / ".taskpod").mkdir(exist_ok=True)
+    (seed / ".taskpod" / "setup.sh").write_text(script)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=seed)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "setup", cwd=seed)
+    git("push", "-q", str(sandbox / "remote" / "repo.git"), "main", cwd=seed)
+
+
+@needs_image
+def test_setup_script_runs_before_the_agent_and_its_files_stay_out(sandbox):
+    add_setup_script(sandbox, "set -e\necho installing deps\nmkdir -p deps && echo x > deps/lib.js\n")
+    proc, result = run_entrypoint(sandbox, "edit")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    steps = [line.split()[1] for line in proc.stdout.splitlines() if line.startswith("TASKPOD_STEP ")]
+    assert steps == ["clone", "setup", "claude", "push"]
+    assert "installing deps" in proc.stdout
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    files = git(*gd, "ls-tree", "-r", "--name-only", "claude/task-11111111").split()
+    assert sorted(files) == [".taskpod/setup.sh", "README.md"]  # no deps/
+    assert "hello" in git(*gd, "show", "claude/task-11111111:README.md")
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "setup script .taskpod/setup.sh ran before you started" in prompt
+
+
+@needs_image
+def test_failing_setup_script_is_reported_not_fatal(sandbox):
+    add_setup_script(sandbox, "echo 'npm ERR! 404 left-pad'\nexit 3\n")
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_SETUP_TIMEOUT_SECONDS": "30"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "warning: .taskpod/setup.sh failed with exit code 3" in proc.stdout
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "failed (exit code 3" in prompt and "npm ERR! 404 left-pad" in prompt

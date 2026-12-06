@@ -118,6 +118,10 @@ spec:
             {{- with .Values.sandbox.env }}
             - {name: TASKPOD_SANDBOX_ENV, value: {{ toJson . | quote }}}
             {{- end }}
+            {{- with .Values.sandbox.repoImages }}
+            - {name: TASKPOD_SANDBOX_REPO_IMAGES, value: {{ toJson . | quote }}}
+            {{- end }}
+            - {name: TASKPOD_SETUP_TIMEOUT_SECONDS, value: {{ .Values.sandbox.setupTimeoutSeconds | quote }}}
             {{- with .Values.sandbox.repoEnv }}
             - {name: TASKPOD_SANDBOX_REPO_ENV, value: {{ toJson . | quote }}}
             {{- end }}

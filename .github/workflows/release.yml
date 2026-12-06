@@ -89,6 +89,39 @@ jobs:
           push: true
           build-args: BASE_IMAGE=${{ env.REGISTRY }}/taskpod-runner:${{ env.VERSION }}
           tags: ${{ env.REGISTRY }}/taskpod-runner-wavework:${{ env.VERSION }}
+      # Toolchain images on top of the runner (runner/images/README.md).
+      - name: Runner image (node)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: runner/images/node
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: BASE_IMAGE=${{ env.REGISTRY }}/taskpod-runner:${{ env.VERSION }}
+          tags: ${{ env.REGISTRY }}/taskpod-runner-node:${{ env.VERSION }}
+      - name: Runner image (python)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: runner/images/python
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: BASE_IMAGE=${{ env.REGISTRY }}/taskpod-runner:${{ env.VERSION }}
+          tags: ${{ env.REGISTRY }}/taskpod-runner-python:${{ env.VERSION }}
+      - name: Runner image (jvm)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: runner/images/jvm
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: BASE_IMAGE=${{ env.REGISTRY }}/taskpod-runner:${{ env.VERSION }}
+          tags: ${{ env.REGISTRY }}/taskpod-runner-jvm:${{ env.VERSION }}
+      - name: Runner image (go)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: runner/images/go
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: BASE_IMAGE=${{ env.REGISTRY }}/taskpod-runner:${{ env.VERSION }}
+          tags: ${{ env.REGISTRY }}/taskpod-runner-go:${{ env.VERSION }}
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       # The token reaches the script as an environment variable, never interpolated into it.
       - name: Chart
