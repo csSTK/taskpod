@@ -505,7 +505,7 @@ account whose plan limit is not reached; when it hits the limit, it continues on
   `claude_accounts.limited_until` hold the resume time a `plan_limit` result gave (reset plus the
   margin, or the retry delay). With several accounts the hold can no longer come from the paused
   tasks: a task that moved on to account 2 is not paused, yet account 1 is still at its limit.
-  Migration 0018 carries the old hold (latest `resume_at` of a paused task) over to the token.
+  Migration 0019 carries the old hold (latest `resume_at` of a paused task) over to the token.
   The loop starts none of a user's queued tasks while all of their accounts are limited.
   `tasks.claude_slot` / `scope_sessions.claude_slot` record the account of the current run.
 - **Switching** ends the attempt like a pause and queues the next attempt at once ("switched
