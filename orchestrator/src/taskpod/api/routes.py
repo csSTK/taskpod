@@ -39,6 +39,11 @@ class TokenBody(Strict):
     token: str = Field(max_length=4096)
 
 
+class AccountBody(Strict):
+    token: str = Field(max_length=4096)
+    label: str = Field(default="", max_length=100)
+
+
 class GitHubLoginBody(Strict):
     login: str = Field(default="", max_length=100)
 
@@ -241,6 +246,32 @@ async def delete_token(request: Request):
         user = await _user(request, s)
         await service.delete_token(s, request.app.state.cluster, user)
         return service.me(user, request.app.state.settings)
+
+
+@router.get("/api/me/accounts")
+async def get_accounts(request: Request):
+    """The user's Claude accounts in the order runs use them, with their plan limit state."""
+    async with _db(request) as s:
+        user = await _user(request, s)
+        return {"accounts": await service.list_accounts(s, user)}
+
+
+@router.post("/api/me/accounts", status_code=201)
+async def post_account(request: Request, body: AccountBody):
+    """Saves an extra Claude account, used when the plan limit of the ones before it is reached."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.add_account(s, request.app.state.cluster, request.app.state.settings, user,
+                                  body.token, body.label)
+        return {"accounts": await service.list_accounts(s, user)}
+
+
+@router.delete("/api/me/accounts/{slot}")
+async def delete_account(request: Request, slot: int):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.delete_account(s, request.app.state.cluster, user, slot)
+        return {"accounts": await service.list_accounts(s, user)}
 
 
 @router.put("/api/me/github")

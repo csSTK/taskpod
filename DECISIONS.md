@@ -489,6 +489,34 @@ again by hand once the limit reset. Now it pauses and resumes on its own (BUILD_
   20 hours away) on the task page and list. Times are UTC like the rest of the UI. The live task
   page reloads when the task enters or leaves `waiting`, so the header and buttons are
   server-rendered; the log marks the stopped attempt as ended ("plan limit").
+## Several Claude accounts per user (2026-12-06)
+
+A user can save up to three extra Claude plan tokens next to their token. A run uses the first
+account whose plan limit is not reached; when it hits the limit, it continues on the next one.
+
+- **Storage.** The token stays account 1 (`users.has_token`, Secret `taskpod-user-<id>`), so
+  nothing changes for one account. Extra accounts are `claude_accounts` rows (slot 2 to 4, a
+  name, saved/expiry time) with the token in Secret `taskpod-user-<id>-<slot>`, encrypted with
+  vault purpose `claude-account-<slot>`: a stored value cannot be moved to another slot or used as
+  the main token. Extra accounts need the main token and are not offered in `api_key` mode (API
+  keys have no plan limit). The startup check removes rows whose Secret is gone, as it does for
+  the token.
+- **Limit state per account, not derived from paused tasks.** `users.token_limited_until` and
+  `claude_accounts.limited_until` hold the resume time a `plan_limit` result gave (reset plus the
+  margin, or the retry delay). With several accounts the hold can no longer come from the paused
+  tasks: a task that moved on to account 2 is not paused, yet account 1 is still at its limit.
+  Migration 0019 carries the old hold (latest `resume_at` of a paused task) over to the token.
+  The loop starts none of a user's queued tasks while all of their accounts are limited.
+  `tasks.claude_slot` / `scope_sessions.claude_slot` record the account of the current run.
+- **Switching** ends the attempt like a pause and queues the next attempt at once ("switched
+  Claude account"), on the same work branch, so partial work carries over as with a resume. It
+  does not count as an automatic resume: the cap is about waiting for resets. When no other
+  account is free, the task pauses until the first of the resets, not the one it just hit.
+- **Start now** on a paused task clears the limits of all of the user's accounts: the user says
+  the limit is over (e.g. extra usage bought). Cancel no longer lifts the hold; the limit is real.
+- **Scoping chats** use the same choice. A turn that hits the limit marks the account and, when
+  another one is free, asks to send the message again.
+
 ## Revise from PR review
 
 - **A new attempt of the same task, not a new task.** A task is one PR: `work_branch` is unique

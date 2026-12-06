@@ -9,7 +9,7 @@ from sqlalchemy import update
 from conftest import make_settings
 from taskpod.config import ConfigError, Settings
 from taskpod.db import repo
-from taskpod.db.models import Task
+from taskpod.db.models import ClaudeAccount, Task, User
 from taskpod.worker import PLAN_LIMIT_MARGIN, Worker, parse_termination_message, plan_limit_resume_at
 import test_web
 from test_web import TASK, csrf
@@ -39,9 +39,16 @@ async def run_into_limit(worker, cluster, sessions, task_id, message=None):
 
 
 async def make_due(sessions, task_id):
+    """Fast-forward to the reset: the task's resume time and the limits of its user's accounts."""
+    past = datetime.now(timezone.utc) - timedelta(seconds=1)
     async with sessions() as s, s.begin():
-        await s.execute(update(Task).where(Task.id == task_id)
-                        .values(resume_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+        task = await s.get(Task, task_id)
+        task.resume_at = past
+        await s.execute(update(User).where(User.id == task.user_id, User.token_limited_until.is_not(None))
+                        .values(token_limited_until=past))
+        await s.execute(update(ClaudeAccount).where(ClaudeAccount.user_id == task.user_id,
+                                                    ClaudeAccount.limited_until.is_not(None))
+                        .values(limited_until=past))
 
 
 async def test_plan_limit_pauses_then_resumes_on_the_same_branch(sessions, user, cluster, git):

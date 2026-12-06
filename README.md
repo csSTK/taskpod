@@ -191,7 +191,10 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    was produced by an automated Claude Code session and needs human review.
 5. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
    HH:MM UTC") and runs again by itself after the reset. Your other queued tasks wait for the reset
-   too. **Start now** runs it earlier, **Cancel task** drops it.
+   too. **Start now** runs it earlier, **Cancel task** drops it. With more than one Claude account
+   (**My token**, *Claude accounts*: up to three more `claude setup-token` tokens, or
+   `POST /api/me/accounts`), a run that hits the limit continues on your next account at once, and
+   tasks only pause when all of them are at their limit.
 6. To change the pull request of a done task you submitted, review it on GitHub as you would any PR,
    then use **Revise from review** on the task page (or `POST /api/tasks/{id}/revise`), optionally
    with extra instructions. Taskpod reads the review summaries, review comments and conversation

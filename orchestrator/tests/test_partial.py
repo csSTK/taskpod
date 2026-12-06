@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from conftest import make_settings
 from taskpod import service
-from taskpod.db.models import Task
+from taskpod.db.models import Task, User
 from taskpod.worker import Worker
 import test_web
 from test_web import TASK, csrf
@@ -76,6 +76,7 @@ async def test_plan_limit_pause_resumes_on_the_partial_work(sessions, user, clus
     assert (task.status, task.continue_branch) == ("waiting", branch)  # paused, not failed
     async with sessions() as s, s.begin():
         (await s.get(Task, task_id)).resume_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        (await s.get(User, user.id)).token_limited_until = None
     await worker.tick()
     task = await load(sessions, task_id)
     assert (task.status, task.attempt, task.work_branch) == ("starting", 2, branch)

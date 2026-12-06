@@ -127,6 +127,13 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
             if vault.user_secret_name(user.id) not in present:
                 user.has_token, user.token_saved_at, user.token_expires_at = False, None, None
                 log.warning("token Secret missing; marked as not saved", extra={"user_id": str(user.id)})
+        from taskpod import accounts
+        from taskpod.db.models import ClaudeAccount
+        for account in (await s.execute(select(ClaudeAccount))).scalars():
+            if accounts.secret_name(account.user_id, account.slot) not in present:
+                await s.delete(account)
+                log.warning("Claude account Secret missing; account removed",
+                            extra={"user_id": str(account.user_id), "slot": account.slot})
 
     async def _refresh_isolation():
         # BUILD_SPEC 12: at startup and every 10 minutes.

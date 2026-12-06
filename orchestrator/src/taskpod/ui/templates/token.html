@@ -27,6 +27,44 @@
   </form>
   {% endif %}
 </section>
+{% if credential_kind != "api_key" %}
+<section class="card narrow" id="accounts">
+  <h2>Claude accounts</h2>
+  <p>With more than one Claude account, tasks run on the first account whose usage limit is not reached. When a run hits the limit, it continues on your next account right away; only when all of them are at their limit does the task wait for the first reset.</p>
+  {% if accounts %}
+  <table id="account-list">
+    <thead><tr><th>Order</th><th>Account</th><th>State</th><th>Expires</th><th></th></tr></thead>
+    <tbody>
+    {% for a in accounts %}
+      <tr>
+        <td>{{ loop.index }}</td>
+        <td>{{ a.label }}{% if a.slot == 1 %} <span class="muted">(token above)</span>{% endif %}</td>
+        <td>{% if a.limited_until %}Limit reached, free at {{ a.limited_until|resume_time }}{% else %}Available{% endif %}</td>
+        <td>{{ a.expires_at[:10] if a.expires_at else "" }}</td>
+        <td>{% if a.slot != 1 %}
+          <form method="post" action="/token/accounts/{{ a.slot }}/delete">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">Delete</button>
+          </form>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  {% if not me.has_token %}
+  <p class="muted">Save your main token above first.</p>
+  {% elif accounts|length < max_accounts %}
+  <form method="post" action="/token/accounts">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Name <input name="label" maxlength="40" autocomplete="off" placeholder="Account {{ accounts|length + 1 }}"></label>
+    <label>Token from <code>claude setup-token</code>, signed in with the other account <input name="token" type="password" autocomplete="off" required></label>
+    <button type="submit">Add account</button>
+  </form>
+  {% else %}
+  <p class="muted">You saved the most accounts Taskpod uses ({{ max_accounts }}).</p>
+  {% endif %}
+</section>
+{% endif %}
 <section class="card narrow" id="api-tokens">
   <h2>API tokens</h2>
   <p>For the <code>taskpod</code> command line tool and scripts, which send it as <code>Authorization: Bearer …</code>. A token can do everything you can in Taskpod except make more tokens. Revoke it when you no longer use it.</p>
