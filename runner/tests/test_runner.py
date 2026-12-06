@@ -768,6 +768,9 @@ def add_setup_script(sandbox: Path, script: str) -> None:
     git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=seed)
     git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "setup", cwd=seed)
     git("push", "-q", str(sandbox / "remote" / "repo.git"), "main", cwd=seed)
+    # The push made object directories as the host user; the runner (uid 10001) must write there too.
+    for p in (sandbox / "remote").rglob("*"):
+        p.chmod(0o777 if p.is_dir() else 0o666)
 
 
 @needs_image
