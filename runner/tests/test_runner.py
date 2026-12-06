@@ -581,14 +581,38 @@ def test_credential_helper_reads_token_file_on_every_call(sandbox):
 @needs_image
 def test_push_is_retried_after_a_transient_failure(sandbox):
     hook = sandbox / "remote" / "repo.git" / "hooks" / "pre-receive"
-    # Rejects the first push only, like a dropped TLS connection would.
-    hook.write_text("#!/bin/sh\nf=\"$(dirname \"$0\")/tried\"\n[ -f \"$f\" ] && exit 0\ntouch \"$f\"\nexit 1\n")
+    # Drops the first push's connection (kills receive-pack), like a reset TLS connection would.
+    hook.write_text("#!/bin/sh\nf=\"$(dirname \"$0\")/tried\"\n[ -f \"$f\" ] && exit 0\ntouch \"$f\"\n"
+                    "kill -9 $PPID\n")
     hook.chmod(0o777)
     hook.parent.chmod(0o777)
     proc, result = run_entrypoint(sandbox, "edit")
     assert result["result"] == "ok", proc.stdout
-    assert "attempt 1 failed, retrying" in proc.stdout
+    assert "push attempt 1 failed, retrying" in proc.stdout
     assert "claude/task-11111111" in remote_branches(sandbox)
+
+
+@needs_image
+def test_push_retries_stop_after_the_retry_window(sandbox):
+    hook = sandbox / "remote" / "repo.git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nkill -9 $PPID\n")  # every push loses its connection
+    hook.chmod(0o777)
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_PUSH_RETRY_SECONDS": "20"})
+    assert result["result"] == "push_failed", proc.stdout
+    assert "push attempt 2 failed, retrying in 10s" in proc.stdout
+    assert "push attempt 3 failed" not in proc.stdout
+    assert time.monotonic() - started < 60
+
+
+@needs_image
+def test_rejected_push_is_not_retried(sandbox):
+    hook = sandbox / "remote" / "repo.git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o777)
+    proc, result = run_entrypoint(sandbox, "edit")
+    assert result["result"] == "push_failed", proc.stdout
+    assert "push attempt 1 failed" not in proc.stdout
 
 
 @needs_image
