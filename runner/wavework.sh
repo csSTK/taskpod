@@ -334,7 +334,7 @@ answer instead of an option."
   # shellcheck disable=SC2034  # read by save_partial in entrypoint.sh
   SAVE_ENABLED=""
   log "pushing beads"
-  if ! retry bd_quiet dolt push; then
+  if ! RETRY_ATTEMPTS=6 retry bd_quiet dolt push; then  # 6 tries over 75 s, the code is safe by now
     log "warning: bd dolt push failed; the code is pushed, the beads are not"
   fi
 

@@ -160,10 +160,33 @@ or have the project's tests clean up after themselves, then continue the task."
   return 0
 }
 
-# push_work <git push args...>: git push with retries; its output also goes to $PUSH_LOG.
+# push_work <git push args...>: the final push of the work, retried for up to PUSH_RETRY_SECONDS
+# with pauses growing from 5 s to a minute, and not past the Job's deadline. The work exists only
+# in this pod until it is pushed, so a few minutes of waiting beat losing hours of agent work
+# (seen: the cluster's network refused connections to the egress proxy for about a minute while
+# the control plane was overloaded). Stops at once when GitHub rejects the ref (a ruleset, the
+# Workflows permission): trying again won't change that. All output also goes to $PUSH_LOG.
 PUSH_LOG="$WORKDIR/push.log"
+PUSH_RETRY_SECONDS="${TASKPOD_PUSH_RETRY_SECONDS:-1200}"
 push_work() {
-  retry git "$@" 2>&1 | tee "$PUSH_LOG"
+  local attempt=1 pause out="$WORKDIR/push.attempt" stop_at=$((SECONDS + PUSH_RETRY_SECONDS))
+  if [ -n "$SOFT_DEADLINE" ]; then
+    # Leave the last 30 s to write the result before the Job's deadline kills the pod.
+    local left=$((TASKPOD_DEADLINE - 30 - $(date +%s)))
+    [ "$left" -lt "$PUSH_RETRY_SECONDS" ] && stop_at=$((SECONDS + left))
+  fi
+  : > "$PUSH_LOG"
+  until git "$@" > "$out" 2>&1; do
+    tee -a "$PUSH_LOG" < "$out"
+    grep -q -e '\[remote rejected\]' -e '! \[rejected\]' "$out" && return 1
+    pause=$((attempt * 5))
+    [ "$pause" -gt 60 ] && pause=60
+    [ $((SECONDS + pause)) -ge "$stop_at" ] && return 1
+    log "push attempt ${attempt} failed, retrying in ${pause}s"
+    sleep "$pause"
+    attempt=$((attempt + 1))
+  done
+  tee -a "$PUSH_LOG" < "$out"
 }
 
 # push_failed_summary: the result summary after push_work failed. Names GitHub's reason for a

@@ -444,7 +444,7 @@ Hard rules:
    With `TASKPOD_MERGE_BASE=1` (a merge fix, section 9 "Merge"; plain pipeline only), fetch `TASKPOD_BASE_BRANCH` and `git merge --no-ff --no-edit origin/<base>` (step `merge`). Without conflicts, skip step 3. With conflicts, step 3 runs with the prompt that asks to resolve them; afterwards no conflicted file may still hold conflict markers, the merge is concluded with `git commit --no-edit` if the agent did not, and the base branch must be an ancestor of `HEAD`. Otherwise exit with `merge_conflicts` and push nothing.
 3. Run Claude Code headless in `/work/repo` with the prompt from `/task/prompt.md`, streaming JSON output, with `TASKPOD_MAX_TURNS` and without interactive permission prompts.
 4. If there are no changes, exit with result `no_changes`. If the session failed (any result other than `ok`), save the partial work instead (below) and exit with that result.
-5. Commit all changes with message `<TASKPOD_TITLE>` and a trailer `Task: <task id>`, then push `TASKPOD_WORK_BRANCH`.
+5. Commit all changes with message `<TASKPOD_TITLE>` and a trailer `Task: <task id>`, then push `TASKPOD_WORK_BRANCH`. The work exists only in the pod until then, so a failed push is retried with pauses growing from 5 seconds to a minute for up to `TASKPOD_PUSH_RETRY_SECONDS` (default 1200), never past `TASKPOD_DEADLINE` minus 30 seconds; a ref GitHub rejects (`[remote rejected]`, `! [rejected]`) is not retried.
 6. Write a JSON result to `/dev/termination-log` and exit.
 
 Reference invocation for step 3. Verify every flag against the current Claude Code CLI reference before relying on it:
