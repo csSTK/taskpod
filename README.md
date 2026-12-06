@@ -35,6 +35,20 @@ runs with the Claude credentials of the person who submitted it. One install ser
   You can attach or paste screenshots; the agent and the task's run see them, and they are
   deleted once the task's pull request is opened.
 
+## Try it locally
+
+With Docker, [kind](https://kind.sigs.k8s.io), `kubectl` and `helm` installed:
+
+```bash
+scripts/quickstart.sh --repos 'your-github-user/*'
+```
+
+It creates a local kind cluster, installs the published chart and prints the `admin` password and
+what to do next: create the GitHub App from the Admin page, install it on a repository, save your
+Claude token, submit a task. The Tasks page shows a checklist of the steps until the first task is
+submitted. `scripts/quickstart.sh --down` removes the cluster. This trial has no TLS and, unless you
+add `--calico`, does not enforce the sandbox network allowlist; install as below for real use.
+
 ## Install
 
 You need Kubernetes 1.27 or newer and Helm 3.8 or newer (Helm 4 works too). Each Taskpod

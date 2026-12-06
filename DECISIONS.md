@@ -3,6 +3,18 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Trying it out
+
+- **Quickstart on kind with the published chart**, not built images: a first try should take
+  minutes and need no build toolchain. The GitHub App is created on the Admin page, so the script
+  asks for nothing but the repository patterns. kindnet does not enforce NetworkPolicy, so the
+  script says so and offers `--calico` (as the e2e setup does).
+- **A checklist instead of a wizard**: the steps happen on different pages (and partly on
+  GitHub), so the Tasks page only shows what is still missing and links there; it disappears for
+  good once the first task is submitted.
+- Not verified end to end here: the quickstart script was checked with shellcheck and its Helm
+  values with `helm template`, but not run against a real kind cluster.
+
 ## API tokens and the CLI
 
 - **Tokens instead of logging in from the terminal**: OIDC users have no password to give a

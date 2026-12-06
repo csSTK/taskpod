@@ -90,7 +90,7 @@ jobs:
         working-directory: runner
         run: python -m pytest -q -p no:asyncio
       - name: shellcheck
-        run: shellcheck -x -P SCRIPTDIR runner/entrypoint.sh runner/wavework.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh
+        run: shellcheck -x -P SCRIPTDIR runner/entrypoint.sh runner/wavework.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh scripts/quickstart.sh
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Chart lint and render
         run: |
