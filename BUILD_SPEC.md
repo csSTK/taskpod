@@ -197,6 +197,7 @@ Postgres. All timestamps are UTC.
 | `notify_webhook` | text, null | webhook URL, AES-GCM under the master key (section 15.3) |
 | `notify_webhook_host` | text, null | its host, the only part shown |
 | `github_login` | text, null, unique | lower-case GitHub login for issue intake (section 15.4) |
+| `jira_account` | text, null, unique | Jira account ID (or lower-case email) for Jira intake (section 15.4) |
 | `created_at` | timestamptz | |
 
 ### `tasks`
@@ -286,6 +287,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/me/notifications` | The user's notifications (section 15.3): the 50 newest, newest first; with `?after=<id>` the newer ones, oldest first. Items: `id`, `at`, `kind`, `text`, `task` (`id`, `title`, `repo`, `url`), `webhook` (`state`, `error`) |
 | `PUT /api/me/webhook` | Save or replace the user's webhook. Body `{"url": "https://..."}`. 422 `invalid_webhook`. Returns `/api/me`, whose `webhook_host` names the host; the URL is never returned |
 | `DELETE /api/me/webhook` | Remove the user's webhook |
+| `PUT /api/me/jira` | Link the Jira account for Jira intake. Body `{"account": "..."}`: an account ID, a Jira profile URL (`…/people/<id>`) or an email; `""` unlinks. 422 `invalid_jira_account`, 409 `account_taken` |
 | `PUT /api/me/github` | Link the GitHub account for issue intake (section 15.4). Body `{"login": "octocat"}`; `""` unlinks. 422 `invalid_github_login`, 409 `login_taken`. The task JSON has `source` (`kind`, `ref`, `url`) for tasks from an issue, else `null` |
 | `POST /api/me/webhook/test` | Send a test body (`event: "test"`, `task: null`) to the saved webhook now. 422 `webhook_failed` with the reason |
 | `POST /api/tasks` | Create a task. Body below |
@@ -680,6 +682,13 @@ An open GitHub issue becomes a task when someone adds the intake label (`TASKPOD
 - **Feedback on the issue.** With *Issues: write*, Taskpod comments once per event (marked `<!-- taskpod-intake`): the task link, or why there is none: nobody linked the login (`unlinked`), the user has no token or did not accept the notice (`not_ready`), or the task was refused (`rejected`, e.g. a repository outside `git.allowedRepos`). With *Issues: read* only, tasks still start, without comments.
 - **Admin page.** Section *Issue intake*: the last check, errors per repository (e.g. the App lacks *Issues*), and the last 10 handled events.
 - **Permission.** Apps created from the admin page get *Issues: read and write*. An existing App needs it added on GitHub and accepted by each installation.
+
+**Jira.** The same for Jira Cloud, when `intake.jira` (`TASKPOD_JIRA_URL`, `_EMAIL`, `_API_TOKEN`, `_LABEL` default `taskpod`, `_PROJECTS` = `{"SHOP": "acme/shop"}`) is complete. REST API v3, checked against Atlassian's OpenAPI document: `GET /rest/api/3/search/jql` with `project in (<mapped projects>) AND labels = "<label>" AND statusCategory != Done` (the endpoint requires a bounded query; `nextPageToken` pages), `GET /rest/api/3/issue/{key}/changelog` (`startAt` pages) for the latest history entry whose `labels` item adds the label, and `GET`/`POST /rest/api/3/issue/{key}/comment` with Atlassian Document Format bodies.
+- The labeller is the history entry's author. An issue created with the label has no such entry: then its reporter, key `<KEY>@created`.
+- Users link their Jira account (`users.jira_account`) by account ID, profile URL or email. Jira returns `emailAddress` only when the user's privacy settings allow it, so the account ID is the reliable link. An email the labeller shows matches a linked email, or the login email of a user who linked nothing.
+- The task: title = summary; prompt = summary, the description converted from ADF to Markdown-like text, the issue key and link, the labeller, and the last 30 comments; `ticket_key` = the issue key (so the branch and PR title carry it); base branch = the mapped repository's default branch. `source` = `jira_issue`, `source_ref` = the key; the PR body links the issue (`Jira: [SHOP-142](…)`), as merging a PR cannot close a Jira issue.
+- Taskpod's Jira comments start with `[Taskpod]` (ADF has no hidden markers) and are left out of prompts. One comment per handled event; a crash between recording the event and commenting loses that comment, not the task.
+- Errors (for example HTTP 401 for a wrong token) are listed on the admin page without the token.
 
 ---
 

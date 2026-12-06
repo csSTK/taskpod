@@ -86,6 +86,8 @@ class User(Base):
     # Issue intake (BUILD_SPEC 15.4): the GitHub login whose labelling starts tasks as this user,
     # stored lower-case. Unique: one Taskpod user per login.
     github_login: Mapped[str | None] = mapped_column(Text, unique=True)
+    # Jira intake: the Jira account ID (or lower-case email) whose labels start tasks as this user.
+    jira_account: Mapped[str | None] = mapped_column(Text, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -220,6 +222,7 @@ class IntakeItem:
     CREATED = "created"
     UNLINKED = "unlinked"  # nobody in Taskpod linked the labeller's login
     NOT_READY = "not_ready"  # the user has no token or has not accepted the notice
+    REJECTED = "rejected"  # create_task refused it, e.g. a repository outside git.allowedRepos
 
 
 class IntakeRecord(Base):
@@ -227,7 +230,7 @@ class IntakeRecord(Base):
     __tablename__ = "intake_items"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    source: Mapped[str] = mapped_column(Text)  # github_issue
+    source: Mapped[str] = mapped_column(Text)  # github_issue, jira_issue
     key: Mapped[str] = mapped_column(Text, unique=True)  # owner/name#12@<label event id>
     ref: Mapped[str] = mapped_column(Text)  # owner/name#12
     actor: Mapped[str] = mapped_column(Text)

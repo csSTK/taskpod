@@ -31,6 +31,24 @@ class ConfigError(Exception):
     pass
 
 
+def _jira_url(raw: str) -> str:
+    url = raw.strip().rstrip("/")
+    if url and not re.match(r"^https://[A-Za-z0-9.-]+(:[0-9]+)?$", url):
+        raise ConfigError("TASKPOD_JIRA_URL must be https://<host>, e.g. https://acme.atlassian.net")
+    return url
+
+
+def _jira_projects(value: dict) -> dict[str, str]:
+    out = {}
+    for key, repo in value.items():
+        if not re.match(r"^[A-Z][A-Z0-9_]{0,49}$", str(key)):
+            raise ConfigError(f"TASKPOD_JIRA_PROJECTS: {key!r} is not a Jira project key")
+        if not isinstance(repo, str) or not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
+            raise ConfigError(f"TASKPOD_JIRA_PROJECTS[{key}] must be owner/name")
+        out[str(key)] = repo
+    return out
+
+
 def _int(env: Mapping[str, str], name: str, default: int, minimum: int = 1) -> int:
     raw = env.get(name)
     if raw is None or raw == "":
@@ -256,6 +274,17 @@ class Settings:
     # how often the allowed repositories are polled for it.
     intake_label: str = ""
     intake_poll_seconds: int = 60
+    # Jira intake: site URL, the account and API token Taskpod reads and comments with, the label,
+    # and which repository each Jira project's tasks go to ({"SHOP": "acme/shop"}).
+    jira_url: str = ""
+    jira_email: str = ""
+    jira_api_token: str = ""
+    jira_label: str = "taskpod"
+    jira_projects: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def jira_enabled(self) -> bool:
+        return bool(self.jira_url and self.jira_email and self.jira_api_token and self.jira_projects)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -349,6 +378,11 @@ class Settings:
             notify_allow_private_hosts=_bool(env, "TASKPOD_NOTIFY_ALLOW_PRIVATE_HOSTS", False),
             intake_label=env.get("TASKPOD_INTAKE_LABEL", "").strip(),
             intake_poll_seconds=_int(env, "TASKPOD_INTAKE_POLL_SECONDS", 60, minimum=15),
+            jira_url=_jira_url(env.get("TASKPOD_JIRA_URL", "")),
+            jira_email=env.get("TASKPOD_JIRA_EMAIL", "").strip(),
+            jira_api_token=env.get("TASKPOD_JIRA_API_TOKEN", "").strip(),
+            jira_label=env.get("TASKPOD_JIRA_LABEL", "").strip() or "taskpod",
+            jira_projects=_jira_projects(_json_object(env, "TASKPOD_JIRA_PROJECTS")),
             sandbox_resources=_resources(_json_object(env, "TASKPOD_SANDBOX_RESOURCES")),
             sandbox_env=_env_vars(_json_object(env, "TASKPOD_SANDBOX_ENV"), "TASKPOD_SANDBOX_ENV"),
             sandbox_repo_env={

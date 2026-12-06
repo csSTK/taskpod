@@ -28,6 +28,8 @@ from taskpod.repos import RepoCatalog
 log = logging.getLogger("taskpod.intake")
 
 SOURCE = "github_issue"
+# Starts Taskpod's Jira comments (ADF has no hidden markers), so they never enter a prompt.
+INTAKE_TAG = "[Taskpod]"
 MAX_PROMPT = 60_000
 MAX_COMMENTS = 30
 # What the last poll found, for the admin page. One process runs the worker.
@@ -46,7 +48,10 @@ def build_prompt(issue: Issue, actor: str, comments: list[Feedback]) -> str:
 
 
 def closes_line(task) -> str | None:
-    """`Closes #12` for the PR body of a task from an issue of the same repository."""
+    """`Closes #12` for the PR body of a task from an issue of the same repository; the issue's
+    link for a Jira issue."""
+    if task.source == "jira_issue" and task.source_ref:
+        return f"Jira: [{task.source_ref}]({task.source_url})" if task.source_url else f"Jira: {task.source_ref}"
     if task.source != SOURCE or not task.source_ref:
         return None
     repo, _, number = task.source_ref.rpartition("#")
@@ -108,9 +113,7 @@ class Intake:
             return 0
         ref = f"{issue.repo}#{issue.number}"
         key = f"{ref}@{event.id}"
-        async with self.sessions() as s:
-            done = (await s.execute(select(IntakeRecord.id).where(IntakeRecord.key == key))).first()
-        if done:
+        if await handled(self.sessions, key):
             self._seen[seen_key] = issue.updated_at
             return 0
 
@@ -118,8 +121,7 @@ class Intake:
         try:
             outcome, detail, task_id = await self._create(issue, actor, ref, key)
             if outcome != IntakeItem.CREATED:
-                async with self.sessions() as s, s.begin():
-                    s.add(IntakeRecord(source=SOURCE, key=key, ref=ref, actor=actor, outcome=outcome))
+                await record(self.sessions, source=SOURCE, key=key, ref=ref, actor=actor, outcome=outcome)
         except IntegrityError:
             return 0  # handled by another worker meanwhile
         audit(log, "issue_intake", ref=ref, actor=actor, outcome=outcome,
@@ -137,28 +139,55 @@ class Intake:
         return 1 if outcome == IntakeItem.CREATED else 0
 
     async def _create(self, issue: Issue, actor: str, ref: str, key: str):
-        """(outcome, detail, task id). A created task and its intake record share one transaction,
-        so a crash cannot leave a task that the next poll would create again."""
         async with self.sessions() as s:
             user = (await s.execute(select(User).where(User.github_login == actor.lower()))).scalar_one_or_none()
         if user is None:
             return IntakeItem.UNLINKED, "", None
-        if user.accepted_notice_at is None:
-            return IntakeItem.NOT_READY, "log in to Taskpod once and accept the usage notice.", None
-        if not user.has_token:
-            return IntakeItem.NOT_READY, "save your Claude token on Taskpod's **My token** page.", None
+        not_ready = readiness(user, "**My token**")
+        if not_ready:
+            return IntakeItem.NOT_READY, not_ready, None
         base = await self.git.default_branch(issue.repo)
         comments = await self.git.issue_comments(issue.repo, issue.number)
-        async with self.sessions() as s:
-            try:
-                async with s.begin():
-                    user = await s.get(User, user.id)
-                    task = await service.create_task(
-                        s, self.settings, user, repo_name=issue.repo, title=issue.title or f"Issue #{issue.number}",
-                        prompt=build_prompt(issue, actor, comments), base_branch=base)
-                    task.source, task.source_ref, task.source_url = SOURCE, ref, issue.url
-                    s.add(IntakeRecord(source=SOURCE, key=key, ref=ref, actor=actor,
-                                       outcome=IntakeItem.CREATED, task_id=task.id))
-                    return IntakeItem.CREATED, "", task.id
-            except service.ServiceError as exc:
-                return "rejected", exc.message, None
+        return await create_task(self.sessions, self.settings, user.id, source=SOURCE, key=key, ref=ref, actor=actor,
+                                 repo=issue.repo, title=issue.title or f"Issue #{issue.number}",
+                                 prompt=build_prompt(issue, actor, comments), base_branch=base, url=issue.url)
+
+
+# Shared by the GitHub and Jira intake
+
+def readiness(user: User, page: str) -> str | None:
+    """Why a linked user cannot get a task yet, or None."""
+    if user.accepted_notice_at is None:
+        return "log in to Taskpod once and accept the usage notice."
+    if not user.has_token:
+        return f"save your Claude token on Taskpod's {page} page."
+    return None
+
+
+async def handled(sessions, key: str) -> bool:
+    async with sessions() as s:
+        return (await s.execute(select(IntakeRecord.id).where(IntakeRecord.key == key))).first() is not None
+
+
+async def record(sessions, *, source: str, key: str, ref: str, actor: str, outcome: str) -> None:
+    """Record an event that made no task. Raises IntegrityError if another worker recorded it."""
+    async with sessions() as s, s.begin():
+        s.add(IntakeRecord(source=source, key=key, ref=ref, actor=actor, outcome=outcome))
+
+
+async def create_task(sessions, settings, user_id, *, source: str, key: str, ref: str, actor: str, repo: str,
+                      title: str, prompt: str, base_branch: str, url: str, ticket_key: str | None = None):
+    """(outcome, detail, task id). The task and its intake record share one transaction, so a
+    crash cannot leave a task that the next poll would create again."""
+    async with sessions() as s:
+        try:
+            async with s.begin():
+                user = await s.get(User, user_id)
+                task = await service.create_task(s, settings, user, repo_name=repo, title=title, prompt=prompt,
+                                                 base_branch=base_branch, ticket_key=ticket_key)
+                task.source, task.source_ref, task.source_url = source, ref, url
+                s.add(IntakeRecord(source=source, key=key, ref=ref, actor=actor, outcome=IntakeItem.CREATED,
+                                   task_id=task.id))
+                return IntakeItem.CREATED, "", task.id
+        except service.ServiceError as exc:
+            return IntakeItem.REJECTED, exc.message, None

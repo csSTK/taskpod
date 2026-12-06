@@ -147,6 +147,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.planLimitMaxResumes` | `6` | How often a task that hit the Claude plan limit resumes on its own after the reset; `0` fails it at once |
 | `sandbox.planLimitRetrySeconds` | `3600` | Wait before resuming when Claude Code reports no reset time |
 | `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries. Newer Playwright versions (seen with 1.58 and 1.65) get Chromium through a redirect to `storage.googleapis.com`; that host is shared by all Google Cloud Storage buckets, so it is not on by default |
+| `intake.jira.*` | off | Jira Cloud intake: `url`, `email`, `apiTokenSecretRef`, `label` (`taskpod`), `projects` (`KEY: owner/name`) |
 | `intake.github.label` | `taskpod` | Label that turns an open issue into a task; `""` turns issue intake off (`pollSeconds`: 60) |
 | `notifications.allowPrivateHosts` | `false` | Let users' webhooks go to private, loopback or in-cluster addresses, and over plain `http` |
 | `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
@@ -187,6 +188,21 @@ issue with the task link, or with what is missing (no linked account, no saved t
 again, remove the label and add it again. The App needs *Issues: read and write*; an App created
 before Taskpod 0.2.1 needs it added on GitHub (*Settings → Developer settings → GitHub Apps →
 Permissions*) and accepted on each installation.
+
+Jira Cloud works the same way: set `intake.jira` (site URL, the email and API token of an account
+that can browse the projects and comment, and which repository each project's tasks go to):
+
+```yaml
+intake:
+  jira:
+    url: https://acme.atlassian.net
+    email: taskpod-bot@acme.com
+    apiTokenSecretRef: taskpod-jira   # kubectl create secret generic taskpod-jira --from-literal=api-token=...
+    projects: {SHOP: acme/shop}
+```
+
+Users link their Jira account on **My token** (paste their Jira profile URL). The task carries the
+issue key as its ticket key, and the PR links the Jira issue.
 
 ### Notifications
 

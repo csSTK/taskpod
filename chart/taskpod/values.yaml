@@ -106,6 +106,16 @@ intake:
     # Issues: read (and write, to comment on the issue).
     label: taskpod
     pollSeconds: 60
+  jira:
+    # Jira Cloud intake, off while url, email, apiTokenSecretRef or projects is empty. A Jira issue
+    # of a listed project labelled `label` becomes a task in the mapped repository, as the Taskpod
+    # user who linked the labeller's Jira account. The account (email + API token) needs to browse
+    # the projects and add comments.
+    url: ""                  # https://acme.atlassian.net
+    email: ""                # the account Taskpod reads and comments as
+    apiTokenSecretRef: ""    # existing Secret with key "api-token"
+    label: taskpod
+    projects: {}             # SHOP: acme/shop
 
 notifications:
   # Users' webhooks may go to private, loopback or in-cluster addresses and use plain http (for

@@ -127,14 +127,24 @@
     </ol>
   </details>
 </section>
-{% if settings.intake_label %}
+{% if settings.intake_label or settings.jira_enabled %}
 <section class="card" id="intake">
   <h2>Issue intake</h2>
+  {% if settings.intake_label %}
   <p>Open issues labelled <code>{{ settings.intake_label }}</code> in the repositories above become tasks of the Taskpod user who linked the labeller's GitHub account (<a href="/token">My token</a>). Checked every {{ settings.intake_poll_seconds }} seconds. The GitHub App needs <em>Issues: read and write</em> (read is enough to start tasks; write lets Taskpod comment on the issue).</p>
   {% if intake_status.at %}
   <p>Last check {{ intake_status.at.strftime("%H:%M:%S") }} UTC over {{ intake_status.repos }} repositories{% if intake_status.errors %}, with errors:{% else %}: no errors.{% endif %}</p>
   {% if intake_status.errors %}<ul class="error">{% for e in intake_status.errors %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
   {% else %}<p class="muted">Not checked yet.</p>{% endif %}
+  {% endif %}
+  {% if settings.jira_enabled %}
+  <h3>Jira</h3>
+  <p>Issues of {% for k, r in settings.jira_projects.items() %}<code>{{ k }}</code> → {{ r }}{% if not loop.last %}, {% endif %}{% endfor %} on {{ settings.jira_url }} labelled <code>{{ settings.jira_label }}</code> become tasks of the Taskpod user who linked the labeller's Jira account.</p>
+  {% if jira_status.at %}
+  <p>Last check {{ jira_status.at.strftime("%H:%M:%S") }} UTC{% if jira_status.errors %}, with errors:{% else %}: no errors.{% endif %}</p>
+  {% if jira_status.errors %}<ul class="error">{% for e in jira_status.errors %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+  {% else %}<p class="muted">Not checked yet.</p>{% endif %}
+  {% endif %}
   {% if intake_recent %}
   <table>
     <thead><tr><th>When</th><th>Issue</th><th>Labelled by</th><th>Outcome</th></tr></thead>
