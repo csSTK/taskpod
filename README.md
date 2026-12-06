@@ -48,7 +48,7 @@ installation uses its own GitHub App; Taskpod can create it for you.
    ingress: {enabled: true, host: taskpod.example.com, className: nginx, tls: {secretName: taskpod-tls}}
    ```
    ```bash
-   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.2.7 \
+   helm install taskpod oci://ghcr.io/csstk/charts/taskpod --version 0.2.8 \
      -n taskpod-system --create-namespace -f my-values.yaml
    ```
    Helm prints how to open the task page and how to read the generated `admin` password.
@@ -120,10 +120,10 @@ public, so no pull secret is needed. To use your own build, set `image.<name>.re
 `tag`:
 
 ```bash
-docker build -t <registry>/taskpod-orchestrator:0.2.7 orchestrator
-docker build -t <registry>/taskpod-runner:0.2.7 runner
-docker build -t <registry>/taskpod-runner-wavework:0.2.7 -f runner/Dockerfile.wavework \
-  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.2.7 runner   # only for the wavework pipeline
+docker build -t <registry>/taskpod-orchestrator:0.2.8 orchestrator
+docker build -t <registry>/taskpod-runner:0.2.8 runner
+docker build -t <registry>/taskpod-runner-wavework:0.2.8 -f runner/Dockerfile.wavework \
+  --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.2.8 runner   # only for the wavework pipeline
 ```
 
 The runner image is the sandbox. It has no language toolchains; every release also publishes
@@ -133,8 +133,8 @@ one for all tasks (`image.runner`) or per repository:
 ```yaml
 sandbox:
   repoImages:
-    your-org/web: ghcr.io/csstk/taskpod-runner-node:0.2.7
-    your-org/api: ghcr.io/csstk/taskpod-runner-python:0.2.7
+    your-org/web: ghcr.io/csstk/taskpod-runner-node:0.2.8
+    your-org/api: ghcr.io/csstk/taskpod-runner-python:0.2.8
 egress:
   extraHosts: [registry.npmjs.org, pypi.org, files.pythonhosted.org]
 ```
@@ -213,7 +213,7 @@ The `taskpod` command submits and follows tasks from a terminal or a script. Ins
 [uv](https://docs.astral.sh/uv/) (or pipx), create an API token on **My token** and log in:
 
 ```bash
-uv tool install "git+https://github.com/csSTK/taskpod@v0.2.7#subdirectory=cli"
+uv tool install "git+https://github.com/csSTK/taskpod@v0.2.8#subdirectory=cli"
 taskpod login --url https://taskpod.example.com      # paste the API token
 taskpod submit your-org/app -m "Fix the date format in the invoice PDF" --wait
 taskpod list
@@ -244,7 +244,7 @@ account on **My token**, with your Claude token. The task gets the issue's title
 comments of people with write access; its pull request says `Closes #<n>`. Taskpod comments on the
 issue with the task link, or with what is missing (no linked account, no saved token). To run it
 again, remove the label and add it again. The App needs *Issues: read and write*; an App created
-before Taskpod 0.2.7 needs it added on GitHub (*Settings → Developer settings → GitHub Apps →
+before Taskpod 0.2.8 needs it added on GitHub (*Settings → Developer settings → GitHub Apps →
 Permissions*) and accepted on each installation.
 
 Jira Cloud works the same way: set `intake.jira` (site URL, the email and API token of an account
