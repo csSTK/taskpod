@@ -187,6 +187,52 @@ class FakeGit:
         self.installed: list[str] = []
         self.installed_lookups = 0
         self.installed_down = False
+        self.issues: dict = {}
+        self.label_events: dict = {}
+        self.issue_comment_list: dict = {}
+        self.issue_comments_made: list[tuple[str, int, str]] = []
+        self.issues_write = True
+        self.issues_forbidden: set[str] = set()
+        self.default_branches: dict[str, str] = {}
+        self.issue_lists = 0
+        self.label_lookups = 0
+
+    # Issue intake: repo -> issues; (repo, number) -> label event; comments made on issues
+    def add_issue(self, repo: str, number: int, *, title="Fix the footer", body="The footer is wrong.",
+                  actor: str | None = "alice-gh", event_id: int = 1, updated_at=None):
+        from taskpod.git.base import Issue, LabelEvent
+
+        self.issues.setdefault(repo, [])
+        self.issues[repo] = [i for i in self.issues[repo] if i.number != number]
+        self.issues[repo].append(Issue(repo=repo, number=number, title=title, body=body,
+                                       url=f"https://github.com/{repo}/issues/{number}",
+                                       updated_at=updated_at or utcnow()))
+        self.label_events[(repo, number)] = LabelEvent(id=event_id, actor=actor) if actor else None
+
+    async def labeled_issues(self, repo: str, label: str):
+        from taskpod.git.base import GitHostError
+
+        if repo in self.issues_forbidden:
+            raise GitHostError(f"could not mint installation token for {repo} (HTTP 422)")
+        self.issue_lists += 1
+        return list(self.issues.get(repo, []))
+
+    async def label_event(self, repo: str, number: int, label: str):
+        self.label_lookups += 1
+        return self.label_events.get((repo, number))
+
+    async def issue_comments(self, repo: str, number: int):
+        return list(self.issue_comment_list.get((repo, number), []))
+
+    async def comment_on_issue(self, repo: str, number: int, body: str, marker: str) -> bool:
+        if not self.issues_write:
+            return False
+        if not any(marker in b for (r, n, b) in self.issue_comments_made if (r, n) == (repo, number)):
+            self.issue_comments_made.append((repo, number, body))
+        return True
+
+    async def default_branch(self, repo: str) -> str:
+        return self.default_branches.get(repo, "main")
 
     async def read_token(self, repo: str) -> str:
         token = f"ghs_read{next(self._counter):032d}"

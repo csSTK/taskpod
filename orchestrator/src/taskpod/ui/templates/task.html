@@ -39,6 +39,7 @@
       <span>{{ task.base_branch }} → <code>{{ task.work_branch }}</code></span>
       <span>{{ task.pipeline }} pipeline</span>
       <span>{{ task.isolation or "not started" }}{% if task.isolation %} sandbox{% endif %}</span>
+      {% if task.source_url %}<span><a href="{{ task.source_url }}" id="source-link">From issue {{ task.source_ref }}</a></span>{% endif %}
       {% if task.pr_url %}<span><a href="{{ task.pr_url }}" id="pr-link">Pull request {{ '#' ~ task.pr_url.rsplit('/', 1)[1] }}</a></span>{% endif %}
     </p>
   </div>

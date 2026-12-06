@@ -45,7 +45,7 @@ def test_manifest_has_no_webhook_and_workflows_only_on_request():
     assert m["hook_attributes"]["active"] is False and m["default_events"] == []
     assert m["redirect_url"] == "https://taskpod.example.com/admin/github-app/callback"
     assert m["default_permissions"] == {"contents": "write", "pull_requests": "write", "checks": "read",
-                                        "statuses": "read", "metadata": "read"}
+                                        "statuses": "read", "issues": "write", "metadata": "read"}
     assert app_setup.manifest("https://x", "Mine", workflows=True)["default_permissions"]["workflows"] == "write"
     assert len(app_setup.manifest("https://x", "n" * 50, workflows=False)["name"]) == 34
 

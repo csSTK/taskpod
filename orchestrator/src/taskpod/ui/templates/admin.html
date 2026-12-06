@@ -127,6 +127,27 @@
     </ol>
   </details>
 </section>
+{% if settings.intake_label %}
+<section class="card" id="intake">
+  <h2>Issue intake</h2>
+  <p>Open issues labelled <code>{{ settings.intake_label }}</code> in the repositories above become tasks of the Taskpod user who linked the labeller's GitHub account (<a href="/token">My token</a>). Checked every {{ settings.intake_poll_seconds }} seconds. The GitHub App needs <em>Issues: read and write</em> (read is enough to start tasks; write lets Taskpod comment on the issue).</p>
+  {% if intake_status.at %}
+  <p>Last check {{ intake_status.at.strftime("%H:%M:%S") }} UTC over {{ intake_status.repos }} repositories{% if intake_status.errors %}, with errors:{% else %}: no errors.{% endif %}</p>
+  {% if intake_status.errors %}<ul class="error">{% for e in intake_status.errors %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+  {% else %}<p class="muted">Not checked yet.</p>{% endif %}
+  {% if intake_recent %}
+  <table>
+    <thead><tr><th>When</th><th>Issue</th><th>Labelled by</th><th>Outcome</th></tr></thead>
+    <tbody>
+    {% for r in intake_recent %}
+      <tr><td>{{ r.at.strftime("%Y-%m-%d %H:%M") }}</td><td>{{ r.ref }}</td><td>{{ r.actor }}</td>
+        <td>{% if r.task_id %}<a href="/tasks/{{ r.task_id }}">task</a>{% else %}{{ r.outcome|replace("_", " ") }}{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endif %}
 <section class="card">
   <h2>Preflight</h2>
   {% if preflight %}

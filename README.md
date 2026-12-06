@@ -56,7 +56,7 @@ installation uses its own GitHub App; Taskpod can create it for you.
    GitHub App* (for your own account, or name an organization). GitHub asks you to confirm and sends
    you back; Taskpod stores the App's private key in Postgres, encrypted with the master key. The App
    is private, has no webhook, and gets *Contents: read and write*, *Pull requests: read and write*,
-   *Checks: read* and *Commit statuses: read*. Tick *Workflows: write* only if tasks must change
+   *Issues: read and write* (issue intake), *Checks: read* and *Commit statuses: read*. Tick *Workflows: write* only if tasks must change
    `.github/workflows`: a sandbox could then push a workflow that runs with the repository's Actions
    secrets.
 3. **Add repositories:** install the App on them and import their rulesets. The admin page's
@@ -147,6 +147,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.planLimitMaxResumes` | `6` | How often a task that hit the Claude plan limit resumes on its own after the reset; `0` fails it at once |
 | `sandbox.planLimitRetrySeconds` | `3600` | Wait before resuming when Claude Code reports no reset time |
 | `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries. Newer Playwright versions (seen with 1.58 and 1.65) get Chromium through a redirect to `storage.googleapis.com`; that host is shared by all Google Cloud Storage buckets, so it is not on by default |
+| `intake.github.label` | `taskpod` | Label that turns an open issue into a task; `""` turns issue intake off (`pollSeconds`: 60) |
 | `notifications.allowPrivateHosts` | `false` | Let users' webhooks go to private, loopback or in-cluster addresses, and over plain `http` |
 | `postgres.bundled` | `true` | Set `false` and `postgres.externalUrlSecretRef` to use your own Postgres |
 | `postgres.appArmorProfile` | `""` | AppArmor profile type of the bundled Postgres. Set `Unconfined` (Kubernetes 1.30+) if the node log shows AppArmor denying `signal` for `postgres`: it then hangs in recovery |
@@ -175,6 +176,17 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    Taskpod adds one comment with the run's summary. A merged or closed PR cannot be revised, and
    without new feedback or instructions there is nothing to revise. GitHub does not notify Taskpod,
    so start the revision yourself.
+
+### Tasks from GitHub issues
+
+Add the label `taskpod` (Helm `intake.github.label`) to an open issue in an allowed repository,
+and within a minute Taskpod starts a task for it: as the Taskpod user who linked your GitHub
+account on **My token**, with your Claude token. The task gets the issue's title, text and the
+comments of people with write access; its pull request says `Closes #<n>`. Taskpod comments on the
+issue with the task link, or with what is missing (no linked account, no saved token). To run it
+again, remove the label and add it again. The App needs *Issues: read and write*; an App created
+before Taskpod 0.2.1 needs it added on GitHub (*Settings → Developer settings → GitHub Apps →
+Permissions*) and accepted on each installation.
 
 ### Notifications
 

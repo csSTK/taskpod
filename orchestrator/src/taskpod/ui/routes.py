@@ -12,14 +12,16 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.templating import Jinja2Templates
 from starlette.datastructures import UploadFile
 
-from taskpod import attachments, notifications, partial, releases, revise, usage, wavework
+from sqlalchemy import select
+
+from taskpod import attachments, intake, notifications, partial, releases, revise, usage, wavework
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service
 from taskpod.api.routes import screenshot_response
 from taskpod.auth import local, sessions
 from taskpod.db import repo
-from taskpod.db.models import MergeState, ScopeStatus, TaskStatus, User
+from taskpod.db.models import IntakeRecord, MergeState, ScopeStatus, TaskStatus, User
 from taskpod.git import app_setup
 from taskpod.logs import audit
 from taskpod.notice import USAGE_NOTICE
@@ -571,6 +573,23 @@ async def webhook_test(request: Request):
     return await _webhook_action(request, action)
 
 
+@router.post("/token/github")
+async def token_github(request: Request):
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                await service.set_github_login(s, user, str(form.get("login", "")))
+        except ServiceError as exc:
+            if exc.code == "csrf":
+                raise
+            async with _db(request) as s2:
+                return render(request, "token.html", await page_user(request, s2), error=exc.message,
+                              status=exc.status)
+    return back("/token")
+
+
 @router.post("/token/delete")
 async def token_delete(request: Request):
     async with _db(request) as s, s.begin():
@@ -622,6 +641,7 @@ async def _render_admin(request: Request, s, user: User, *, refresh: bool = Fals
     tasks = await service.visible_tasks(s, user, all_users=True)
     report = await request.app.state.preflight_report()
     return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
+                  intake_status=intake.STATUS, intake_recent=await _intake_recent(s),
                   task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                   usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
                   preflight=report, repositories=await request.app.state.repos.overview(report, refresh=refresh),
@@ -639,6 +659,10 @@ def _github_app(request: Request) -> dict:
 def _base_url(request: Request) -> str:
     """Where GitHub sends the admin's browser back to: TASKPOD_PUBLIC_URL, else this request's URL."""
     return request.app.state.settings.public_url or str(request.base_url).rstrip("/")
+
+
+async def _intake_recent(s) -> list:
+    return list((await s.execute(select(IntakeRecord).order_by(IntakeRecord.id.desc()).limit(10))).scalars())
 
 
 @router.get("/admin")

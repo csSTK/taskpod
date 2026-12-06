@@ -27,4 +27,17 @@
   </form>
   {% endif %}
 </section>
+{% if settings.intake_label %}
+<section class="card narrow" id="github-link">
+  <h2>GitHub account</h2>
+  <p>When you add the label <code>{{ settings.intake_label }}</code> to an open issue in an allowed repository, Taskpod starts a task for it as you, with your {{ what }}. Link the GitHub account you label issues with.</p>
+  {% if me.github_login %}<p id="github-state">Linked: <strong>{{ me.github_login }}</strong>.</p>{% else %}<p id="github-state">No GitHub account linked.</p>{% endif %}
+  <form method="post" action="/token/github">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>GitHub username <input name="login" value="{{ me.github_login or '' }}" autocomplete="off" placeholder="octocat"></label>
+    <button type="submit">{{ "Save" }}</button>
+  </form>
+  <p class="muted">Leave it empty and save to unlink.</p>
+</section>
+{% endif %}
 {% endblock %}

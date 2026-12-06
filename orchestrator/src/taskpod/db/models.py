@@ -83,6 +83,9 @@ class User(Base):
     # and its host for display. The URL itself is never shown again: it is often a secret.
     notify_webhook: Mapped[str | None] = mapped_column(Text)
     notify_webhook_host: Mapped[str | None] = mapped_column(Text)
+    # Issue intake (BUILD_SPEC 15.4): the GitHub login whose labelling starts tasks as this user,
+    # stored lower-case. Unique: one Taskpod user per login.
+    github_login: Mapped[str | None] = mapped_column(Text, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -133,6 +136,11 @@ class Task(Base):
     # The last state the submitter was notified of (taskpod.notifications.state_key). NULL: a task
     # from before notifications, which takes its current state without a notification.
     notified_state: Mapped[str | None] = mapped_column(Text, default="")
+    # Where the task came from when not typed in: `github_issue` with `source_ref` "owner/name#12",
+    # and the issue's page.
+    source: Mapped[str | None] = mapped_column(Text)
+    source_ref: Mapped[str | None] = mapped_column(Text)
+    source_url: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -205,6 +213,27 @@ class Notification(Base):
     webhook_attempts: Mapped[int] = mapped_column(Integer, default=0)
     webhook_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     webhook_error: Mapped[str | None] = mapped_column(Text)
+
+
+class IntakeItem:
+    """Outcomes of intake (BUILD_SPEC 15.4)."""
+    CREATED = "created"
+    UNLINKED = "unlinked"  # nobody in Taskpod linked the labeller's login
+    NOT_READY = "not_ready"  # the user has no token or has not accepted the notice
+
+
+class IntakeRecord(Base):
+    """One label event that was handled: at most one task per time a label was added."""
+    __tablename__ = "intake_items"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    source: Mapped[str] = mapped_column(Text)  # github_issue
+    key: Mapped[str] = mapped_column(Text, unique=True)  # owner/name#12@<label event id>
+    ref: Mapped[str] = mapped_column(Text)  # owner/name#12
+    actor: Mapped[str] = mapped_column(Text)
+    outcome: Mapped[str] = mapped_column(Text)
+    task_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"))
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ScopeStatus:

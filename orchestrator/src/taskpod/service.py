@@ -107,6 +107,7 @@ def me(user: User, settings: Settings) -> dict:
         "token_expiring": expiring,
         "accepted_notice": user.accepted_notice_at is not None,
         "webhook_host": user.notify_webhook_host,  # never the URL
+        "github_login": user.github_login,
     }
 
 
@@ -148,6 +149,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "depends_on": str(task.depends_on) if task.depends_on else None,
         "depends_pending": task.depends_pending,
         "pr_url": task.pr_url,
+        "source": {"kind": task.source, "ref": task.source_ref, "url": task.source_url} if task.source else None,
         "commit_sha": task.commit_sha,
         "continue_branch": task.continue_branch,
         "revised_at": task.revised_at.isoformat() if task.revised_at else None,
@@ -196,6 +198,26 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
     user.token_saved_at = None
     user.token_expires_at = None
     audit(log, "token_deleted", user_id=str(user.id))
+
+
+_GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
+
+
+async def set_github_login(s: AsyncSession, user: User, login: str | None) -> None:
+    """Link (or with an empty value unlink) the GitHub account whose issue labels start tasks as
+    this user (BUILD_SPEC 15.4). 409 `login_taken` when another user linked it."""
+    login = (login or "").strip().lstrip("@").lower()
+    if not login:
+        user.github_login = None
+        audit(log, "github_login_unlinked", user_id=str(user.id))
+        return
+    if not _GITHUB_LOGIN.match(login):
+        raise ServiceError(422, "invalid_github_login", "That is not a GitHub username.")
+    other = (await s.execute(select(User.id).where(User.github_login == login, User.id != user.id))).first()
+    if other:
+        raise ServiceError(409, "login_taken", f"Another Taskpod user linked {login}. Ask an admin if that is wrong.")
+    user.github_login = login
+    audit(log, "github_login_linked", user_id=str(user.id), login=login)
 
 
 async def save_webhook(settings: Settings, user: User, url: str) -> None:

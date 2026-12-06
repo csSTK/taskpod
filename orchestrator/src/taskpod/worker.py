@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import attachments, early_death, merging, metrics, notifications, partial, revise, scope, usage, vault
+from taskpod import attachments, early_death, intake, merging, metrics, notifications, partial, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
@@ -111,8 +111,9 @@ def pr_title(task: Task) -> str:
 def pr_body(task: Task, user: User) -> str:
     who = user.display_name or user.subject
     summary = (task.summary or "").strip() or "_No summary was returned by the session._"
+    closes = intake.closes_line(task)
     return (
-        f"{summary}\n\n---\n\n"
+        f"{summary}\n\n" + (f"{closes}\n\n" if closes else "") + "---\n\n"
         f"Submitted by {who} · Taskpod task `{task.id}` · pipeline `{task.pipeline}`\n\n"
         "This change was produced by an automated Claude Code session and needs human review."
     )
@@ -145,12 +146,25 @@ class Worker:
 
     async def run_forever(self) -> None:
         log.info("reconcile loop started", extra={"interval": self.settings.reconcile_interval_seconds})
+        if self.settings.intake_label:  # its own loop: a slow GitHub must not delay task steps
+            self._intake_task = asyncio.create_task(self.run_intake_forever())
         while True:
             try:
                 await self.tick()
             except Exception:
                 log.exception("reconcile tick failed")
             await asyncio.sleep(self.settings.reconcile_interval_seconds)
+
+    async def run_intake_forever(self) -> None:
+        intake_ = intake.Intake(self.settings, self.sessions, self.git)
+        log.info("issue intake started", extra={"label": self.settings.intake_label,
+                                                "interval": self.settings.intake_poll_seconds})
+        while True:
+            try:
+                await intake_.poll()
+            except Exception:
+                log.exception("issue intake failed")
+            await asyncio.sleep(self.settings.intake_poll_seconds)
 
     async def tick(self) -> None:
         await self.release_dependents()
