@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Templates · Taskpod{% endblock %}
+{% block main %}
+<section class="card">
+  <h1>Templates</h1>
+  <p class="muted">Saved task forms. Pick one in <a href="/#new-task">New task</a>; save one with <em>Save as template</em> below the form.{% if user.is_admin %} Admins can share a template with everyone.{% endif %}</p>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  {% if request.query_params.get("saved") %}<p id="template-saved">Template saved.</p>{% endif %}
+  {% if templates %}
+  <table>
+    <thead><tr><th>Name</th><th>Title</th><th>Repository</th><th>Base</th><th></th></tr></thead>
+    <tbody>
+    {% for t in templates %}
+    <tr>
+      <td>{{ t.name }}{% if t.shared %} <span class="muted">(shared)</span>{% endif %}</td>
+      <td>{{ t.title }}</td><td>{{ t.repo or "any" }}</td><td>{{ t.base_branch or "default" }}</td>
+      <td>{% if t.user_id == user.id or (t.shared and user.is_admin) %}
+        <form method="post" action="/templates/{{ t.id }}/delete" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="link danger">Delete</button>
+        </form>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">No templates yet.</p>{% endif %}
+</section>
+{% endblock %}

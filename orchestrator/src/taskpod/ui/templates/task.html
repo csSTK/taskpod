@@ -53,6 +53,10 @@
     (<a href="{{ partial_work.compare }}">compare with {{ task.base_branch }}</a>). No pull request was opened.
     {% if task.status == "waiting" %}When the task resumes, it continues from there.{% endif %}
     {% if rerunnable %}<strong>Continue</strong> runs again on this branch and picks up from there; <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}</p>{% endif %}
+  {% if batch|length > 1 %}
+  <p class="card" id="batch">Submitted together for {{ batch|length }} repositories:
+    {% for b in batch %}{% if b.id == task.id %}<strong>{{ b.repo }}</strong>{% else %}<a href="/tasks/{{ b.id }}">{{ b.repo }}</a> <span class="muted">({{ m.status_text(b) }})</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</p>
+  {% endif %}
   {% if dependency %}{% set dep_link %}<a href="/tasks/{{ dependency.id }}">#{{ dependency.short_id }} {{ dependency.title }}</a>{% endset %}
   {% if task.status == "waiting" and task.depends_pending %}
   {% if dependency.status in ("failed", "cancelled") %}
