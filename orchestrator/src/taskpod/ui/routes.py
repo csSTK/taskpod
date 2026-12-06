@@ -590,6 +590,15 @@ async def token_github(request: Request):
     return back("/token")
 
 
+@router.post("/token/automation")
+async def token_automation(request: Request):
+    form = await _form(request)
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        service.set_automation(user, auto_revise=form.get("auto_revise") == "on")
+    return back("/token")
+
+
 @router.post("/token/jira")
 async def token_jira(request: Request):
     form = await _form(request)

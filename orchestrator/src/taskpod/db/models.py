@@ -88,6 +88,9 @@ class User(Base):
     github_login: Mapped[str | None] = mapped_column(Text, unique=True)
     # Jira intake: the Jira account ID (or lower-case email) whose labels start tasks as this user.
     jira_account: Mapped[str | None] = mapped_column(Text, unique=True)
+    # Automatic revisions (BUILD_SPEC 9): since when the user lets reviewers' change requests revise
+    # their tasks on their token; NULL: off. Only feedback after this time counts.
+    auto_revise_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -141,6 +144,10 @@ class Task(Base):
     # Where the task came from when not typed in: `github_issue` with `source_ref` "owner/name#12",
     # and the issue's page.
     source: Mapped[str | None] = mapped_column(Text)
+    # Watching the PR (taskpod.prwatch): revisions started by reviewers, and the PR's state once it
+    # is no longer open (merged or closed: no longer watched).
+    auto_revisions: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    pr_state: Mapped[str | None] = mapped_column(Text)
     source_ref: Mapped[str | None] = mapped_column(Text)
     source_url: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -3,6 +3,19 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Automatic revisions
+
+- **Opt-in by the token owner.** A revision runs on the submitter's seat; a reviewer starting one
+  without the submitter's consent would be "acting with another user's token" (spec 19). The
+  setting is per user, and only feedback after the moment it was turned on counts, so turning it
+  on does not revise every task with an old change request.
+- **Triggers: Request changes, or `/taskpod revise`.** Both are explicit acts of a reviewer with
+  write access; ordinary comments are not (a question is not a request to change code). The
+  revision itself still reads all new feedback, like the button.
+- **At most 3 per task**, against loops between a reviewer bot and the agent.
+- **Polling in the intake loop** (no webhook), only for opted-in users' done tasks of the last 14
+  days with an open PR; a merged or closed PR is recorded and never asked about again.
+
 ## Issue intake from GitHub
 
 - **Polling.** The user's choice, to keep the App without a webhook (no public endpoint, nothing
