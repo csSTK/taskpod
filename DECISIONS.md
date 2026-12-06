@@ -3,6 +3,27 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Issue intake from GitHub
+
+- **Polling.** The user's choice, to keep the App without a webhook (no public endpoint, nothing
+  to verify). One list call per repository per minute; an issue's events are read only when its
+  `updated_at` moved, so a labelled issue that waits costs nothing.
+- **The labeller, not the author, picks the user.** Adding a label needs triage access, so it is
+  the act of someone the repository trusts; an issue author can be anyone on a public repository.
+  The labeller's Taskpod user runs the task on their own token (spec 19: no feature lets a user act
+  with another user's token).
+- **Linking is a claim, not a proof.** A user types their GitHub login; Taskpod does not verify it
+  (that would need an OAuth flow). Claiming someone else's login only makes their labels spend the
+  claimer's seat, on issues the repository already trusts; the login is unique, so a squatted
+  login is visible to its owner (409) and an admin can clear it. Good enough for one team.
+- **Once per label event, not per issue.** Removing and re-adding the label is the natural "try
+  again"; editing the issue is not a request.
+- **Comments only from people with write access**, as for revisions: the labeller vouches for the
+  issue body, not for every comment on a public issue.
+- **Default branch, not `main`.** Issues name no branch; the repository's default branch is what a
+  developer would start from.
+- **Jira** follows as its own change (0.2.2).
+
 ## Notifications
 
 - **Channels: webhook and browser.** The user's choice. Slack, Discord and Mattermost are covered

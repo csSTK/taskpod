@@ -196,6 +196,7 @@ Postgres. All timestamps are UTC.
 | `accepted_notice_at` | timestamptz, null | usage notice confirmation |
 | `notify_webhook` | text, null | webhook URL, AES-GCM under the master key (section 15.3) |
 | `notify_webhook_host` | text, null | its host, the only part shown |
+| `github_login` | text, null, unique | lower-case GitHub login for issue intake (section 15.4) |
 | `created_at` | timestamptz | |
 
 ### `tasks`
@@ -285,6 +286,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 | `GET /api/me/notifications` | The user's notifications (section 15.3): the 50 newest, newest first; with `?after=<id>` the newer ones, oldest first. Items: `id`, `at`, `kind`, `text`, `task` (`id`, `title`, `repo`, `url`), `webhook` (`state`, `error`) |
 | `PUT /api/me/webhook` | Save or replace the user's webhook. Body `{"url": "https://..."}`. 422 `invalid_webhook`. Returns `/api/me`, whose `webhook_host` names the host; the URL is never returned |
 | `DELETE /api/me/webhook` | Remove the user's webhook |
+| `PUT /api/me/github` | Link the GitHub account for issue intake (section 15.4). Body `{"login": "octocat"}`; `""` unlinks. 422 `invalid_github_login`, 409 `login_taken`. The task JSON has `source` (`kind`, `ref`, `url`) for tasks from an issue, else `null` |
 | `POST /api/me/webhook/test` | Send a test body (`event: "test"`, `task: null`) to the saved webhook now. 422 `webhook_failed` with the reason |
 | `POST /api/tasks` | Create a task. Body below |
 | `GET /api/tasks` | List own tasks (admins: all, with `?all=1`) |
@@ -666,6 +668,18 @@ The submitter of a task hears when it needs them or is finished, without keeping
 - **URL rules.** The URL is often a secret (Slack and Discord put the credential in the path): it is encrypted like the token (vault, with the purpose in the associated data), shown only by its host, and never logged or put in an error. Unless `TASKPOD_NOTIFY_ALLOW_PRIVATE_HOSTS` (Helm `notifications.allowPrivateHosts`) is set, only `https` URLs whose host resolves to public addresses only are accepted, checked when saved and again before each send, and the request goes to the checked address (TLS still verifies the certificate for the URL's host), so a second DNS answer cannot redirect it to an internal service. No user info in the URL.
 - **Retention.** Notifications older than `TASKPOD_EVENT_RETENTION_DAYS` (30 when that is 0) are deleted by housekeeping.
 - **Data.** Table `notifications` (user, task, at, kind, text, webhook state, attempts, next try, error); `tasks.notified_state`; `users.notify_webhook`, `users.notify_webhook_host`.
+
+### 15.4 Issue intake
+
+An open GitHub issue becomes a task when someone adds the intake label (`TASKPOD_INTAKE_LABEL`, Helm `intake.github.label`, default `taskpod`; empty turns it off).
+
+- **Polling.** The App has no webhook. A loop next to the reconcile loop lists, every `TASKPOD_INTAKE_POLL_SECONDS` (60), the open issues with the label in every allowed repository (pull requests excluded). An issue whose `updated_at` did not change since the last look is skipped; otherwise its latest `labeled` event of the label is read.
+- **Whose task.** The person who added the label (the event's actor): labelling needs triage access, so that is who asked. The task belongs to the Taskpod user who linked that login on the **My token** page (`PUT /api/me/github`, unique, case-insensitive) and runs on their Claude token. There is no other mapping: the issue's author, assignees or commenters never choose the user.
+- **Once per label event.** Table `intake_items` records each handled event (`owner/name#12@<event id>`), written in the same transaction as the task. Removing the label and adding it again asks for a new task; a later edit or comment does not.
+- **The task.** Title: the issue title. Prompt: title, body, the issue's reference and URL, the labeller, and up to 30 comments by people with write access (`OWNER`, `MEMBER`, `COLLABORATOR`), oldest first, cut at 60,000 characters. Base branch: the repository's default branch. Pipeline as for any task. `tasks.source` = `github_issue`, `source_ref` = `owner/name#12`, `source_url`; the task page links the issue. The PR body says `Closes #12`.
+- **Feedback on the issue.** With *Issues: write*, Taskpod comments once per event (marked `<!-- taskpod-intake`): the task link, or why there is none: nobody linked the login (`unlinked`), the user has no token or did not accept the notice (`not_ready`), or the task was refused (`rejected`, e.g. a repository outside `git.allowedRepos`). With *Issues: read* only, tasks still start, without comments.
+- **Admin page.** Section *Issue intake*: the last check, errors per repository (e.g. the App lacks *Issues*), and the last 10 handled events.
+- **Permission.** Apps created from the admin page get *Issues: read and write*. An existing App needs it added on GitHub and accepted by each installation.
 
 ---
 

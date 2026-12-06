@@ -39,6 +39,10 @@ class TokenBody(Strict):
     token: str = Field(max_length=4096)
 
 
+class GitHubLoginBody(Strict):
+    login: str = Field(default="", max_length=100)
+
+
 class WebhookBody(Strict):
     url: str = Field(max_length=4096)
 
@@ -204,6 +208,15 @@ async def delete_token(request: Request):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         await service.delete_token(s, request.app.state.cluster, user)
+        return service.me(user, request.app.state.settings)
+
+
+@router.put("/api/me/github")
+async def put_github_login(request: Request, body: GitHubLoginBody):
+    """Link the GitHub account for issue intake (BUILD_SPEC 15.4); an empty login unlinks it."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.set_github_login(s, user, body.login)
         return service.me(user, request.app.state.settings)
 
 

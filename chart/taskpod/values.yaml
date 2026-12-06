@@ -99,6 +99,14 @@ egress:
   # only the HTTP port to the orchestrator.
   networkPolicies: true
 
+intake:
+  github:
+    # Open issues with this label in the allowed repositories become tasks of the Taskpod user who
+    # linked the labeller's GitHub login (My token page). "" turns intake off. The GitHub App needs
+    # Issues: read (and write, to comment on the issue).
+    label: taskpod
+    pollSeconds: 60
+
 notifications:
   # Users' webhooks may go to private, loopback or in-cluster addresses and use plain http (for
   # example an ntfy or Mattermost inside the network). Off: only https to public addresses, so a

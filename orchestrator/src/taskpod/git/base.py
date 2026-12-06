@@ -98,6 +98,24 @@ class Feedback:
     state: str | None = None  # a review's state: approved, changes_requested, commented
 
 
+@dataclass(frozen=True)
+class Issue:
+    """An open issue (not a pull request) that carries the intake label (BUILD_SPEC 15.4)."""
+    repo: str
+    number: int
+    title: str
+    body: str
+    url: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class LabelEvent:
+    """The latest time the intake label was added to an issue, and who added it."""
+    id: int
+    actor: str  # GitHub login
+
+
 # git check-ref-format: characters that may never appear in a ref name.
 _REF_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 
@@ -119,6 +137,8 @@ def valid_ref_name(name: str) -> bool:
 
 # Taskpod's own revision comments start with this, so they are never fed back as review feedback.
 REVISION_MARKER = "<!-- taskpod-revision"
+# Taskpod's comments on issues it took in (BUILD_SPEC 15.4); never part of a task's prompt.
+INTAKE_MARKER = "<!-- taskpod-intake"
 
 _PR_URL = re.compile(r"/pull/(\d+)/?$")
 
@@ -157,6 +177,25 @@ class GitHost(Protocol):
 
     async def comment_on_pull_request(self, repo: str, number: int, body: str, marker: str) -> None:
         """Add a conversation comment, unless one containing `marker` exists already."""
+        ...
+
+    async def labeled_issues(self, repo: str, label: str) -> list[Issue]:
+        """Open issues (no pull requests) with `label`, at most MAX_PAGES pages. Needs Issues: read."""
+        ...
+
+    async def label_event(self, repo: str, number: int, label: str) -> LabelEvent | None:
+        """The latest `labeled` event of `label` on the issue, None if there is none."""
+        ...
+
+    async def issue_comments(self, repo: str, number: int) -> list[Feedback]:
+        """Comments on an issue by people with write access, oldest first, without Taskpod's own."""
+        ...
+
+    async def comment_on_issue(self, repo: str, number: int, body: str, marker: str) -> bool:
+        """Comment unless a comment with `marker` exists. False when the App may not write issues."""
+        ...
+
+    async def default_branch(self, repo: str) -> str:
         ...
 
     async def delete_branch(self, repo: str, branch: str) -> bool:

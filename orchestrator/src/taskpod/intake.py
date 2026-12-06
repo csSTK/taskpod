@@ -1,0 +1,164 @@
+"""Issue intake (BUILD_SPEC 15.4): an issue labelled `TASKPOD_INTAKE_LABEL` becomes a task.
+
+The GitHub App has no webhook, so the worker polls the allowed repositories every
+`intake_poll_seconds` for open issues with the label. For each issue it reads who added the label
+last (the `labeled` event): adding a label needs triage access to the repository, so that is the
+person who asked for the work. The task runs as the Taskpod user who linked that GitHub login, on
+their own Claude token; there is no way to make it run as anyone else.
+
+Each label event is handled once (`intake_items`): removing the label and adding it again asks
+for a new task. Taskpod comments on the issue with the task's link, or with why it did not start
+one, when the App may write issues.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from taskpod import service
+from taskpod.db.models import IntakeItem, IntakeRecord, User
+from taskpod.git.base import INTAKE_MARKER, Feedback, GitHostError, Issue
+from taskpod.logs import audit
+from taskpod.repos import RepoCatalog
+
+log = logging.getLogger("taskpod.intake")
+
+SOURCE = "github_issue"
+MAX_PROMPT = 60_000
+MAX_COMMENTS = 30
+# What the last poll found, for the admin page. One process runs the worker.
+STATUS: dict = {"label": "", "at": None, "repos": 0, "errors": [], "created": 0}
+
+
+def build_prompt(issue: Issue, actor: str, comments: list[Feedback]) -> str:
+    parts = [issue.title.strip(), "", issue.body.strip() or "_The issue has no description._", "", "---",
+             f"GitHub issue {issue.repo}#{issue.number} ({issue.url}), handed to Taskpod by @{actor}."]
+    if comments:
+        parts += ["", "Comments by people with write access to the repository, oldest first:"]
+        for c in comments[-MAX_COMMENTS:]:
+            parts += ["", f"**@{c.author}** ({c.at:%Y-%m-%d}):", c.body]
+    prompt = "\n".join(parts)
+    return prompt if len(prompt) <= MAX_PROMPT else prompt[:MAX_PROMPT] + "\n\n[cut: the issue is longer]"
+
+
+def closes_line(task) -> str | None:
+    """`Closes #12` for the PR body of a task from an issue of the same repository."""
+    if task.source != SOURCE or not task.source_ref:
+        return None
+    repo, _, number = task.source_ref.rpartition("#")
+    return f"Closes #{number}" if repo.lower() == task.repo.lower() else f"Closes {task.source_ref}"
+
+
+def _comment(outcome: str, actor: str, label: str, link: str | None, detail: str = "") -> str:
+    if outcome == IntakeItem.CREATED:
+        return (f"Taskpod started a task for @{actor}: {link}\n\n"
+                "Its pull request will close this issue when it is merged.")
+    if outcome == IntakeItem.UNLINKED:
+        return (f"@{actor} added the `{label}` label, but no Taskpod user has linked the GitHub account "
+                f"`{actor}`. Link it on Taskpod's **My token** page, then remove the label and add it again.")
+    if outcome == IntakeItem.NOT_READY:
+        return (f"@{actor} added the `{label}` label, but Taskpod cannot start a task for you yet: {detail} "
+                "Then remove the label and add it again.")
+    return f"@{actor} added the `{label}` label, but Taskpod did not start a task: {detail}"
+
+
+class Intake:
+    def __init__(self, settings, sessions, git, catalog: RepoCatalog | None = None):
+        self.settings = settings
+        self.sessions = sessions
+        self.git = git
+        self.catalog = catalog or RepoCatalog(settings, git)
+        self._seen: dict[tuple[str, int], datetime] = {}  # issue -> updated_at already looked at
+
+    async def poll(self) -> int:
+        """One pass over the allowed repositories. Returns the number of tasks created."""
+        label = self.settings.intake_label
+        if not label:
+            return 0
+        repos = await self.catalog.available()
+        errors, created = [], 0
+        for repo in repos:
+            try:
+                issues = await self.git.labeled_issues(repo, label)
+            except GitHostError as exc:
+                errors.append(f"{repo}: {exc}")
+                continue
+            for issue in issues:
+                try:
+                    created += await self._issue(issue, label)
+                except GitHostError as exc:
+                    errors.append(f"{repo}#{issue.number}: {exc}")
+        STATUS.update(label=label, at=datetime.now(timezone.utc), repos=len(repos), errors=errors[:20],
+                      created=STATUS.get("created", 0) + created)
+        if errors:
+            log.warning("issue intake had errors", extra={"errors": errors[:5]})
+        return created
+
+    async def _issue(self, issue: Issue, label: str) -> int:
+        seen_key = (issue.repo.lower(), issue.number)
+        if self._seen.get(seen_key) == issue.updated_at:
+            return 0
+        event = await self.git.label_event(issue.repo, issue.number, label)
+        if event is None or not event.actor:
+            self._seen[seen_key] = issue.updated_at
+            return 0
+        ref = f"{issue.repo}#{issue.number}"
+        key = f"{ref}@{event.id}"
+        async with self.sessions() as s:
+            done = (await s.execute(select(IntakeRecord.id).where(IntakeRecord.key == key))).first()
+        if done:
+            self._seen[seen_key] = issue.updated_at
+            return 0
+
+        actor = event.actor
+        try:
+            outcome, detail, task_id = await self._create(issue, actor, ref, key)
+            if outcome != IntakeItem.CREATED:
+                async with self.sessions() as s, s.begin():
+                    s.add(IntakeRecord(source=SOURCE, key=key, ref=ref, actor=actor, outcome=outcome))
+        except IntegrityError:
+            return 0  # handled by another worker meanwhile
+        audit(log, "issue_intake", ref=ref, actor=actor, outcome=outcome,
+              task_id=str(task_id) if task_id else None)
+        link = None
+        if task_id:
+            base = self.settings.public_url
+            link = f"{base}/tasks/{task_id}" if base else f"Taskpod task `{task_id}`"
+        body = f"{INTAKE_MARKER} {key} -->\n" + _comment(outcome, actor, label, link, detail)
+        try:
+            await self.git.comment_on_issue(issue.repo, issue.number, body, f"{INTAKE_MARKER} {key} -->")
+        except GitHostError as exc:
+            log.warning("could not comment on the issue", extra={"ref": ref, "error": str(exc)})
+        self._seen[seen_key] = issue.updated_at
+        return 1 if outcome == IntakeItem.CREATED else 0
+
+    async def _create(self, issue: Issue, actor: str, ref: str, key: str):
+        """(outcome, detail, task id). A created task and its intake record share one transaction,
+        so a crash cannot leave a task that the next poll would create again."""
+        async with self.sessions() as s:
+            user = (await s.execute(select(User).where(User.github_login == actor.lower()))).scalar_one_or_none()
+        if user is None:
+            return IntakeItem.UNLINKED, "", None
+        if user.accepted_notice_at is None:
+            return IntakeItem.NOT_READY, "log in to Taskpod once and accept the usage notice.", None
+        if not user.has_token:
+            return IntakeItem.NOT_READY, "save your Claude token on Taskpod's **My token** page.", None
+        base = await self.git.default_branch(issue.repo)
+        comments = await self.git.issue_comments(issue.repo, issue.number)
+        async with self.sessions() as s:
+            try:
+                async with s.begin():
+                    user = await s.get(User, user.id)
+                    task = await service.create_task(
+                        s, self.settings, user, repo_name=issue.repo, title=issue.title or f"Issue #{issue.number}",
+                        prompt=build_prompt(issue, actor, comments), base_branch=base)
+                    task.source, task.source_ref, task.source_url = SOURCE, ref, issue.url
+                    s.add(IntakeRecord(source=SOURCE, key=key, ref=ref, actor=actor,
+                                       outcome=IntakeItem.CREATED, task_id=task.id))
+                    return IntakeItem.CREATED, "", task.id
+            except service.ServiceError as exc:
+                return "rejected", exc.message, None

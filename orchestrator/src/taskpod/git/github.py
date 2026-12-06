@@ -15,8 +15,9 @@ from urllib.parse import quote
 import httpx
 import jwt
 
-from taskpod.git.base import (REVISION_MARKER, AppInfo, CheckStatus, Comparison, Feedback, GitHostError,
-                              MergeRefused, PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
+from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, CheckStatus, Comparison, Feedback,
+                              GitHostError, Issue, LabelEvent, MergeRefused, PullRequestSpec, PullRequestState,
+                              PushRules, Release, valid_ref_name)
 
 # Only feedback from people with write access to the repository reaches the agent: on a public
 # repository anyone can comment, and the run uses the submitter's Claude seat and push token.
@@ -215,6 +216,61 @@ class GitHubApp:
         if resp.status_code != 201:
             raise GitHostError(f"could not comment on pull request #{number} (HTTP {resp.status_code}) "
                                f"{_message(resp)}".strip())
+
+    # Issue intake (BUILD_SPEC 15.4)
+
+    async def labeled_issues(self, repo: str, label: str) -> list[Issue]:
+        token = await self._installation_token(repo, {"issues": "read"})
+        found: list[Issue] = []
+        for page in range(1, MAX_PAGES + 1):
+            resp = await self._request("GET", f"/repos/{repo}/issues", token,
+                                       params={"labels": label, "state": "open", "per_page": 100, "page": page})
+            if resp.status_code != 200:
+                raise GitHostError(f"could not list issues of {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
+            batch = resp.json()
+            for i in batch:
+                if not isinstance(i, dict) or i.get("pull_request"):  # the issues API lists PRs too
+                    continue
+                found.append(Issue(repo=repo, number=int(i["number"]), title=str(i.get("title") or ""),
+                                   body=str(i.get("body") or ""), url=str(i.get("html_url") or ""),
+                                   updated_at=datetime.fromisoformat(str(i["updated_at"]).replace("Z", "+00:00"))))
+            if len(batch) < 100:
+                break
+        return found
+
+    async def label_event(self, repo: str, number: int, label: str) -> LabelEvent | None:
+        token = await self._installation_token(repo, {"issues": "read"})
+        latest = None
+        for e in await self._list(f"/repos/{repo}/issues/{number}/events", token):
+            if e.get("event") == "labeled" and str((e.get("label") or {}).get("name", "")).lower() == label.lower():
+                latest = LabelEvent(id=int(e["id"]), actor=str((e.get("actor") or {}).get("login") or ""))
+        return latest
+
+    async def issue_comments(self, repo: str, number: int) -> list[Feedback]:
+        token = await self._installation_token(repo, {"issues": "read"})
+        found = [_feedback(c, "comment", c.get("created_at"), (c.get("body") or "").strip())
+                 for c in await self._list(f"/repos/{repo}/issues/{number}/comments", token)]
+        return sorted((f for f in found if f is not None and f.body and INTAKE_MARKER not in f.body),
+                      key=lambda f: f.at)
+
+    async def comment_on_issue(self, repo: str, number: int, body: str, marker: str) -> bool:
+        token = await self._installation_token(repo, {"issues": "read"}, {"issues": "write"})
+        url = f"/repos/{repo}/issues/{number}/comments"
+        if any(marker in (c.get("body") or "") for c in await self._list(url, token)):
+            return True
+        resp = await self._request("POST", url, token, json={"body": body})
+        if resp.status_code == 403:
+            return False  # the installation has Issues: read only
+        if resp.status_code != 201:
+            raise GitHostError(f"could not comment on issue #{number} (HTTP {resp.status_code}) {_message(resp)}".strip())
+        return True
+
+    async def default_branch(self, repo: str) -> str:
+        token = await self._installation_token(repo, {"metadata": "read"})
+        resp = await self._request("GET", f"/repos/{repo}", token)
+        if resp.status_code != 200:
+            raise GitHostError(f"could not read {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
+        return str(resp.json().get("default_branch") or "main")
 
     async def delete_branch(self, repo: str, branch: str) -> bool:
         if not branch.startswith("claude/"):
