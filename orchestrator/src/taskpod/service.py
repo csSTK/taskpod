@@ -108,6 +108,7 @@ def me(user: User, settings: Settings) -> dict:
         "accepted_notice": user.accepted_notice_at is not None,
         "webhook_host": user.notify_webhook_host,  # never the URL
         "github_login": user.github_login,
+        "jira_account": user.jira_account,
     }
 
 
@@ -218,6 +219,21 @@ async def set_github_login(s: AsyncSession, user: User, login: str | None) -> No
         raise ServiceError(409, "login_taken", f"Another Taskpod user linked {login}. Ask an admin if that is wrong.")
     user.github_login = login
     audit(log, "github_login_linked", user_id=str(user.id), login=login)
+
+
+async def set_jira_account(s: AsyncSession, user: User, value: str | None) -> None:
+    """Link (or with an empty value unlink) the Jira account whose labels start tasks as this user."""
+    from taskpod import jira
+    try:
+        account = jira.parse_account(value or "")
+    except ValueError as exc:
+        raise ServiceError(422, "invalid_jira_account", str(exc)) from None
+    if account:
+        other = (await s.execute(select(User.id).where(User.jira_account == account, User.id != user.id))).first()
+        if other:
+            raise ServiceError(409, "account_taken", "Another Taskpod user linked this Jira account. Ask an admin if that is wrong.")
+    user.jira_account = account
+    audit(log, "jira_account_linked" if account else "jira_account_unlinked", user_id=str(user.id))
 
 
 async def save_webhook(settings: Settings, user: User, url: str) -> None:

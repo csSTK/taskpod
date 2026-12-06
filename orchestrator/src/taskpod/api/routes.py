@@ -43,6 +43,10 @@ class GitHubLoginBody(Strict):
     login: str = Field(default="", max_length=100)
 
 
+class JiraAccountBody(Strict):
+    account: str = Field(default="", max_length=300)
+
+
 class WebhookBody(Strict):
     url: str = Field(max_length=4096)
 
@@ -217,6 +221,15 @@ async def put_github_login(request: Request, body: GitHubLoginBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         await service.set_github_login(s, user, body.login)
+        return service.me(user, request.app.state.settings)
+
+
+@router.put("/api/me/jira")
+async def put_jira_account(request: Request, body: JiraAccountBody):
+    """Link the Jira account for Jira intake (BUILD_SPEC 15.4); an empty value unlinks it."""
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        await service.set_jira_account(s, user, body.account)
         return service.me(user, request.app.state.settings)
 
 

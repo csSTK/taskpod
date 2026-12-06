@@ -101,6 +101,16 @@ spec:
             - {name: TASKPOD_EVENT_RETENTION_DAYS, value: {{ .Values.sandbox.eventRetentionDays | quote }}}
             - {name: TASKPOD_INTAKE_LABEL, value: {{ .Values.intake.github.label | quote }}}
             - {name: TASKPOD_INTAKE_POLL_SECONDS, value: {{ .Values.intake.github.pollSeconds | quote }}}
+            {{- with .Values.intake.jira }}
+            {{- if and .url .email .apiTokenSecretRef .projects }}
+            - {name: TASKPOD_JIRA_URL, value: {{ .url | quote }}}
+            - {name: TASKPOD_JIRA_EMAIL, value: {{ .email | quote }}}
+            - {name: TASKPOD_JIRA_LABEL, value: {{ .label | quote }}}
+            - {name: TASKPOD_JIRA_PROJECTS, value: {{ toJson .projects | quote }}}
+            - name: TASKPOD_JIRA_API_TOKEN
+              valueFrom: {secretKeyRef: {name: {{ .apiTokenSecretRef | quote }}, key: api-token}}
+            {{- end }}
+            {{- end }}
             - {name: TASKPOD_NOTIFY_ALLOW_PRIVATE_HOSTS, value: {{ .Values.notifications.allowPrivateHosts | quote }}}
             {{- with .Values.sandbox.resources }}
             - {name: TASKPOD_SANDBOX_RESOURCES, value: {{ toJson . | quote }}}

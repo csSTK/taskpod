@@ -14,7 +14,7 @@ from starlette.datastructures import UploadFile
 
 from sqlalchemy import select
 
-from taskpod import attachments, intake, notifications, partial, releases, revise, usage, wavework
+from taskpod import attachments, intake, jira, notifications, partial, releases, revise, usage, wavework
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service
@@ -590,6 +590,23 @@ async def token_github(request: Request):
     return back("/token")
 
 
+@router.post("/token/jira")
+async def token_jira(request: Request):
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                await service.set_jira_account(s, user, str(form.get("account", "")))
+        except ServiceError as exc:
+            if exc.code == "csrf":
+                raise
+            async with _db(request) as s2:
+                return render(request, "token.html", await page_user(request, s2), error=exc.message,
+                              status=exc.status)
+    return back("/token")
+
+
 @router.post("/token/delete")
 async def token_delete(request: Request):
     async with _db(request) as s, s.begin():
@@ -641,7 +658,7 @@ async def _render_admin(request: Request, s, user: User, *, refresh: bool = Fals
     tasks = await service.visible_tasks(s, user, all_users=True)
     report = await request.app.state.preflight_report()
     return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
-                  intake_status=intake.STATUS, intake_recent=await _intake_recent(s),
+                  intake_status=intake.STATUS, intake_recent=await _intake_recent(s), jira_status=jira.STATUS,
                   task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                   usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
                   preflight=report, repositories=await request.app.state.repos.overview(report, refresh=refresh),

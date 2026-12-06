@@ -22,7 +22,13 @@ Newest milestone first.
   issue body, not for every comment on a public issue.
 - **Default branch, not `main`.** Issues name no branch; the repository's default branch is what a
   developer would start from.
-- **Jira** follows as its own change (0.2.2).
+- **Jira** (0.2.2): v3 endpoints taken from Atlassian's OpenAPI document (`swagger-v3.v3.json`),
+  since the reference pages render only in a browser. `search/jql` because `/search` is marked
+  deprecated there. Users link an account ID rather than an email, because the document says
+  `emailAddress` may be null by privacy settings. Per-project repository mapping in Helm values:
+  Jira issues name no repository, and a component or label convention would be per-team policy.
+  One service account (email + API token) reads and comments; users' own Jira credentials are
+  never needed. No `Closes`: the PR links the issue; closing it stays with the team's workflow.
 
 ## Notifications
 

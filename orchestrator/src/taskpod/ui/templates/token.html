@@ -40,4 +40,17 @@
   <p class="muted">Leave it empty and save to unlink.</p>
 </section>
 {% endif %}
+{% if settings.jira_enabled %}
+<section class="card narrow" id="jira-link">
+  <h2>Jira account</h2>
+  <p>When you add the label <code>{{ settings.jira_label }}</code> to a Jira issue of {{ settings.jira_projects|join(", ") }}, Taskpod starts a task for it as you. Link your Jira account: paste your Jira profile URL (click your avatar, <em>Profile</em>) or account ID. Your email works too, if Jira shows it to others.</p>
+  {% if me.jira_account %}<p id="jira-state">Linked: <code>{{ me.jira_account }}</code>.</p>{% else %}<p id="jira-state">No Jira account linked.</p>{% endif %}
+  <form method="post" action="/token/jira">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Jira profile URL, account ID or email <input name="account" value="{{ me.jira_account or '' }}" autocomplete="off"></label>
+    <button type="submit">Save</button>
+  </form>
+  <p class="muted">Leave it empty and save to unlink.</p>
+</section>
+{% endif %}
 {% endblock %}

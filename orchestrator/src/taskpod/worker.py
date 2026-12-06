@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from taskpod import attachments, early_death, intake, merging, metrics, notifications, partial, revise, scope, usage, vault
+from taskpod import attachments, early_death, intake, jira, merging, metrics, notifications, partial, revise, scope, usage, vault
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
@@ -146,7 +146,7 @@ class Worker:
 
     async def run_forever(self) -> None:
         log.info("reconcile loop started", extra={"interval": self.settings.reconcile_interval_seconds})
-        if self.settings.intake_label:  # its own loop: a slow GitHub must not delay task steps
+        if self.settings.intake_label or self.settings.jira_enabled:  # own loop: a slow host must not delay tasks
             self._intake_task = asyncio.create_task(self.run_intake_forever())
         while True:
             try:
@@ -156,14 +156,19 @@ class Worker:
             await asyncio.sleep(self.settings.reconcile_interval_seconds)
 
     async def run_intake_forever(self) -> None:
-        intake_ = intake.Intake(self.settings, self.sessions, self.git)
-        log.info("issue intake started", extra={"label": self.settings.intake_label,
+        sources = []
+        if self.settings.intake_label:
+            sources.append(intake.Intake(self.settings, self.sessions, self.git))
+        if self.settings.jira_enabled:
+            sources.append(jira.JiraIntake(self.settings, self.sessions, self.git))
+        log.info("issue intake started", extra={"label": self.settings.intake_label, "jira": self.settings.jira_enabled,
                                                 "interval": self.settings.intake_poll_seconds})
         while True:
-            try:
-                await intake_.poll()
-            except Exception:
-                log.exception("issue intake failed")
+            for source in sources:
+                try:
+                    await source.poll()
+                except Exception:
+                    log.exception("issue intake failed", extra={"source": type(source).__name__})
             await asyncio.sleep(self.settings.intake_poll_seconds)
 
     async def tick(self) -> None:
