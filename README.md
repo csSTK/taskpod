@@ -126,9 +126,30 @@ docker build -t <registry>/taskpod-runner-wavework:0.2.4 -f runner/Dockerfile.wa
   --build-arg BASE_IMAGE=<registry>/taskpod-runner:0.2.4 runner   # only for the wavework pipeline
 ```
 
-The runner image is the sandbox. Teams can extend it with their language toolchains. The contract
-is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
-[`runner/entrypoint.sh`](runner/entrypoint.sh).
+The runner image is the sandbox. It has no language toolchains; every release also publishes
+`taskpod-runner-node`, `-python`, `-jvm` and `-go` ([runner/images](runner/images/README.md)). Use
+one for all tasks (`image.runner`) or per repository:
+
+```yaml
+sandbox:
+  repoImages:
+    your-org/web: ghcr.io/csstk/taskpod-runner-node:0.2.4
+    your-org/api: ghcr.io/csstk/taskpod-runner-python:0.2.4
+egress:
+  extraHosts: [registry.npmjs.org, pypi.org, files.pythonhosted.org]
+```
+
+Teams can also build their own image. The contract is that the image provides `git`, `claude` and
+`/entrypoint.sh` behaving like [`runner/entrypoint.sh`](runner/entrypoint.sh).
+
+### Per-repository setup
+
+A repository can prepare the sandbox itself with `.taskpod/setup.sh`: Taskpod runs it with `bash`
+after the clone and before the agent, for example `pnpm install --frozen-lockfile` or
+`uv sync`. It may take up to 15 minutes (`sandbox.setupTimeoutSeconds`). If it fails, the task
+still runs and the agent is told what failed. Files it creates that Git does not ignore are kept
+out of the commit. Downloads go through the egress proxy, so the registries must be in
+`egress.extraHosts`.
 
 ### Important values
 
@@ -144,6 +165,7 @@ is that the image provides `git`, `claude` and `/entrypoint.sh` behaving like
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
 | `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
+| `sandbox.repoImages` | `{}` | Per `"owner/name"`: the image its tasks run in, e.g. a toolchain image |
 | `sandbox.env`, `sandbox.repoEnv` | `{}` | Extra environment variables for task pods, for all repositories or per `"owner/name"` (wins over `env`). Not secret. Taskpod's own names (`TASKPOD_*`, `ANTHROPIC_*`, `CLAUDE_CODE_*`, proxy variables, `HOME`, `PATH`) are rejected. See [Tests with a database](#tests-with-a-database) |
 | `sandbox.planLimitMaxResumes` | `6` | How often a task that hit the Claude plan limit resumes on its own after the reset; `0` fails it at once |
 | `sandbox.planLimitRetrySeconds` | `3600` | Wait before resuming when Claude Code reports no reset time |

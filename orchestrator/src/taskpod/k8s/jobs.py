@@ -207,7 +207,7 @@ def _merge_fix(task: Task) -> bool:
 def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
                  attachments: Sequence[Mounted] = ()) -> dict:
     name = sandbox_name(task)
-    image = settings.runner_image_wavework if task.pipeline == "wavework" else settings.runner_image
+    image = settings.image_for(task.repo, task.pipeline)
 
     # The Claude credential is a mounted file, not an environment variable (TASKPOD_MODEL_AUTH says
     # which kind): the runner hands it to the claude process alone, through a file descriptor, so
@@ -235,6 +235,7 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
         "TASKPOD_BASE_BRANCH": task.base_branch,
         "TASKPOD_WORK_BRANCH": task.work_branch,
         "TASKPOD_MAX_TURNS": str(settings.scope_max_turns if task.pipeline == "scope" else settings.max_turns),
+        "TASKPOD_SETUP_TIMEOUT_SECONDS": str(settings.setup_timeout_seconds),
         "TASKPOD_TITLE": task.title,
         "TASKPOD_GIT_AUTHOR_NAME": settings.git_author_name,
         "TASKPOD_GIT_AUTHOR_EMAIL": settings.git_author_email,

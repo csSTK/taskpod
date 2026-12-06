@@ -590,6 +590,48 @@ sandbox_extra_env_note() {
   SANDBOX_NOTE="${SANDBOX_NOTE} The installation sets these environment variables for this \
 repository, usually for its tests: ${TASKPOD_EXTRA_ENV//,/, }."
 }
+# Per-repository setup (BUILD_SPEC 10.3): the repository's own TASKPOD_SETUP_SCRIPT
+# (.taskpod/setup.sh), run with bash in the repository after the clone and before the agent, at
+# most TASKPOD_SETUP_TIMEOUT_SECONDS. Its failure does not fail the task: SETUP_NOTE tells the
+# agent. New untracked files it leaves (dependencies, caches) are excluded from the commit through
+# .git/info/exclude; it should write only ignored files anyway.
+SETUP_SCRIPT="${TASKPOD_SETUP_SCRIPT:-.taskpod/setup.sh}"
+SETUP_TIMEOUT="${TASKPOD_SETUP_TIMEOUT_SECONDS:-900}"
+SETUP_NOTE=""
+run_setup() {
+  local out="$WORKDIR/setup.log" code=0 path changed
+  [ -f "$SETUP_SCRIPT" ] || return 0
+  step setup "Run ${SETUP_SCRIPT}"
+  log "running ${SETUP_SCRIPT} (at most ${SETUP_TIMEOUT}s)"
+  if timeout --kill-after=10 "$SETUP_TIMEOUT" bash "$SETUP_SCRIPT" < /dev/null 2>&1 | tee "$out"; then
+    code=0
+  else
+    code=$?
+  fi
+  while IFS= read -r path; do
+    [ -n "$path" ] && printf '/%s\n' "$path" >> .git/info/exclude
+  done < <(git status --porcelain --untracked-files=normal | sed -n 's/^?? //p')
+  changed="$(git diff --name-only | head -n 20 | tr '\n' ' ')"
+  if [ "$code" = 0 ]; then
+    log "${SETUP_SCRIPT} finished"
+    SETUP_NOTE="The repository's setup script ${SETUP_SCRIPT} ran before you started (its output is in ${out})."
+  else
+    if [ "$code" = 124 ]; then
+      log "warning: ${SETUP_SCRIPT} was stopped after ${SETUP_TIMEOUT}s"
+    else
+      log "warning: ${SETUP_SCRIPT} failed with exit code ${code}"
+    fi
+    SETUP_NOTE="The repository's setup script ${SETUP_SCRIPT} failed (exit code ${code}; 124 means it \
+hit its time limit), so dependencies may be missing. Its output is in ${out}; its last lines: \
+$(tail -n 15 "$out" | tr '\n' ' ' | cut -c1-1500)"
+  fi
+  if [ -n "$changed" ]; then
+    log "warning: ${SETUP_SCRIPT} changed tracked files: ${changed}"
+    SETUP_NOTE="${SETUP_NOTE} It changed these tracked files, which will be part of your change unless you \
+restore them: ${changed}"
+  fi
+}
+
 # ---- scope pipeline: one agent turn of a scoping chat (BUILD_SPEC 15.1) ----
 # Read-only: the Git token can only read, the edit tools are disabled and nothing is pushed.
 # The prompt file holds the whole conversation; the agent ends with a TASKPOD_SCOPE line,
@@ -667,6 +709,8 @@ if [ "${TASKPOD_MERGE_BASE:-}" = "1" ]; then
 fi
 
 if [ -n "$RUN_AGENT" ]; then
+run_setup
+[ -z "$SETUP_NOTE" ] || SANDBOX_NOTE="${SANDBOX_NOTE} ${SETUP_NOTE}"
 # 3. Run Claude Code headless. Fixed instructions wrap the task text.
 TASK_PROMPT="$(
   cat <<'EOF'

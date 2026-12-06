@@ -477,7 +477,7 @@ class Worker:
 
     async def _create_job(self, s: AsyncSession, task: Task) -> None:
         settings = self.settings
-        if task.pipeline == "wavework" and not settings.runner_image_wavework:
+        if task.pipeline == "wavework" and not settings.image_for(task.repo, "wavework"):
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
                                "No runner image is configured for the wavework pipeline")
             return

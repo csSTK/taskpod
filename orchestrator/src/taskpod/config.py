@@ -31,6 +31,17 @@ class ConfigError(Exception):
     pass
 
 
+def _repo_images(value: dict) -> dict[str, str]:
+    out = {}
+    for repo, image in value.items():
+        if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", str(repo)):
+            raise ConfigError(f"TASKPOD_SANDBOX_REPO_IMAGES: {repo!r} is not owner/name")
+        if not isinstance(image, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$", image):
+            raise ConfigError(f"TASKPOD_SANDBOX_REPO_IMAGES[{repo}] is not an image reference")
+        out[str(repo)] = image
+    return out
+
+
 def _jira_url(raw: str) -> str:
     url = raw.strip().rstrip("/")
     if url and not re.match(r"^https://[A-Za-z0-9.-]+(:[0-9]+)?$", url):
@@ -261,6 +272,10 @@ class Settings:
     sandbox_resources: dict = field(default_factory=dict)
     sandbox_env: dict[str, str] = field(default_factory=dict)
     sandbox_repo_env: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Per repository ("owner/name"): the image its tasks run in instead of image.runner /
+    # image.runnerWavework, e.g. a toolchain image (runner/images) or a team's own.
+    sandbox_repo_images: dict[str, str] = field(default_factory=dict)
+    setup_timeout_seconds: int = 900  # the repository's .taskpod/setup.sh (BUILD_SPEC 10.3)
     branch_retention_days: int = 7
     event_retention_days: int = 30
     needs_input_days: int = 14
@@ -385,6 +400,8 @@ class Settings:
             jira_projects=_jira_projects(_json_object(env, "TASKPOD_JIRA_PROJECTS")),
             sandbox_resources=_resources(_json_object(env, "TASKPOD_SANDBOX_RESOURCES")),
             sandbox_env=_env_vars(_json_object(env, "TASKPOD_SANDBOX_ENV"), "TASKPOD_SANDBOX_ENV"),
+            setup_timeout_seconds=_int(env, "TASKPOD_SETUP_TIMEOUT_SECONDS", 900, minimum=30),
+            sandbox_repo_images=_repo_images(_json_object(env, "TASKPOD_SANDBOX_REPO_IMAGES")),
             sandbox_repo_env={
                 repo: _env_vars(repo_vars, f"TASKPOD_SANDBOX_REPO_ENV[{repo}]")
                 for repo, repo_vars in _json_object(env, "TASKPOD_SANDBOX_REPO_ENV").items()
@@ -406,6 +423,14 @@ class Settings:
     def sandbox_env_for(self, repo: str) -> dict[str, str]:
         """Extra env for a task pod: sandbox.env, with sandbox.repoEnv of that repo on top."""
         return {**self.sandbox_env, **self.sandbox_repo_env.get(repo, {})}
+
+    def image_for(self, repo: str, pipeline: str) -> str:
+        """The task pod image: sandbox.repoImages of the repository, else the pipeline's image."""
+        found = self.sandbox_repo_images.get(repo) or next(
+            (img for r, img in self.sandbox_repo_images.items() if r.lower() == repo.lower()), None)
+        if found:
+            return found
+        return self.runner_image_wavework if pipeline == "wavework" else self.runner_image
 
     def timeout_for(self, pipeline: str) -> int:
         if pipeline == "scope":
