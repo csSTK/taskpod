@@ -14,7 +14,7 @@ from starlette.datastructures import UploadFile
 
 from sqlalchemy import select
 
-from taskpod import attachments, intake, jira, notifications, partial, releases, revise, usage, wavework
+from taskpod import attachments, dashboard, intake, jira, notifications, partial, releases, revise, usage, wavework
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service
@@ -233,6 +233,16 @@ async def tasks_submit(request: Request):
                               repos=await request.app.state.repos.available(), status=exc.status,
                               candidates=await service.dependency_candidates(s2, user),
                               templates=await service.list_templates(s2, user))
+
+
+# Dashboard (BUILD_SPEC 15, "Dashboard")
+
+@router.get("/dashboard")
+async def dashboard_page(request: Request, days: int = 30):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        data = await dashboard.build(s, user, repo.now(), days)
+        return render(request, "dashboard.html", user, d=data, periods=dashboard.PERIODS)
 
 
 # Templates (BUILD_SPEC 15, "Templates")

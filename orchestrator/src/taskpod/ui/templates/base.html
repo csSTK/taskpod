@@ -21,6 +21,7 @@
       <nav aria-label="Main">
         <a href="/" {% if path == "/" or path.startswith("/tasks") %}aria-current="page"{% endif %}>Tasks</a>
         <a href="/scope" {% if path.startswith("/scope") %}aria-current="page"{% endif %}>Scope</a>
+        <a href="/dashboard" {% if path == "/dashboard" %}aria-current="page"{% endif %}>Dashboard</a>
         <a href="/token" {% if path == "/token" %}aria-current="page"{% endif %}>{{ "My API key" if credential_kind == "api_key" else "My token" }}</a>
         <a href="/notifications" {% if path == "/notifications" %}aria-current="page"{% endif %}>Notifications</a>
         {% if user.is_admin and settings.repo_releases %}<a href="/releases" {% if path == "/releases" %}aria-current="page"{% endif %}>Releases</a>{% endif %}

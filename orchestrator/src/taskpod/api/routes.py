@@ -323,6 +323,15 @@ async def create_batch(request: Request, body: BatchBody):
         return {"batch_id": str(tasks[0].batch_id), "tasks": [service.task_json(t) for t in tasks]}
 
 
+@router.get("/api/dashboard")
+async def get_dashboard(request: Request, days: int = 30):
+    """Team figures for the last `days` (7, 30 or 90): BUILD_SPEC 15, "Dashboard"."""
+    from taskpod import dashboard
+    async with _db(request) as s:
+        user = await _user(request, s)
+        return await dashboard.build(s, user, repo.now(), days)
+
+
 @router.get("/api/templates")
 async def get_templates(request: Request):
     async with _db(request) as s:

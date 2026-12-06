@@ -3,6 +3,17 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Dashboard
+
+- **Visible to everyone, per person only for admins.** Team figures help everyone decide what to
+  hand to Taskpod; a ranking of colleagues is a manager's view.
+- **Counted by submission date.** A task belongs to the period it was submitted in, whatever
+  happened later, so a period's numbers settle instead of moving with every merge.
+- **Merges on GitHub are polled for everyone**, not only for users with automation: otherwise
+  the merge rate would count only Taskpod's own Merge button. One PR read per task per 15
+  minutes, for 60 days, at most 40 per poll.
+- **Tables, no charts**: no chart library in the page, and the numbers are few.
+
 ## Templates and batches
 
 - **Templates are plain saved forms**, no placeholders: a template filled in by the form is easy
