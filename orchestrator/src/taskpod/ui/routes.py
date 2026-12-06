@@ -193,11 +193,26 @@ async def tasks_page(request: Request, status: str = "all"):
     async with _db(request) as s:
         user = await page_user(request, s)
         tasks, filters = _filtered(await service.visible_tasks(s, user), status)
+        repos = await request.app.state.repos.available()
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
                       task_usage=await usage.list_figures(s, [t.id for t in tasks]),
-                      repos=await request.app.state.repos.available(),
+                      repos=repos, getting_started=_getting_started(request, user, repos, filters[0]["count"]),
                       candidates=await service.dependency_candidates(s, user),
                       templates=await service.list_templates(s, user))
+
+
+def _getting_started(request: Request, user: User, repos: list[str], task_count: int) -> list[dict] | None:
+    """The first-run checklist on the Tasks page (BUILD_SPEC 15): None once every step is done."""
+    app_ready = getattr(request.app.state.git, "configured", True)
+    steps = [
+        {"done": app_ready, "text": "Create the GitHub App" if user.is_admin else "An admin creates the GitHub App",
+         "href": "/admin#github-app" if user.is_admin else None},
+        {"done": bool(repos), "text": "Install the App on a repository and allow it in git.allowedRepos"
+         if user.is_admin else "An admin adds a repository", "href": "/admin#repositories" if user.is_admin else None},
+        {"done": user.has_token, "text": "Save your Claude token (claude setup-token)", "href": "/token"},
+        {"done": task_count > 0, "text": "Submit your first task", "href": "#new-task"},
+    ]
+    return None if all(s["done"] for s in steps) else steps
 
 
 @router.post("/tasks")

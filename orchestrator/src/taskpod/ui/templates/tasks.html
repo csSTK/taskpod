@@ -8,6 +8,17 @@
   <a class="button secondary-link" href="/scope">Scope with agent</a>
 </div>
 
+{% if getting_started %}
+<section class="card" id="getting-started">
+  <h2>Get started</h2>
+  <ol class="checklist">
+    {% for step in getting_started %}
+    <li class="{{ 'done' if step.done else 'todo' }}">{% if step.done %}<span class="sr-only">Done: </span>{% endif %}{% if step.href and not step.done %}<a href="{{ step.href }}">{{ step.text }}</a>{% else %}{{ step.text }}{% endif %}</li>
+    {% endfor %}
+  </ol>
+  <p class="muted small">This list goes away once everything is set up. The <a href="https://github.com/csSTK/taskpod#install">README</a> explains each step.</p>
+</section>
+{% endif %}
 <details class="card new-task" id="new-task" {% if error or form or not filters[0].count %}open{% endif %}>
   <summary><span class="button">New task</span></summary>
   {% if not me.has_token %}

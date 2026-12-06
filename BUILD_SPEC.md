@@ -649,6 +649,15 @@ Server-rendered. Pages:
 
 There is no control to choose another user for a task.
 
+### Getting started
+
+Until every step is done, the Tasks page starts with a checklist: the GitHub App exists (admins:
+link to the Admin page's GitHub App section), at least one repository is available for tasks, the
+user saved their Claude token, and the user submitted a task. Each open step links to where it is
+done; non-admins see the first two as "An admin ...". `scripts/quickstart.sh` installs the
+published chart into a local kind cluster for a trial (`--repos`, `--version`, `--calico`,
+`--down`).
+
 ### Dashboard
 
 Page **Dashboard** (every user) and `GET /api/dashboard?days=7|30|90` (default 30): the tasks submitted in the period, by everyone. Totals: tasks (done, failed, cancelled, still active), pull requests (merged, closed unmerged, open), merge rate = merged / (merged + closed), median time from submission to the first pull request (the first attempt that ended `ok`) and to the merge, and the sum of Claude Code's API-equivalent cost of all attempts. The same per repository, per week (tasks, PRs opened, merged, cost of attempts ended that week), where tasks came from (form or API, GitHub issues, Jira), batches, automatic revisions and CI fixes, and failure reasons. Per person only for admins (`users` is `null` otherwise). Medians are nearest-rank, as on the admin page.
