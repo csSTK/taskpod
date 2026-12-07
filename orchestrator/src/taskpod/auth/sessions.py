@@ -30,6 +30,7 @@ from starlette.datastructures import FormData
 from starlette.requests import Request
 
 from taskpod import attachments
+from taskpod.auth import mfa
 from taskpod.db.models import ApiToken, User
 
 TOKEN_PREFIX = "tp_"
@@ -80,6 +81,28 @@ def login(request: Request, user: User) -> None:
     request.session.clear()  # a new session id and CSRF token on every login
     request.session.update({"uid": str(user.id), "at": int(time.time()), "ep": user.session_epoch or 0,
                             "csrf": secrets.token_urlsafe(32)})
+
+
+def start_mfa(request: Request, user: User) -> None:
+    """The password was right, a second factor is still due (auth/mfa.py). The session holds no
+    `uid` until then, so it counts as logged out everywhere else."""
+    request.session.clear()
+    request.session.update({"mfa_uid": str(user.id), "mfa_at": int(time.time()), "ep": user.session_epoch or 0,
+                            "csrf": secrets.token_urlsafe(32)})
+
+
+async def mfa_pending_user(request: Request, s) -> User | None:
+    """The user whose password was right and who still owes a code, or None (none, or too late)."""
+    uid, at = request.session.get("mfa_uid"), request.session.get("mfa_at")
+    if not uid or not isinstance(at, int) or time.time() - at > mfa.PENDING_SECONDS:
+        return None
+    try:
+        user = await s.get(User, uuid.UUID(uid))
+    except ValueError:
+        return None
+    if user is None or not mfa.enabled(user) or request.session.get("ep", 0) != (user.session_epoch or 0):
+        return None
+    return user
 
 
 async def logout(request: Request, s) -> None:

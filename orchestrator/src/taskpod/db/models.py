@@ -95,6 +95,17 @@ class User(Base):
     auto_revise_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Fixing failing checks: since when the user lets failed checks on their tasks' PRs start a fix.
     auto_fix_ci_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Two-factor authentication (BUILD_SPEC 14, auth/mfa.py), local accounts only. The TOTP
+    # secret, encrypted (vault, purpose "totp"); set but not enabled while the user sets it up.
+    mfa_secret: Mapped[str | None] = mapped_column(Text)
+    mfa_enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The time step of the last accepted code: a code is accepted once.
+    mfa_last_step: Mapped[int | None] = mapped_column(BigInteger)
+    # JSON list of the SHA-256 of the unused recovery codes.
+    mfa_recovery: Mapped[str | None] = mapped_column(Text)
+    # Wrong codes in a row, and until when codes are refused after too many.
+    mfa_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    mfa_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

@@ -111,6 +111,7 @@ def me(user: User, settings: Settings) -> dict:
         "jira_account": user.jira_account,
         "auto_revise": user.auto_revise_since is not None,
         "auto_fix_ci": user.auto_fix_ci_since is not None,
+        "mfa": user.mfa_enabled_at is not None,
     }
 
 

@@ -319,3 +319,5 @@ button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
   border: 1px solid var(--line); text-align: center; line-height: 22px; font-size: 12px; }
 .checklist li.done { color: var(--muted); text-decoration: line-through; }
 .checklist li.done::before { content: "\2713"; border-color: var(--accent); color: var(--accent); }
+.qr svg { display: block; margin: 8px 0; }
+pre.recovery-codes { columns: 2; font-size: 14px; background: var(--bg); padding: 8px 12px; }

@@ -719,3 +719,9 @@
     if (name && !name.value) name.value = o.textContent.replace(/ \(shared\)$/, "");
   });
 })();
+
+// Forms with data-confirm ask before they submit (inline handlers are blocked by the CSP).
+document.addEventListener("submit", (e) => {
+  const msg = e.target.dataset && e.target.dataset.confirm;
+  if (msg && !window.confirm(msg)) e.preventDefault();
+}, true);

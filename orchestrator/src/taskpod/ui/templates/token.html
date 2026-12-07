@@ -65,6 +65,59 @@
   {% endif %}
 </section>
 {% endif %}
+{% if mfa %}
+<section class="card narrow" id="mfa">
+  <h2>Two-factor authentication</h2>
+  {% if mfa_error %}<p class="error">{{ mfa_error }}</p>{% endif %}
+  {% if recovery_codes %}
+  <div class="notice" id="recovery-codes">
+    <p><strong>Recovery codes</strong>: save them now, they are not shown again. Each one logs you in once when you don't have your phone.</p>
+    <pre class="recovery-codes">{% for c in recovery_codes %}{{ c }}
+{% endfor %}</pre>
+  </div>
+  {% endif %}
+  {% if mfa.enabled %}
+  <p id="mfa-state">On. Logging in asks for a code from your authenticator app after your password. {{ mfa.recovery_left }} recovery code{{ "" if mfa.recovery_left == 1 else "s" }} left.</p>
+  <details>
+    <summary>New recovery codes</summary>
+    <form method="post" action="/token/mfa/recovery">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label>Code from your app <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="20" required></label>
+      <button type="submit">Make new recovery codes</button>
+      <p class="muted small">The old recovery codes stop working.</p>
+    </form>
+  </details>
+  <details>
+    <summary>Turn off</summary>
+    <form method="post" action="/token/mfa/disable">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <label>Code from your app or a recovery code <input name="code" autocomplete="one-time-code" maxlength="20" required></label>
+      <button type="submit" class="danger">Turn off two-factor authentication</button>
+    </form>
+  </details>
+  {% elif mfa.secret %}
+  <p>Scan the code with an authenticator app (for example 1Password, Bitwarden, Google Authenticator or Aegis), then type the 6-digit code it shows.</p>
+  <div class="qr">{{ mfa.qr | safe }}</div>
+  <p class="small">Can't scan it? Enter this key: <code id="mfa-secret">{{ mfa.secret }}</code></p>
+  <form method="post" action="/token/mfa/enable">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required autofocus></label>
+    <button type="submit">Turn on</button>
+  </form>
+  <form method="post" action="/token/mfa/cancel">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="link">Cancel</button>
+  </form>
+  {% else %}
+  <p id="mfa-state">Off. With two-factor authentication on, logging in also needs a code from an app on your phone, so your password alone is not enough.</p>
+  <form method="post" action="/token/mfa/setup">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Set up</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
 <section class="card narrow" id="api-tokens">
   <h2>API tokens</h2>
   <p>For the <code>taskpod</code> command line tool and scripts, which send it as <code>Authorization: Bearer …</code>. A token can do everything you can in Taskpod except make more tokens. Revoke it when you no longer use it.</p>

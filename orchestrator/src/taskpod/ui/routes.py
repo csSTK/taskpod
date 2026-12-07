@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,9 +19,9 @@ from taskpod import (accounts, attachments, dashboard, intake, jira, notificatio
                      usage, wavework)
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
-from taskpod import service
+from taskpod import service, vault
 from taskpod.api.routes import screenshot_response
-from taskpod.auth import local, sessions
+from taskpod.auth import local, mfa, sessions
 from taskpod.db import repo
 from taskpod.db.models import IntakeRecord, MergeState, ScopeStatus, TaskStatus, User
 from taskpod.git import app_setup
@@ -126,6 +127,36 @@ async def login_submit(request: Request):
         user = await local.authenticate(s, str(form.get("username", "")), str(form.get("password", "")))
         if user is None:
             return render(request, "login.html", error="Wrong user name or password.", status=401)
+        if mfa.enabled(user):
+            sessions.start_mfa(request, user)
+            return back("/login/mfa")
+        sessions.login(request, user)
+    return back("/")
+
+
+@router.get("/login/mfa")
+async def login_mfa_page(request: Request):
+    async with _db(request) as s:
+        if await sessions.mfa_pending_user(request, s) is None:
+            return back("/login")
+    return render(request, "login_mfa.html")
+
+
+@router.post("/login/mfa")
+async def login_mfa_submit(request: Request):
+    form = await sessions.read_form(request, max_files=0)
+    if not await sessions.csrf_ok(request):
+        return render(request, "login.html", error="Your session expired. Log in again.", status=403)
+    async with _db(request) as s, s.begin():
+        user = await sessions.mfa_pending_user(request, s)
+        if user is None:
+            request.session.clear()
+            return render(request, "login.html", error="That took too long. Log in again.", status=401)
+        try:
+            mfa.verify(_master_key(request), user, str(form.get("code", "")))
+        except mfa.MfaError as exc:
+            # Returned, not raised: the failure counter must be committed.
+            return render(request, "login_mfa.html", error=str(exc), status=401)
         sessions.login(request, user)
     return back("/")
 
@@ -571,9 +602,29 @@ async def scope_task(request: Request, scope_id: str):
 # Token
 # Token
 
+def _master_key(request: Request) -> bytes:
+    return vault.load_master_key(request.app.state.settings.master_key)
+
+
+def _mfa_context(request: Request, user: User) -> dict:
+    """Two-factor section of My token; local accounts only (OIDC: the identity provider's job)."""
+    if request.app.state.settings.auth_mode != "local" or not user.password_hash:
+        return {"mfa": None}
+    ctx = {"enabled": mfa.enabled(user), "recovery_left": mfa.recovery_left(user)}
+    secret = mfa.pending_secret(_master_key(request), user)
+    if secret:
+        uri = mfa.provisioning_uri(secret, user.subject)
+        ctx.update(secret=mfa.format_secret(secret), qr=mfa.qr_svg(uri), uri=uri)
+    return {"mfa": ctx}
+
+
 async def _render_token(request: Request, s, user: User, *, status: int = 200, **extra) -> HTMLResponse:
-    return render(request, "token.html", user, status=status, accounts=await service.list_accounts(s, user),
-                  max_accounts=accounts.MAX_SLOTS, api_tokens=await service.list_api_tokens(s, user), **extra)
+    resp = render(request, "token.html", user, status=status, accounts=await service.list_accounts(s, user),
+                  max_accounts=accounts.MAX_SLOTS, api_tokens=await service.list_api_tokens(s, user),
+                  **_mfa_context(request, user), **extra)
+    if resp.context.get("mfa") and (resp.context["mfa"].get("secret") or extra.get("recovery_codes")):
+        resp.headers["Cache-Control"] = "no-store"  # a secret or recovery codes on the page
+    return resp
 
 
 @router.get("/token")
@@ -700,6 +751,101 @@ async def api_token_create(request: Request):
         resp = await _render_token(request, s, user, new_api_token=plain, new_api_token_name=row.name)
         resp.headers["Cache-Control"] = "no-store"
         return resp
+
+
+# Two-factor authentication (auth/mfa.py)
+
+async def _mfa_user(request: Request, s) -> User:
+    user = await page_user(request, s)
+    if sessions.token_auth(request):
+        raise ServiceError(403, "session_required", "Change two-factor authentication from a browser session.")
+    if request.app.state.settings.auth_mode != "local" or not user.password_hash:
+        raise ServiceError(404, "not_found", "Two-factor authentication is for local accounts.")
+    return user
+
+
+async def _mfa_error(request: Request, message: str, status: int = 422) -> HTMLResponse:
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return await _render_token(request, s, user, mfa_error=message, status=status)
+
+
+@router.post("/token/mfa/setup")
+async def mfa_setup(request: Request):
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                mfa.start_setup(_master_key(request), await _mfa_user(request, s))
+        except mfa.MfaError as exc:
+            return await _mfa_error(request, str(exc))
+    return back("/token#mfa")
+
+
+@router.post("/token/mfa/cancel")
+async def mfa_cancel(request: Request):
+    async with _db(request) as s, s.begin():
+        user = await _mfa_user(request, s)
+        if not mfa.enabled(user):
+            user.mfa_secret = None
+    return back("/token#mfa")
+
+
+@router.post("/token/mfa/enable")
+async def mfa_enable(request: Request):
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await _mfa_user(request, s)
+                codes = mfa.confirm_setup(_master_key(request), user, str(form.get("code", "")))
+                # Sessions that logged in without the second factor end; this one goes on.
+                user.session_epoch = (user.session_epoch or 0) + 1
+                sessions.login(request, user)
+        except mfa.MfaError as exc:
+            return await _mfa_error(request, str(exc))
+    async with _db(request) as s:
+        # Not page_user: the renewed session has a new CSRF token, which this request can't carry.
+        user = await sessions.current_user(request, s)
+        return await _render_token(request, s, user, recovery_codes=codes)
+
+
+@router.post("/token/mfa/recovery")
+async def mfa_recovery(request: Request):
+    form = await _form(request)
+    error, codes = None, None
+    async with _db(request) as s:
+        async with s.begin():
+            user = await _mfa_user(request, s)
+            try:
+                mfa.verify(_master_key(request), user, str(form.get("code", "")))
+                codes = mfa.regenerate_recovery(user)
+            except mfa.MfaError as exc:
+                error = str(exc)  # commit the failure counter
+    if error:
+        return await _mfa_error(request, error)
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return await _render_token(request, s, user, recovery_codes=codes)
+
+
+@router.post("/token/mfa/disable")
+async def mfa_disable(request: Request):
+    form = await _form(request)
+    error = None
+    async with _db(request) as s:
+        async with s.begin():
+            user = await _mfa_user(request, s)
+            if await local.authenticate(s, user.subject, str(form.get("password", ""))) is None:
+                error = "Wrong password."
+            else:
+                try:
+                    mfa.verify(_master_key(request), user, str(form.get("code", "")))
+                    mfa.disable(user)
+                except mfa.MfaError as exc:
+                    error = str(exc)
+    if error:
+        return await _mfa_error(request, error)
+    return back("/token#mfa")
 
 
 @router.post("/token/api-tokens/{token_id}/delete")
@@ -863,6 +1009,20 @@ async def admin_create_user(request: Request):
             async with _db(request) as s2:
                 user = await page_user(request, s2, admin=True)
                 return await _render_admin(request, s2, user, error=str(exc), status=422)
+    return back("/admin")
+
+
+@router.post("/admin/users/{user_id}/mfa/reset")
+async def admin_reset_mfa(request: Request, user_id: str):
+    async with _db(request) as s, s.begin():
+        admin = await page_user(request, s, admin=True)
+        try:
+            target = await s.get(User, uuid.UUID(user_id))
+        except ValueError:
+            target = None
+        if target is None:
+            raise ServiceError(404, "not_found", "No such user.")
+        mfa.disable(target, by=admin)
     return back("/admin")
 
 
