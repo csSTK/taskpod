@@ -180,6 +180,18 @@ PIPELINE_STEPS = {
 }
 
 
+def pipeline_steps(settings, pipeline: str) -> list[tuple[str, str]]:
+    """The planned steps of a pipeline. A factory's come from its manifest when the values carry it
+    inline; otherwise the page shows them as the runner announces them."""
+    if pipeline in PIPELINE_STEPS:
+        return PIPELINE_STEPS[pipeline]
+    factory = settings.factories.get(pipeline)
+    if factory is None:
+        return []
+    push = "Push work branch" if (factory.manifest or {}).get("git") == "local-origin" else "Commit and push"
+    return [("clone", "Clone repository"), *factory.steps, ("push", push), ("pr", "Open pull request")]
+
+
 def _filtered(tasks, key: str):
     statuses = dict((k, st) for k, _, st in FILTERS).get(key)
     filters = [{"key": k, "label": label, "count": len(tasks) if st is None else sum(t.status in st for t in tasks)}
@@ -352,8 +364,9 @@ async def task_page(request: Request, task_id: str):
                       revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
                       partial_work=partial.links(task, request.app.state.settings.git_host),
                       usage=await usage.task_usage(s, task, repo.now()),
-                      steps=[{"id": i, "title": t} for i, t in PIPELINE_STEPS.get(
-                          "merge" if task.merge_state == MergeState.FIXING else task.pipeline, [])],
+                      steps=[{"id": i, "title": t} for i, t in pipeline_steps(
+                          request.app.state.settings,
+                          "merge" if task.merge_state == MergeState.FIXING else task.pipeline)],
                       waves=await wavework.load(s, task),
                       live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
 

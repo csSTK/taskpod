@@ -25,10 +25,11 @@ runs with the Claude credentials of the person who submitted it. One install ser
 - Every task gets its own pod. The pod is deleted when the task ends.
 - The output is always a pull request from a `claude/…` branch. Taskpod never pushes to the base
   branch.
-- Two pipelines are available. `plain` runs a single `claude -p` session. `wavework` runs a repo's
+- Two pipelines are built in. `plain` runs a single `claude -p` session. `wavework` runs a repo's
   own [wavework](https://github.com/csSTK/wavework) pipeline: planning, implementer sub-agents,
-  reviews.
-- When a wavework task's request is unclear, the task stops with questions. The submitter answers
+  reviews. Other factories can be installed as packages: a manifest of steps, and optionally a
+  script ([docs/factories.md](docs/factories.md)).
+- When a wavework or factory task's request is unclear, the task stops with questions. The submitter answers
   them on the task page and the task runs again.
 - Before submitting, you can scope the next task in a chat with an agent that reads the
   repository (page **Scope**). It keeps a task draft up to date, and **Create task** submits it.
@@ -174,7 +175,8 @@ out of the commit. Downloads go through the egress proxy, so the registries must
 | `modelAuth` | `subscription` | `subscription`: users save a `claude setup-token` token. `api_key`: users save an Anthropic API key |
 | `git.githubApp` | empty | `appId` and `privateKeySecretRef` of an App you created yourself; empty: create it on the admin page |
 | `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for; a wildcard lists the matching repositories the App is installed on |
-| `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework` |
+| `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework`, or a factory's name |
+| `factories` | `{}` | Installed factories: image, timeout, limit, manifest ([docs/factories.md](docs/factories.md)) |
 | `git.repoReleases` | `{}` | Per repository: how admins release it (`promote` or `tag`), see [Merging and releases](#merging-and-releases) |
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
 | `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |

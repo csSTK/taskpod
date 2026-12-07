@@ -4,6 +4,7 @@
 # Shared setup, then the pipeline from TASKPOD_PIPELINE:
 #   plain     clone -> claude -p -> commit -> push the work branch
 #   wavework  clone -> text-to-task -> next-task -> push the work branch (wavework.sh)
+#   factory   clone -> the steps of the factory TASKPOD_FACTORY -> push the work branch (factory.sh)
 # Ends with a JSON result in the termination log. Never pushes to the base branch,
 # never opens a pull request.
 set -uo pipefail
@@ -30,6 +31,7 @@ TERM_PUSH_TIMEOUT="${TASKPOD_TERM_PUSH_TIMEOUT:-10}"  # must fit in the pod's te
 SAVE_ENABLED=""    # set while an agent may have changed the working tree
 BASE_SHA=""        # the commit the work started from (base branch, or TASKPOD_CONTINUE_BRANCH)
 PARTIAL_BRANCH=""  # set once partial work is on the remote work branch
+LOCAL_ORIGIN=""    # a factory in local-origin mode: its local bare origin (factory.sh)
 PARTIAL_COMMIT=""
 CLAUDE_PID=""
 CLAUDE_LOG_RUNNING=""  # stream-json log of the session in progress, for its usage on SIGTERM
@@ -320,7 +322,7 @@ clear_stale_index_lock() {
 # other branch. Opens no pull request. Sets PARTIAL_BRANCH and PARTIAL_COMMIT once the remote
 # work branch holds the work. Best effort: never fails the runner. Runs at most once.
 save_partial() {
-  local reason="$1" push_timeout="${2:-120}" head origin_head
+  local reason="$1" push_timeout="${2:-120}" head origin_head origin_dir
   [ -n "$SAVE_ENABLED" ] || return 0
   SAVE_ENABLED=""
   if [ "${TASKPOD_SAVE_PARTIAL:-1}" = 0 ]; then
@@ -344,8 +346,9 @@ save_partial() {
     fi
   fi
   head="$(git rev-parse HEAD 2>/dev/null)" || return 0
-  if [ -n "${WAVEWORK_ORIGIN:-}" ]; then
-    # wavework pushes finished waves to its local origin; keep those too.
+  origin_dir="${WAVEWORK_ORIGIN:-${LOCAL_ORIGIN:-}}"
+  if [ -n "$origin_dir" ]; then
+    # wavework (and a local-origin factory) pushes finished work to its local origin; keep that too.
     git fetch --quiet origin > /dev/null 2>&1 || true
     origin_head="$(git rev-parse -q --verify "refs/remotes/origin/${TASKPOD_BASE_BRANCH}" 2>/dev/null || true)"
     if [ -n "$origin_head" ] && ! git merge-base --is-ancestor "$origin_head" "$head" 2>/dev/null; then
@@ -358,6 +361,9 @@ save_partial() {
         log "warning: the pushed waves and the working tree diverged; saving the working tree only"
       fi
     fi
+  fi
+  # wavework and factories may work in git worktrees of their own: keep that work too.
+  if [ -n "$origin_dir" ] || [ "$PIPELINE" = factory ]; then
     save_worktrees
   fi
   if [ "$head" = "$BASE_SHA" ]; then
@@ -669,6 +675,11 @@ case "$PIPELINE" in
     . "$LIB_DIR/wavework.sh"
     run_wavework
     ;;  # run_wavework always finishes
+  factory)
+    # shellcheck source=factory.sh
+    . "$LIB_DIR/factory.sh"
+    run_factory_pipeline
+    ;;  # run_factory_pipeline always finishes
   scope) run_scope ;;  # run_scope always finishes
   *) finish error "" "Unknown pipeline: $PIPELINE" ;;
 esac

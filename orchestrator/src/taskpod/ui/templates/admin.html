@@ -127,6 +127,30 @@
     </ol>
   </details>
 </section>
+{% if settings.factories %}
+<section class="card" id="factories">
+  <h2>Factories</h2>
+  <div class="table-scroll">
+  <table>
+    <thead><tr><th>Factory</th><th>Image</th><th>Manifest</th><th>Time limit</th><th>Running per user</th><th>Repositories</th></tr></thead>
+    <tbody>
+    {% for f in settings.factories.values() %}
+    {% set used = settings.repo_pipelines|dictsort|selectattr(1, "equalto", f.name)|map(attribute=0)|list %}
+    <tr>
+      <td><strong>{{ f.name }}</strong>{% if f.description %}<br><small class="muted">{{ f.description }}</small>{% endif %}</td>
+      <td><code>{{ f.image or settings.runner_image }}</code>{% if not f.image %} <small class="muted">(image.runner)</small>{% endif %}</td>
+      <td>{% if f.manifest %}in the values · {{ f.steps|map(attribute=1)|join(" → ") }}{% else %}in the image{% endif %}</td>
+      <td>{{ (settings.timeout_for(f.name) // 60) }} min</td>
+      <td>{{ f.max_parallel_per_user or settings.max_parallel_per_user }}</td>
+      <td>{% if settings.pipeline_default == f.name %}default for all{% elif used %}{{ used|join(", ") }}{% else %}<span class="muted">none</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="muted small">Factories are set in the Helm values (<code>factories</code>), and assigned to repositories with <code>git.repoPipelines</code>. A repository needs the factory's own setup committed; a task fails with "Pipeline not installed" otherwise.</p>
+</section>
+{% endif %}
 {% if settings.intake_label or settings.jira_enabled %}
 <section class="card" id="intake">
   <h2>Issue intake</h2>

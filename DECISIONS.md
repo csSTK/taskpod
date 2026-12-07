@@ -3,6 +3,38 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Factories other than wavework
+
+The user wants other factories to work with Taskpod as seamlessly as wavework, installed as a
+package, without making the wavework setup worse (docs/factories.md).
+
+- **wavework is not moved onto the new interface.** Its code path (`wavework.sh`, its image, its
+  settings, the wave view) stays as it was. The factory path sits next to it. A rewrite would risk
+  the setup that works today for no gain to its users. The only shared change is in
+  `save_partial`: a local origin may now come from a factory too (`LOCAL_ORIGIN`). For wavework
+  that still evaluates exactly as before.
+- **A manifest first, a script only when needed.** Most factories are slash commands run in
+  order. A declarative `factory.json` covers them, and Taskpod keeps the parts that are hard to
+  get right: partial work, questions, plan limit, disk guard and push retries. Scripts reuse the
+  same helpers and hooks instead of a second contract.
+- **Two git modes**, from the two shapes seen: factories that leave work in the clone, and
+  factories that push their finished work (wavework's local bare origin, reused as is).
+- **A package is a directory in the runner image** (`/usr/local/lib/taskpod/factories/<name>/`),
+  or the manifest inline in the values. The image carries the factory's tooling anyway, and the
+  values need no code. Scripts only come from an image, never from the values.
+- **The runner gets `TASKPOD_PIPELINE=factory` and `TASKPOD_FACTORY=<name>`**, not the factory's
+  name as the pipeline. A factory can then never take a built-in pipeline's code path. Names of
+  built-in pipelines (and `scope`, `merge`, `factory`) are reserved.
+- **Validated twice**: the chart and the orchestrator reject unknown pipelines and bad manifests
+  at install or start time. The runner checks the manifest again, because it may come from an
+  image.
+- **Per-factory limits** follow the wavework ones: own timeout, and own running tasks per user on
+  top of `sandbox.maxParallelPerUser`.
+- **The example factory ships in `taskpod-runner`**, so the mechanism can be tried with one line
+  of values.
+- Not verified here: a real third-party factory end to end on a cluster. The runner tests use a
+  fake `claude`.
+
 ## Trying it out
 
 - **Quickstart on kind with the published chart**, not built images: a first try should take

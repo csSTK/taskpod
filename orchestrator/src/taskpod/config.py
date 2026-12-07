@@ -13,7 +13,13 @@ from typing import Mapping
 MODEL_AUTH_VALUES = ("subscription", "api_key", "bedrock", "vertex")
 IMPLEMENTED_MODEL_AUTH = ("subscription", "api_key")
 AUTH_MODES = ("local", "oidc")
-PIPELINES = ("plain", "wavework")
+PIPELINES = ("plain", "wavework")  # built in; factories (docs/factories.md) add their own names
+# Names a factory cannot take: the built-in pipelines and what the runner and the pages use.
+_RESERVED_PIPELINES = frozenset({*PIPELINES, "scope", "merge", "factory"})
+_FACTORY_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
+_STEP_ID = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
+_IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
+FACTORY_GIT_MODES = ("working-tree", "local-origin")
 RELEASE_TYPES = ("promote", "tag")
 _BRANCH_NAME = re.compile(r"^(?!/)(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]+(?<!/)(?<!\.lock)$")
 
@@ -39,6 +45,90 @@ def _repo_images(value: dict) -> dict[str, str]:
         if not isinstance(image, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$", image):
             raise ConfigError(f"TASKPOD_SANDBOX_REPO_IMAGES[{repo}] is not an image reference")
         out[str(repo)] = image
+    return out
+
+
+@dataclass(frozen=True)
+class FactoryConfig:
+    """A factory pipeline from the Helm values (`factories.<name>`, docs/factories.md).
+
+    `manifest` is the factory's manifest when the values carry it inline; otherwise the runner
+    image has it (/usr/local/lib/taskpod/factories/<name>/factory.json) and only the runner reads it.
+    Without `image` the factory runs in image.runner, which ships the example factory.
+    """
+    name: str
+    image: str = ""                 # empty: image.runner
+    timeout_seconds: int = 0        # 0: sandbox.timeoutSeconds
+    max_parallel_per_user: int = 0  # 0: only sandbox.maxParallelPerUser applies
+    description: str = ""
+    ruleset_exclude: tuple[str, ...] = ()  # branches the sandbox ruleset leaves open, e.g. sync refs
+    manifest: dict | None = None
+
+    @property
+    def steps(self) -> list[tuple[str, str]]:
+        """(id, title) of the manifest's steps, when it is known here."""
+        return [(st["id"], st.get("title") or st["id"]) for st in (self.manifest or {}).get("steps", [])]
+
+
+def validate_manifest(manifest: object, where: str) -> dict:
+    """The same checks as the runner's factory_load (runner/factory.sh), so a bad manifest in the
+    values fails at startup instead of in every task."""
+    if not isinstance(manifest, dict):
+        raise ConfigError(f"{where} must be an object")
+    if manifest.get("git", "working-tree") not in FACTORY_GIT_MODES:
+        raise ConfigError(f"{where}.git must be one of {', '.join(FACTORY_GIT_MODES)}")
+    requires = manifest.get("requires", [])
+    if not isinstance(requires, list) or not all(isinstance(r, str) for r in requires):
+        raise ConfigError(f"{where}.requires must be a list of paths")
+    steps = manifest.get("steps", [])
+    if not isinstance(steps, list) or not all(isinstance(st, dict) for st in steps):
+        raise ConfigError(f"{where}.steps must be a list of objects")
+    if manifest.get("script"):
+        raise ConfigError(f"{where}.script: a script comes with the factory's package in the runner image, "
+                          "not inline in the values")
+    if not steps:
+        raise ConfigError(f"{where} needs at least one step")
+    ids = []
+    for i, st in enumerate(steps):
+        if not isinstance(st.get("id"), str) or not _STEP_ID.match(st["id"]):
+            raise ConfigError(f"{where}.steps[{i}].id must be lowercase letters, digits, - and _")
+        if not isinstance(st.get("prompt"), str) or not st["prompt"]:
+            raise ConfigError(f"{where}.steps[{i}] needs a prompt")
+        ids.append(st["id"])
+    if len(ids) != len(set(ids)):
+        raise ConfigError(f"{where}: step ids must be unique")
+    return manifest
+
+
+def _factories(value: dict) -> dict[str, FactoryConfig]:
+    out = {}
+    for name, raw in value.items():
+        where = f"TASKPOD_FACTORIES[{name}]"
+        if not _FACTORY_NAME.match(str(name)) or name in _RESERVED_PIPELINES:
+            raise ConfigError(f"TASKPOD_FACTORIES: {name!r} is not a valid factory name (lowercase letters, "
+                              f"digits and -, not {', '.join(sorted(_RESERVED_PIPELINES))})")
+        raw = raw or {}
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{where} must be an object")
+        image = raw.get("image") or ""
+        if image and (not isinstance(image, str) or not _IMAGE_REF.match(image)):
+            raise ConfigError(f"{where}.image is not an image reference")
+        numbers = {}
+        for key in ("timeoutSeconds", "maxParallelPerUser"):
+            v = raw.get(key) or 0
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                raise ConfigError(f"{where}.{key} must be a whole number")
+            numbers[key] = v
+        exclude = raw.get("rulesetExclude") or []
+        if not isinstance(exclude, list) or not all(isinstance(b, str) and _BRANCH_NAME.match(b) for b in exclude):
+            raise ConfigError(f"{where}.rulesetExclude must be a list of branch names")
+        manifest = raw.get("manifest")
+        if manifest is not None:
+            manifest = validate_manifest(manifest, f"{where}.manifest")
+        out[name] = FactoryConfig(
+            name=name, image=image, timeout_seconds=numbers["timeoutSeconds"],
+            max_parallel_per_user=numbers["maxParallelPerUser"], description=str(raw.get("description") or ""),
+            ruleset_exclude=tuple(exclude), manifest=manifest)
     return out
 
 
@@ -253,6 +343,7 @@ class Settings:
     image_pull_secrets: list[str] = field(default_factory=list)
     pipeline_default: str = "plain"
     repo_pipelines: dict[str, str] = field(default_factory=dict)
+    factories: dict[str, FactoryConfig] = field(default_factory=dict)
     repo_releases: dict[str, ReleaseConfig] = field(default_factory=dict)
     merge_wait_seconds: int = 21600
     git_token_refresh_seconds: int = 2700
@@ -327,18 +418,21 @@ class Settings:
         if git_provider != "github":
             raise ConfigError(f"TASKPOD_GIT_PROVIDER={git_provider} is not implemented in v1")
 
+        factories = _factories(_json_object(env, "TASKPOD_FACTORIES"))
+        pipelines = (*PIPELINES, *factories)
         pipeline_default = env.get("TASKPOD_PIPELINE_DEFAULT", "plain")
-        if pipeline_default not in PIPELINES:
-            raise ConfigError(f"TASKPOD_PIPELINE_DEFAULT must be one of {', '.join(PIPELINES)}")
+        if pipeline_default not in pipelines:
+            raise ConfigError(f"TASKPOD_PIPELINE_DEFAULT must be one of {', '.join(pipelines)}")
 
         try:
             repo_pipelines = json.loads(env.get("TASKPOD_REPO_PIPELINES") or "{}")
         except json.JSONDecodeError as exc:
             raise ConfigError("TASKPOD_REPO_PIPELINES must be a JSON object") from exc
         if not isinstance(repo_pipelines, dict) or any(
-            v not in PIPELINES for v in repo_pipelines.values()
+            v not in pipelines for v in repo_pipelines.values()
         ):
-            raise ConfigError("TASKPOD_REPO_PIPELINES must map owner/name to plain or wavework")
+            raise ConfigError(f"TASKPOD_REPO_PIPELINES must map owner/name to one of {', '.join(pipelines)} "
+                              "(a factory must be defined in TASKPOD_FACTORIES)")
 
         allowed_repos = tuple(
             p.strip() for p in _required(env, "TASKPOD_ALLOWED_REPOS").split(",") if p.strip()
@@ -371,6 +465,7 @@ class Settings:
             image_pull_secrets=pull_secret_names(env.get("TASKPOD_IMAGE_PULL_SECRETS", "")),
             pipeline_default=pipeline_default,
             repo_pipelines=repo_pipelines,
+            factories=factories,
             repo_releases=_releases(_json_object(env, "TASKPOD_REPO_RELEASES")),
             merge_wait_seconds=_int(env, "TASKPOD_MERGE_WAIT_SECONDS", 21600),
             git_token_refresh_seconds=_int(env, "TASKPOD_GIT_TOKEN_REFRESH_SECONDS", 2700),
@@ -430,12 +525,31 @@ class Settings:
             (img for r, img in self.sandbox_repo_images.items() if r.lower() == repo.lower()), None)
         if found:
             return found
-        return self.runner_image_wavework if pipeline == "wavework" else self.runner_image
+        if pipeline == "wavework":
+            return self.runner_image_wavework
+        if pipeline in self.factories:
+            return self.factories[pipeline].image or self.runner_image
+        return self.runner_image
 
     def timeout_for(self, pipeline: str) -> int:
         if pipeline == "scope":
             return self.scope_timeout_seconds
-        return self.wavework_timeout_seconds if pipeline == "wavework" else self.task_timeout_seconds
+        if pipeline == "wavework":
+            return self.wavework_timeout_seconds
+        if pipeline in self.factories:
+            return self.factories[pipeline].timeout_seconds or self.task_timeout_seconds
+        return self.task_timeout_seconds
+
+    def max_parallel_for(self, pipeline: str) -> int | None:
+        """The per-user limit of running tasks of this pipeline, on top of max_parallel_per_user."""
+        if pipeline == "wavework":
+            return self.wavework_max_parallel_per_user
+        factory = self.factories.get(pipeline)
+        return factory.max_parallel_per_user or None if factory else None
+
+    @property
+    def pipelines(self) -> tuple[str, ...]:
+        return (*PIPELINES, *self.factories)
 
     def require_web(self) -> None:
         """Settings the web app needs on top of the reconcile loop."""
@@ -452,7 +566,8 @@ class Settings:
 
     @property
     def max_timeout_seconds(self) -> int:
-        return max(self.task_timeout_seconds, self.wavework_timeout_seconds)
+        return max(self.task_timeout_seconds, self.wavework_timeout_seconds,
+                   *(self.timeout_for(name) for name in self.factories))
 
 
 def pull_secret_names(value: str) -> list[str]:

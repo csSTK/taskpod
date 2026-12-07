@@ -410,18 +410,21 @@ class Worker:
             if user_id in limited:
                 continue
             async with self.sessions() as s, s.begin():
-                total, wavework = await repo.active_counts(s, user_id)
+                by_pipeline = await repo.active_by_pipeline(s, user_id)
+                total = sum(by_pipeline.values())
                 for task in await repo.lock_queued_for_user(s, user_id):
                     if total >= self.settings.max_parallel_per_user:
                         break
-                    if task.pipeline == "wavework" and wavework >= self.settings.wavework_max_parallel_per_user:
+                    # wavework and factories may have a lower limit of their own.
+                    limit = self.settings.max_parallel_for(task.pipeline)
+                    if limit is not None and by_pipeline.get(task.pipeline, 0) >= limit:
                         continue
                     task.status = TaskStatus.STARTING
                     task.job_name = jobs.job_name(task)
                     task.started_at = task.started_at or now()
                     await usage.start_attempt(s, task, now(), self.settings.max_turns)
                     total += 1
-                    wavework += task.pipeline == "wavework"
+                    by_pipeline[task.pipeline] = by_pipeline.get(task.pipeline, 0) + 1
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                          f"starting attempt {task.attempt}", Redactor())
 
@@ -484,6 +487,11 @@ class Worker:
         if task.pipeline == "wavework" and not settings.image_for(task.repo, "wavework"):
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
                                "No runner image is configured for the wavework pipeline")
+            return
+        if task.pipeline not in (*settings.pipelines, "scope"):
+            # A factory removed from the values while its tasks were queued.
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.PIPELINE_NOT_INSTALLED,
+                               f"The pipeline {task.pipeline!r} is no longer configured (factories in the Helm values)")
             return
         try:
             isolation = await self._isolation()
