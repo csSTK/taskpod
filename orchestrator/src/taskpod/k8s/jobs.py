@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import logging
 import socket
 import time
@@ -229,7 +230,8 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
         "TASKPOD_TASK_ID": str(task.id),
         "TASKPOD_MODEL_AUTH": settings.model_auth,
         # A merge fix (BUILD_SPEC 9, "Merge") runs the plain pipeline whatever the task's pipeline.
-        "TASKPOD_PIPELINE": "plain" if _merge_fix(task) else task.pipeline,
+        "TASKPOD_PIPELINE": "plain" if _merge_fix(task) else (
+            "factory" if task.pipeline in settings.factories else task.pipeline),
         "TASKPOD_REPO": task.repo,
         "TASKPOD_GIT_HOST": settings.git_host,
         "TASKPOD_BASE_BRANCH": task.base_branch,
@@ -253,6 +255,13 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
         plain["TASKPOD_CONTINUE_BRANCH"] = continue_branch
     if _merge_fix(task):
         plain["TASKPOD_MERGE_BASE"] = "1"
+    elif task.pipeline in settings.factories:
+        # A factory (docs/factories.md): the runner finds its package in the image by name, or
+        # takes the manifest given inline in the values.
+        factory = settings.factories[task.pipeline]
+        plain["TASKPOD_FACTORY"] = factory.name
+        if factory.manifest is not None:
+            plain["TASKPOD_FACTORY_MANIFEST"] = json.dumps(factory.manifest, separators=(",", ":"))
     if task.pipeline != "scope":
         # Partial work (BUILD_SPEC 10.3): the runner stops the agent shortly before the Job's
         # deadline, so it can still push the agent's work.

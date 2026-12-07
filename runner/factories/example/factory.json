@@ -1,0 +1,29 @@
+{
+  "name": "example",
+  "description": "Plan, implement, review: three Claude Code sessions, no extra tooling. A starting point for your own factory.",
+  "git": "working-tree",
+  "steps": [
+    {
+      "id": "plan",
+      "title": "Plan",
+      "model": "opus",
+      "questions": true,
+      "savePartial": false,
+      "disallowedTools": ["Edit", "NotebookEdit"],
+      "prompt": "Plan the following task in {repo} for an engineer who will implement it next. Read the code that matters first. Write the plan to /work/plan.md, outside the repository: the files to change, the order, the tests to add or run, and the risks. Change no file in the repository.\n\nThe task:\n\n{task}",
+      "output": "the plan's title, in a few words"
+    },
+    {
+      "id": "implement",
+      "title": "Implement",
+      "model": "sonnet",
+      "prompt": "Implement the plan in /work/plan.md (\"{output:plan}\") in this repository. Run the relevant tests and make them pass. Commit your work with clear messages. Finish with a short summary of what you changed.\n\nThe original task, for reference:\n\n{task}"
+    },
+    {
+      "id": "review",
+      "title": "Review",
+      "model": "opus",
+      "prompt": "Review the changes on this branch against {base_branch} (git diff {base_branch}...HEAD) as a strict reviewer: correctness, missing tests, anything the plan in /work/plan.md asked for that is missing. Fix what you find, run the tests again, and commit. Finish with a short summary of the review and of what you fixed."
+    }
+  ]
+}

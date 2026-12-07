@@ -20,7 +20,7 @@ IMAGE = os.environ.get("TASKPOD_TEST_RUNNER_IMAGE", "taskpod-runner:dev")
 # "tree" (default): run this checkout's entrypoint.sh, wavework.sh and jq files in the image, so
 # the tests cover the working tree without a rebuild. "image": the image's own copies.
 SCRIPTS = os.environ.get("TASKPOD_TEST_RUNNER_SCRIPTS", "tree")
-LIB_FILES = ("condense.jq", "waves.jq", "result.jq", "resets.jq", "usage.jq", "wavework.sh")
+LIB_FILES = ("condense.jq", "waves.jq", "result.jq", "resets.jq", "usage.jq", "wavework.sh", "factory.sh")
 
 
 def map_result(fixture: str) -> tuple[str, str]:
@@ -148,7 +148,8 @@ def git(*args, cwd=None):
 
 
 def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, secrets_writable=False,
-                   image=IMAGE, fake_claude="fake-claude.sh", fake_bd=None, stop_when_started=False):
+                   image=IMAGE, fake_claude="fake-claude.sh", fake_bd=None, stop_when_started=False,
+                   volumes=()):
     """Runs the image like a Job would. `stop_when_started`: once the fake claude runs, stop the
     container as the kubelet stops a pod: SIGTERM, then SIGKILL after a 20 s grace period."""
     env = {
@@ -183,6 +184,8 @@ def run_entrypoint(sandbox: Path, mode: str, *, extra_env=None, command=None, se
             "-v", f"{HERE / fake_claude}:/fake/claude:ro"]
     if fake_bd:
         args += ["-v", f"{HERE / fake_bd}:/fake/bd:ro"]
+    for volume in volumes:
+        args += ["-v", volume]
     if SCRIPTS == "tree":
         entrypoint = sandbox / "entrypoint.sh"  # executable, as the image installs it
         shutil.copyfile(RUNNER / "entrypoint.sh", entrypoint)

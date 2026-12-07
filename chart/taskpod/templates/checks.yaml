@@ -19,6 +19,17 @@ message naming the check and the fix. Cluster checks only run against a live clu
 {{- if and .Values.ingress.enabled (not .Values.ingress.tls) (not .Values.ingress.externalTls) (not .Values.ingress.allowInsecure) -}}
 {{- fail "ingress.enabled without ingress.tls would serve the task page, sign-in and OIDC redirects over plain http://. Set ingress.tls.secretName, ingress.externalTls=true (TLS ends in front of the ingress), or ingress.allowInsecure=true for a test setup" -}}
 {{- end -}}
+{{- /* Pipelines: built in or a factory defined in the values (config.py checks the rest). */ -}}
+{{- $pipelines := concat (list "plain" "wavework") (keys (.Values.factories | default dict)) -}}
+{{- range $name, $_ := (.Values.factories | default dict) -}}
+{{- if or (not (regexMatch "^[a-z][a-z0-9-]{0,39}$" $name)) (has $name (list "plain" "wavework" "scope" "merge" "factory")) -}}
+{{- fail (printf "factories.%s: a factory name is lowercase letters, digits and -, and not plain, wavework, scope, merge or factory" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (has .Values.pipelineDefault $pipelines) }}{{ fail (printf "pipelineDefault=%s: use plain, wavework or a factory defined in factories" .Values.pipelineDefault) }}{{ end -}}
+{{- range $repo, $p := .Values.git.repoPipelines -}}
+{{- if not (has $p $pipelines) }}{{ fail (printf "git.repoPipelines[%s]=%s: use plain, wavework or a factory defined in factories" $repo $p) }}{{ end -}}
+{{- end -}}
 {{- if and (not .Values.postgres.bundled) (not .Values.postgres.externalUrlSecretRef) }}{{ fail "postgres.externalUrlSecretRef is required when postgres.bundled=false" }}{{ end -}}
 {{- /* Same rule as the orchestrator's config check (config.py), so a bad name fails here, not in a crash loop. */ -}}
 {{- $envSets := dict "sandbox.env" (.Values.sandbox.env | default dict) -}}

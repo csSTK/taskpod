@@ -166,8 +166,12 @@ def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
     """
     release = settings.repo_releases.get(repo)
     exclude = ["refs/heads/claude/**"]
-    if settings.pipeline_for(repo) == "wavework":
+    pipeline = settings.pipeline_for(repo)
+    if pipeline == "wavework":
         exclude.append("refs/heads/__dolt_remote_info__")  # beads sync (README, Install step 1)
+    elif pipeline in settings.factories:
+        # Branches a factory syncs itself (factories.<name>.rulesetExclude), like wavework's beads.
+        exclude += [f"refs/heads/{b}" for b in settings.factories[pipeline].ruleset_exclude]
     if release and release.type == "promote":
         exclude.append(f"refs/heads/{release.to}")
     admin = {"actor_id": REPOSITORY_ADMIN_ROLE, "actor_type": "RepositoryRole", "bypass_mode": "always"}

@@ -104,14 +104,19 @@ async def users_with_queued_tasks(session: AsyncSession) -> list[uuid.UUID]:
     return list(rows.scalars())
 
 
-async def active_counts(session: AsyncSession, user_id: uuid.UUID) -> tuple[int, int]:
-    """(all active tasks, active wavework tasks) for one user."""
+async def active_by_pipeline(session: AsyncSession, user_id: uuid.UUID) -> dict[str, int]:
+    """Active tasks of one user, per pipeline."""
     rows = await session.execute(
         select(Task.pipeline, func.count())
         .where(Task.user_id == user_id, Task.status.in_(TaskStatus.ACTIVE))
         .group_by(Task.pipeline)
     )
-    counts = dict(rows.all())
+    return dict(rows.all())
+
+
+async def active_counts(session: AsyncSession, user_id: uuid.UUID) -> tuple[int, int]:
+    """(all active tasks, active wavework tasks) for one user."""
+    counts = await active_by_pipeline(session, user_id)
     return sum(counts.values()), counts.get("wavework", 0)
 
 

@@ -38,7 +38,24 @@ auth:
   cookieSecure: true     # set false only for plain-HTTP test setups (port-forward)
 
 modelAuth: subscription  # subscription | api_key (bedrock | vertex: not in v1)
-pipelineDefault: plain   # plain | wavework
+pipelineDefault: plain   # plain | wavework | a factory's name
+
+# Factories: pipelines like wavework that you install yourself (docs/factories.md). A factory is a
+# manifest of steps (slash commands run in order) and, optionally, a script, packaged into a runner
+# image under /usr/local/lib/taskpod/factories/<name>/, or given here as `manifest`. Assign it to
+# repositories with git.repoPipelines. wavework is built in and needs no entry here.
+#   speckit:
+#     image: registry.example.com/taskpod-factory-speckit:1.0  # FROM taskpod-runner; empty: image.runner
+#     description: Spec-driven development
+#     timeoutSeconds: 10800        # default: sandbox.timeoutSeconds
+#     maxParallelPerUser: 1        # default: only sandbox.maxParallelPerUser applies
+#     rulesetExclude: []           # branches the factory syncs itself, left open by the taskpod-sandbox ruleset
+#     manifest:                    # optional when the image has the package's factory.json
+#       requires: [.specify/memory/constitution.md]
+#       steps:
+#         - {id: specify, title: Specify, prompt: "/specify {task}", model: opus, questions: true, savePartial: false}
+#         - {id: implement, title: Implement, prompt: "/implement", model: sonnet}
+factories: {}
 
 git:
   provider: github
@@ -49,7 +66,7 @@ git:
   githubApp:
     appId: ""
     privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
-  repoPipelines: {}      # "owner/name": wavework
+  repoPipelines: {}      # "owner/name": wavework, or the name of one of the factories below
   # Releases admins can make on the Releases page, per repository. Needs the GitHub App to update
   # the release branch, or to create tags and releases (see README, "Merging and releases").
   #   "owner/name": {type: promote, from: dev, to: prd}   fast-forward prd to dev
@@ -86,9 +103,9 @@ sandbox:
   # are rejected. repoEnv entries apply to that repository only and win over env.
   env: {}                # e.g. {TZ: Europe/Berlin}
   repoEnv: {}            # "owner/name": {SPRING_PROFILES_ACTIVE: taskpod}
-  # Per repository: the image its tasks run in instead of image.runner / image.runnerWavework,
-  # e.g. ghcr.io/csstk/taskpod-runner-node:<version> (runner/images). For a wavework repository,
-  # build it FROM taskpod-runner-wavework.
+  # Per repository: the image its tasks run in instead of image.runner / image.runnerWavework /
+  # a factory's image, e.g. ghcr.io/csstk/taskpod-runner-node:<version> (runner/images). For a
+  # wavework repository, build it FROM taskpod-runner-wavework; for a factory, FROM its image.
   repoImages: {}         # "owner/name": registry/image:tag
   setupTimeoutSeconds: 900  # limit for a repository's .taskpod/setup.sh (README)
 
