@@ -224,6 +224,19 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
    job's log (at most 2 per task).
 
+### Two-factor authentication
+
+With `auth.mode: local`, each user can turn on two-factor authentication (TOTP) under **My token**:
+scan the QR code with an authenticator app (1Password, Bitwarden, Google Authenticator, Aegis, ...),
+type the code it shows, and save the 10 recovery codes. From then on, logging in asks for a code from
+the app after the password; a recovery code works once instead. Five wrong codes in a row lock the
+second step for 15 minutes. The JSON login (`POST /auth/local/login`) takes the code as `totp`.
+API tokens are not affected. With `auth.mode: oidc`, your identity provider handles MFA.
+
+A user who lost both their phone and their recovery codes: an admin clicks **Reset** in the
+*Two-factor* column on **Admin**. A locked-out admin runs
+`kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod reset-mfa admin`.
+
 ### Command line
 
 The `taskpod` command submits and follows tasks from a terminal or a script. Install it with
@@ -419,7 +432,8 @@ there.
 - **Metrics:** `/metrics` (Prometheus) serves tasks by status, queue length, failures by reason, and
   task duration.
 - **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
-  submissions, tokens saved or deleted, cancels and user creation.
+  submissions, tokens saved or deleted, cancels, user creation and two-factor changes (turned on or
+  off, recovery codes used or renewed, lockouts).
 - **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
   cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
   branches of failed or cancelled tasks without a PR after `sandbox.branchRetentionDays`. It

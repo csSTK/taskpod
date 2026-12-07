@@ -5,11 +5,15 @@
   <h1>Users</h1>
   {% if error %}<p class="error">{{ error }}</p>{% endif %}
   <table>
-    <thead><tr><th>User</th><th>Email</th><th>Admin</th><th>Token</th><th>Notice</th></tr></thead>
+    <thead><tr><th>User</th><th>Email</th><th>Admin</th><th>Token</th><th>Notice</th>{% if auth_mode == "local" %}<th>Two-factor</th>{% endif %}</tr></thead>
     <tbody>
     {% for u in users %}
     <tr><td>{{ u.display_name }} <small>{{ u.subject }}</small></td><td>{{ u.email }}</td><td>{{ "yes" if u.is_admin }}</td>
-      <td>{{ "saved" if u.has_token else "none" }}</td><td>{{ "accepted" if u.accepted_notice_at else "pending" }}</td></tr>
+      <td>{{ "saved" if u.has_token else "none" }}</td><td>{{ "accepted" if u.accepted_notice_at else "pending" }}</td>
+      {% if auth_mode == "local" %}<td>{% if u.mfa_enabled_at %}on
+        <form method="post" action="/admin/users/{{ u.id }}/mfa/reset" class="inline" data-confirm="Turn off two-factor authentication for {{ u.subject }}? They can then log in with their password alone.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Reset</button></form>
+        {% elif u.password_hash %}off{% endif %}</td>{% endif %}</tr>
     {% endfor %}
     </tbody>
   </table>

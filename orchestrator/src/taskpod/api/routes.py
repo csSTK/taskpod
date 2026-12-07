@@ -12,8 +12,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from taskpod import attachments, branches, notifications, releases, service, usage, wavework
-from taskpod.auth import local, sessions
+from taskpod import attachments, branches, notifications, releases, service, usage, vault, wavework
+from taskpod.auth import local, mfa, sessions
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.service import ServiceError
@@ -161,6 +161,8 @@ class ReleaseBody(Strict):
 class LoginBody(Strict):
     username: str = Field(max_length=100)
     password: str = Field(max_length=1000)
+    # The code from the authenticator app, or a recovery code, for accounts with two-factor on.
+    totp: str | None = Field(default=None, max_length=40)
 
 
 class UserBody(Strict):
@@ -202,6 +204,15 @@ async def local_login(request: Request, body: LoginBody):
         user = await local.authenticate(s, body.username, body.password)
         if user is None:
             return error(401, "bad_credentials", "Wrong user name or password.")
+        if mfa.enabled(user):
+            if not body.totp:
+                return error(401, "mfa_required", "This account has two-factor authentication on: send `totp`.")
+            try:
+                mfa.verify(vault.load_master_key(request.app.state.settings.master_key), user, body.totp)
+            except mfa.MfaLocked as exc:
+                return error(429, "mfa_locked", str(exc))  # returned, not raised: the counter is committed
+            except mfa.MfaError as exc:
+                return error(401, "bad_mfa_code", str(exc))
         sessions.login(request, user)
         return {"user": service.me(user, request.app.state.settings), "csrf_token": sessions.csrf_token(request)}
 

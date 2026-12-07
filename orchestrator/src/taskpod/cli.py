@@ -191,6 +191,23 @@ async def _seed_user(args) -> None:
     print(json.dumps({"user_id": str(user.id), "subject": user.subject, "has_token": True}))
 
 
+async def _reset_mfa(args) -> None:
+    """Turn off two-factor authentication for a user who lost their phone and recovery codes."""
+    from taskpod.auth import mfa
+
+    engine = repo.make_engine(_settings().database_url)
+    sessions = repo.make_sessionmaker(engine)
+    async with sessions() as s, s.begin():
+        user = await repo.get_user_by_subject(s, args.subject.strip().lower())
+        if user is None:
+            await engine.dispose()
+            sys.exit(f"no user {args.subject}")
+        was_on = mfa.enabled(user)
+        mfa.disable(user)
+    await engine.dispose()
+    print(json.dumps({"subject": user.subject, "mfa_was_on": was_on, "mfa": False}))
+
+
 async def _submit(args) -> None:
     settings = _settings()
     prompt = Path(args.prompt_file).read_text() if args.prompt_file else args.prompt
@@ -320,6 +337,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--name")
     p.add_argument("--token-file", help="file with the token from `claude setup-token`; default: stdin")
 
+    p = sub.add_parser("reset-mfa", help="turn off two-factor authentication for a user (lost phone)")
+    p.add_argument("subject", help="user name")
+
     p = sub.add_parser("submit", help="create a task")
     p.add_argument("--repo", required=True)
     p.add_argument("--title", required=True)
@@ -354,6 +374,8 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(_worker(args))
     elif args.command == "seed-user":
         asyncio.run(_seed_user(args))
+    elif args.command == "reset-mfa":
+        asyncio.run(_reset_mfa(args))
     elif args.command == "submit":
         asyncio.run(_submit(args))
     elif args.command == "answer":
