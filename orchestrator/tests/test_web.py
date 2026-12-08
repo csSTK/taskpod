@@ -646,3 +646,26 @@ async def test_run_again_needs_no_pull_request(web):
         t = await s.get(Task, uuid.UUID(task["id"]))
         t.status, t.pr_url = "cancelled", "https://github.com/acme/shop/pull/1"
     assert (await c.post(f"/api/tasks/{task['id']}/rerun", headers=csrf(c))).status_code == 409
+
+
+async def test_admin_all_tasks_paginated(web):
+    client, *_ = web
+    a = await client("ann", token=True)
+    admin = await client("root", admin=True)
+    for i in range(23):
+        r = await a.post("/api/tasks", json={**TASK, "title": f"Paged task {i:02d}"}, headers=csrf(a))
+        assert r.status_code in (200, 201), r.text
+
+    def titles(text):
+        return sorted(t for t in (f"Paged task {i:02d}" for i in range(23)) if t in text)
+
+    first = (await admin.get("/admin")).text
+    assert 'details class="all-tasks" open' in first
+    assert len(titles(first)) == 10 and "1–10 of 23" in first and "page 1 of 3" in first
+    assert "tasks_page=2" in first
+    last = (await admin.get("/admin?tasks_page=3")).text
+    assert len(titles(last)) == 3 and "21–23 of 23" in last
+    seen = titles(first) + titles((await admin.get("/admin?tasks_page=2")).text) + titles(last)
+    assert sorted(seen) == [f"Paged task {i:02d}" for i in range(23)]
+    assert "page 3 of 3" in (await admin.get("/admin?tasks_page=99")).text
+    assert "page 1 of 3" in (await admin.get("/admin?tasks_page=x")).text

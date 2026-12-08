@@ -586,11 +586,19 @@ def overlap_json(task: Task) -> dict:
     return {"id": str(task.id), "title": task.title, "status": task.status, "base_branch": task.base_branch}
 
 
-async def visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, limit: int = 200) -> list[Task]:
-    query = select(Task).order_by(Task.created_at.desc()).limit(limit)
+async def visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, limit: int = 200,
+                        offset: int = 0) -> list[Task]:
+    query = select(Task).order_by(Task.created_at.desc(), Task.id).limit(limit).offset(offset)
     if not (all_users and user.is_admin):
         query = query.where(Task.user_id == user.id)
     return list((await s.execute(query)).scalars())
+
+
+async def count_visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False) -> int:
+    query = select(func.count()).select_from(Task)
+    if not (all_users and user.is_admin):
+        query = query.where(Task.user_id == user.id)
+    return (await s.execute(query)).scalar_one()
 
 
 async def get_task(s: AsyncSession, user: User, task_id: str, *, lock: bool = False) -> Task:

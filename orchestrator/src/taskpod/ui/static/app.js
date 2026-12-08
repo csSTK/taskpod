@@ -725,3 +725,14 @@ document.addEventListener("submit", (e) => {
   const msg = e.target.dataset && e.target.dataset.confirm;
   if (msg && !window.confirm(msg)) e.preventDefault();
 }, true);
+
+// Admin page: remember whether "All tasks" is folded, across reloads and page changes.
+(function () {
+  const box = document.querySelector("details.all-tasks");
+  if (!box) return;
+  const KEY = "taskpod.admin.allTasksFolded";
+  if (localStorage.getItem(KEY) === "yes") box.open = false;
+  box.addEventListener("toggle", () => {
+    if (box.open) localStorage.removeItem(KEY); else localStorage.setItem(KEY, "yes");
+  });
+})();
