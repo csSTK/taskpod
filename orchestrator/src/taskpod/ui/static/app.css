@@ -321,3 +321,7 @@ button.small { padding: 4px 10px; font-size: 13px; min-height: 0; }
 .checklist li.done::before { content: "\2713"; border-color: var(--accent); color: var(--accent); }
 .qr svg { display: block; margin: 8px 0; }
 pre.recovery-codes { columns: 2; font-size: 14px; background: var(--bg); padding: 8px 12px; }
+.all-tasks > summary { cursor: pointer; display: flex; align-items: baseline; gap: 10px; }
+.all-tasks > summary h2 { display: inline; margin: 0; }
+.all-tasks[open] > summary { margin-bottom: 12px; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 14px; margin-top: 14px; }

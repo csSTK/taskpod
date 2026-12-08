@@ -971,12 +971,24 @@ async def releases_create(request: Request):
 
 # Admin
 
+ADMIN_TASKS_PER_PAGE = 10
+
+
 async def _render_admin(request: Request, s, user: User, *, refresh: bool = False, status: int = 200,
                         **extra) -> HTMLResponse:
-    tasks = await service.visible_tasks(s, user, all_users=True)
+    total = await service.count_visible_tasks(s, user, all_users=True)
+    pages = max(1, -(-total // ADMIN_TASKS_PER_PAGE))
+    try:
+        page = min(max(1, int(request.query_params.get("tasks_page", "1"))), pages)
+    except ValueError:
+        page = 1
+    tasks = await service.visible_tasks(s, user, all_users=True, limit=ADMIN_TASKS_PER_PAGE,
+                                        offset=(page - 1) * ADMIN_TASKS_PER_PAGE)
+    task_pages = {"page": page, "pages": pages, "total": total, "first": (page - 1) * ADMIN_TASKS_PER_PAGE + 1,
+                  "last": (page - 1) * ADMIN_TASKS_PER_PAGE + len(tasks)}
     report = await request.app.state.preflight_report()
     return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
-                  intake_status=intake.STATUS, intake_recent=await _intake_recent(s), jira_status=jira.STATUS,
+                  task_pages=task_pages, intake_status=intake.STATUS, intake_recent=await _intake_recent(s), jira_status=jira.STATUS,
                   task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                   usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
                   preflight=report, repositories=await request.app.state.repos.overview(report, refresh=refresh),

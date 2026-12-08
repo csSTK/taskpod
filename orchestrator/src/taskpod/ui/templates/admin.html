@@ -53,9 +53,19 @@
   <p class="muted small">Runs are attempts that got a sandbox. Run time is from the pod's start to its end. Turns of a wavework run add up its Claude Code sessions; max turns applies to each session. Cost is Claude Code's estimate at API list prices, not a bill.</p>
   {% else %}<p class="muted">No runs in the last 30 days.</p>{% endif %}
 </section>
-<section class="card">
-  <h2>All tasks</h2>
-  {% include "_task_table.html" %}
+{% set tp = task_pages %}
+<section class="card" id="all-tasks">
+  <details class="all-tasks" open>
+    <summary><h2>All tasks</h2>{% if tp.total %} <span class="muted small">{{ tp.total }} task{{ "" if tp.total == 1 else "s" }}</span>{% endif %}</summary>
+    {% include "_task_table.html" %}
+    {% if tp.pages > 1 %}
+    <nav class="pager" aria-label="All tasks pages">
+      {% if tp.page > 1 %}<a href="/admin?tasks_page=1#all-tasks" aria-label="First page">«</a> <a href="/admin?tasks_page={{ tp.page - 1 }}#all-tasks" rel="prev">‹ Newer</a>{% else %}<span class="muted">« ‹ Newer</span>{% endif %}
+      <span class="muted">{{ tp.first }}–{{ tp.last }} of {{ tp.total }} · page {{ tp.page }} of {{ tp.pages }}</span>
+      {% if tp.page < tp.pages %}<a href="/admin?tasks_page={{ tp.page + 1 }}#all-tasks" rel="next">Older ›</a> <a href="/admin?tasks_page={{ tp.pages }}#all-tasks" aria-label="Last page">»</a>{% else %}<span class="muted">Older › »</span>{% endif %}
+    </nav>
+    {% endif %}
+  </details>
 </section>
 {% set ga = github_app %}
 <section class="card" id="github-app">
