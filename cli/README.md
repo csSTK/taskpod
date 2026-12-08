@@ -3,7 +3,7 @@
 Submit, follow and manage [Taskpod](../README.md) tasks from a terminal or a script.
 
 ```bash
-uv tool install "git+https://github.com/csSTK/taskpod@v0.2.12#subdirectory=cli"   # or: pipx install ...
+uv tool install "git+https://github.com/csSTK/taskpod@v0.2.13#subdirectory=cli"   # or: pipx install ...
 ```
 
 Create an API token on Taskpod's **My token** page (*API tokens*), then:
