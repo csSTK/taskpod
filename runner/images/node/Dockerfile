@@ -1,7 +1,7 @@
 # Taskpod runner with Node.js (runner/images/README.md). Built in the release workflow.
 # Node 25+ no longer bundles corepack; it is installed from npm.
 ARG BASE_IMAGE=ghcr.io/csstk/taskpod-runner:latest
-FROM node:26-bookworm-slim AS node
+FROM node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS node
 
 FROM ${BASE_IMAGE}
 LABEL org.opencontainers.image.title="taskpod-runner-node"
