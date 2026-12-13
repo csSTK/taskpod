@@ -318,10 +318,12 @@ pipeline and release, and the rulesets to import. Its *Add a repository* guide w
 3. Import the repository's `taskpod-sandbox` ruleset on GitHub (*Settings → Rules → Rulesets → New
    ruleset → Import a ruleset*): every branch outside `claude/**` restricts creations, updates,
    deletions and force pushes; repository admins can always bypass it, the Taskpod App only to merge
-   pull requests. A `promote` release adds `taskpod-release`, which lets the App fast-forward the
+   pull requests. Import `taskpod-tags` too: tasks cannot create, move or delete tags, which could
+   start a release workflow (only repository admins bypass it; with a `tag` release, creating tags
+   stays open because the App creates the release tag). A `promote` release adds `taskpod-release`, which lets the App fast-forward the
    release branch; that branch is then open to the sandbox token too, the price of one-click
    promote. Add bots that push branches (Renovate, Dependabot) as bypass actors after the import.
-4. Run the preflight: the repository's ruleset turns `pass`.
+4. Run the preflight: the repository's ruleset turns `pass` (it checks branches and tags).
 
 ### Merging and releases
 

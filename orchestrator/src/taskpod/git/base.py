@@ -61,6 +61,7 @@ class PushRules:
     default_branch_protected: bool = False  # classic branch protection
     other_branch_rules: frozenset[str] = frozenset()  # a new branch outside claude/**
     work_branch_rules: frozenset[str] = frozenset()  # a new branch under claude/**
+    tag_rules: frozenset[str] = frozenset()  # active tag rulesets that cover every tag (~ALL)
 
 
 @dataclass(frozen=True)

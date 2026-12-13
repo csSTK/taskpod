@@ -1173,6 +1173,20 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   releases always on the release branch (`taskpod-release`): GitHub cannot tell the
   orchestrator's token from the sandbox's, so that branch is open to the sandbox too.
 
+## Tags restricted, proxy matches names only (2026-12-13)
+
+- **`taskpod-tags` ruleset.** The branch rulesets never covered tags, so the sandbox token could
+  push, move or delete a tag and start a repository's tag-triggered release workflow with its
+  publishing secrets. Every tag now restricts creation, update and deletion, bypassed only by
+  repository admins. A `tag` release creates the tag with the App's token, which GitHub cannot tell
+  from the sandbox's, so there creation stays open (moving and deleting do not); the same trade as
+  promote releases. The preflight counts only active tag rulesets that cover every tag (`~ALL`):
+  Taskpod cannot know which tag patterns a repository's workflows react to.
+- **Squid allowlist without reverse DNS.** `dstdomain` matched a `CONNECT <ip>:443` by the IP's
+  reverse DNS, which the owner of that IP controls (a PTR record of `api.anthropic.com` was
+  enough to get out). The ACL now uses `-n`, and CONNECTs to IP literals are refused before the
+  allowlist is consulted.
+
 ## GitHub App created on the admin page (2026-12-04)
 
 - **One App per installation, created with GitHub's manifest flow.** A shared public App would give

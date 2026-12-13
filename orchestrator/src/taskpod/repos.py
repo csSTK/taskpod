@@ -160,6 +160,10 @@ def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
     it; the Taskpod App only for pull requests, so admins can merge from Taskpod but no token of
     the App can push to those branches directly.
 
+    `taskpod-tags`: every tag. A pushed tag can start a release workflow with publishing secrets,
+    so the sandbox token must not create, move or delete one. Only repository admins bypass it;
+    with a `tag` release the App must create tags, so that file leaves creation open.
+
     `taskpod-release` (promote releases only): the release branch is a fast-forward of a direct
     push, so the App must be able to push it. That is also open to the sandbox token, which is
     the price of one-click promote (README, "Merging and releases").
@@ -189,4 +193,14 @@ def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
             "rules": [{"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
             "bypass_actors": [admin, {"actor_id": app, "actor_type": "Integration", "bypass_mode": "always"}],
         }
+    # Tags: no task ever needs one. A `tag` release creates a new tag with the App's token, which
+    # GitHub cannot tell from the sandbox's, so creation stays open there; moving or deleting a
+    # tag is closed everywhere (Taskpod never does either).
+    tag_rules = ["update", "deletion"] if release and release.type == "tag" else ["creation", "update", "deletion"]
+    out["taskpod-tags"] = {
+        "name": "taskpod-tags", "target": "tag", "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
+        "rules": [{"type": t} for t in tag_rules],
+        "bypass_actors": [admin],
+    }
     return out

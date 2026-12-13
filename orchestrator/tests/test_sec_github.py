@@ -112,11 +112,25 @@ async def test_push_rules_uses_read_only_calls():
             return httpx.Response(200, json={"protected": False})
         if path.startswith("/repos/a/b/rules/branches/"):
             return httpx.Response(200, json=rules[path.removeprefix("/repos/a/b/rules/branches/")])
+        if path == "/repos/a/b/rulesets":
+            assert request.url.params["targets"] == "tag" and request.url.params["includes_parents"] == "true"
+            return httpx.Response(200, json=[{"id": 1, "target": "tag", "enforcement": "active"},
+                                             {"id": 2, "target": "tag", "enforcement": "active"},
+                                             {"id": 3, "target": "tag", "enforcement": "evaluate"}])
+        if path == "/repos/a/b/rulesets/1":
+            return httpx.Response(200, json={"conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
+                                             "rules": [{"type": "creation"}, {"type": "update"},
+                                                       {"type": "deletion"}]})
+        if path == "/repos/a/b/rulesets/2":  # only some tags: not counted
+            return httpx.Response(200, json={"conditions": {"ref_name": {"include": ["refs/tags/v*"]}},
+                                             "rules": [{"type": "required_signatures"}]})
         return httpx.Response(404)
 
     pr = await mock_app(handler, calls).push_rules("a/b")
     assert pr.default_branch_rules == {"pull_request"} and pr.other_branch_rules == {"creation", "update", "deletion"}
     assert pr.work_branch_rules == frozenset() and pr.default_branch_protected is False
+    assert pr.tag_rules == {"creation", "update", "deletion"}
+    assert "/repos/a/b/rulesets/3" not in [c.url.path for c in calls]
     assert preflight.push_rules_problems(pr) == []
     assert all(c.method == "GET" for c in calls if not c.url.path.endswith("/access_tokens"))
     perms = [json.loads(c.content)["permissions"] for c in calls if c.url.path.endswith("/access_tokens")]
@@ -157,6 +171,21 @@ async def test_branch_ruleset_check_passes_and_warns():
     assert "solo/repo: claude/** branches are restricted too (update)" in check.detail
     assert "other/x" not in check.detail and "acme/tool" not in check.detail
     assert "ruleset" in preflight.branch_rules_warning({"checks": [vars(check)]})
+
+
+async def test_ruleset_check_warns_without_tag_rules():
+    git = FakeGit()
+    settings = make_settings(allowed_repos=("acme/app", "acme/lib"),
+                             repo_releases={"acme/lib": ReleaseConfig(type="tag", source="main")})
+    branches_only = dict(default_branch="main", default_branch_rules=frozenset({"pull_request"}),
+                         other_branch_rules=frozenset({"creation", "update", "deletion"}))
+    git.push_rule_sets["acme/app"] = PushRules(repo="acme/app", **branches_only)
+    git.push_rule_sets["acme/lib"] = PushRules(repo="acme/lib", tag_rules=frozenset({"update", "deletion"}),
+                                               **branches_only)
+    check = await preflight.check_branch_rulesets(git, settings)
+    assert check.status == preflight.WARN
+    assert check.repos["acme/app"] == ["tags are not restricted (creation, deletion, update)"]
+    assert check.repos["acme/lib"] == []  # a tag release leaves creation to the App
 
 
 async def test_branch_ruleset_check_never_raises():

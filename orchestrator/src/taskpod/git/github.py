@@ -493,6 +493,31 @@ class GitHubApp:
         rules = await self._list(f"/repos/{repo}/rules/branches/{_ref(branch)}", token)
         return frozenset(str(r.get("type") or "") for r in rules if isinstance(r, dict))
 
+    async def _tag_rule_types(self, repo: str, token: str) -> frozenset[str]:
+        """Rule types of the active tag rulesets (the repository's and its owner's) that cover
+        every tag. Rulesets limited to some tag patterns are not counted: Taskpod cannot tell
+        which tags a repository's workflows react to."""
+        found: set[str] = set()
+        listed = await self._request("GET", f"/repos/{repo}/rulesets", token,
+                                     params={"targets": "tag", "includes_parents": "true", "per_page": 100})
+        if listed.status_code != 200:
+            raise GitHostError(f"could not list the tag rulesets of {repo} (HTTP {listed.status_code}) "
+                               f"{_message(listed)}".strip())
+        for item in listed.json():
+            if not isinstance(item, dict) or item.get("target") != "tag" or item.get("enforcement") != "active":
+                continue
+            resp = await self._request("GET", f"/repos/{repo}/rulesets/{int(item['id'])}", token,
+                                       params={"includes_parents": "true"})
+            if resp.status_code != 200:
+                raise GitHostError(f"could not read ruleset {item.get('name')!r} of {repo} "
+                                   f"(HTTP {resp.status_code}) {_message(resp)}".strip())
+            ruleset = resp.json()
+            ref_name = (ruleset.get("conditions") or {}).get("ref_name") or {}
+            if "~ALL" not in (ref_name.get("include") or []) or ref_name.get("exclude"):
+                continue
+            found |= {str(r.get("type") or "") for r in ruleset.get("rules") or [] if isinstance(r, dict)}
+        return frozenset(found)
+
     async def push_rules(self, repo: str) -> PushRules:
         token = await self._installation_token(repo, {"contents": "read", "metadata": "read"})
         resp = await self._request("GET", f"/repos/{repo}", token)
@@ -507,6 +532,7 @@ class GitHubApp:
             default_branch_protected=protected,
             other_branch_rules=await self._rule_types(repo, RULES_PROBE_BRANCH, token),
             work_branch_rules=await self._rule_types(repo, RULES_PROBE_WORK_BRANCH, token),
+            tag_rules=await self._tag_rule_types(repo, token),
         )
 
     async def app_info(self) -> AppInfo:

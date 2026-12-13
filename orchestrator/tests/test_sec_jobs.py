@@ -119,6 +119,23 @@ def test_sandbox_network_policy_allows_only_the_proxy():
     assert "53" not in json.dumps(allow) and "kube-dns" not in out
 
 
+@pytest.mark.skipif(not shutil.which("helm"), reason="helm not installed")
+def test_egress_proxy_matches_names_only_and_refuses_ip_literals():
+    out = subprocess.run(["helm", "template", "t", str(CHART), "--namespace", "taskpod-system",
+                          "--set", "git.allowedRepos[0]=owner/repo",
+                          "--show-only", "templates/egress-proxy.yaml"],
+                         capture_output=True, text=True, check=True).stdout
+    yaml = pytest.importorskip("yaml")
+    conf = next(d for d in yaml.safe_load_all(out) if d and d.get("kind") == "ConfigMap")["data"]["squid.conf"]
+    lines = [ln.strip() for ln in conf.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    # No reverse DNS: an IP-literal CONNECT must not match an allowed name through its PTR record.
+    assert 'acl allowed_hosts dstdomain -n "/etc/squid/taskpod/allowed-hosts"' in lines
+    assert "acl ip_literal dstdom_regex -n ^[0-9.]+$ :" in lines
+    access = [ln for ln in lines if ln.startswith("http_access")]
+    assert access == ["http_access deny !tls_port", "http_access deny ip_literal",
+                      "http_access allow CONNECT allowed_hosts", "http_access deny all"]
+
+
 # Disk: requests, merged resources, sizeLimit
 
 def test_default_resources_request_disk_and_bound_work():

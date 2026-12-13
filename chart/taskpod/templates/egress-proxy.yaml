@@ -12,11 +12,16 @@ cache_store_log none
 logfile_rotate 0
 via off
 forwarded_for delete
-acl allowed_hosts dstdomain "/etc/squid/taskpod/allowed-hosts"
+# -n: match the requested name only. Without it Squid matches an IP-literal CONNECT by the IP's
+# reverse DNS, which whoever owns the IP controls (DECISIONS, "Tags restricted, proxy matches names only").
+acl allowed_hosts dstdomain -n "/etc/squid/taskpod/allowed-hosts"
+# IP literals: dotted or numeric IPv4, and anything with a colon (IPv6). Host names never match.
+acl ip_literal dstdom_regex -n ^[0-9.]+$ :
 acl tls_port port 443
 acl CONNECT method CONNECT
-# HTTPS only: CONNECT to an allowed host on 443. Nothing else, no plain HTTP.
+# HTTPS only: CONNECT to an allowed host name on 443. Nothing else, no plain HTTP, no IP literals.
 http_access deny !tls_port
+http_access deny ip_literal
 http_access allow CONNECT allowed_hosts
 http_access deny all
 shutdown_lifetime 1 seconds
