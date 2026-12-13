@@ -1186,3 +1186,20 @@ after the result-mapping change: 8 passed in 10 min 5 s.
 - **Without an App Taskpod still starts**: tasks and scoping chats are refused (`no_github_app`),
   the banner and the preflight (`github_app`) name the fix. Other processes pick up a newly stored
   App within 10 seconds.
+
+## Inbox as the home page (2026-12-13)
+
+- **Home sorts tasks by what the person has to do, not by status.** Three directions were drawn
+  (guided form, action inbox, keyboard first); the action inbox was chosen. Each card carries one
+  action, and a failure says in a sentence what went wrong and offers the fix, with the reason code
+  kept below it for people who know them.
+- **Failures leave the inbox after 7 days** (so do merged, closed and cancelled tasks). There is no
+  "dismiss": a failed task you don't want to retry drops off by itself, and **All tasks** keeps the
+  full history with the old filters.
+- **The form moved to its own page** (`/tasks/new`), opened from an *Ask Claude to…* field in the
+  header. The title may stay empty and becomes the first line of the text, so a one-line request
+  needs no second field.
+- **The menu shrank to Inbox, All tasks, Team, Settings.** My token, Notifications, Templates,
+  Scoping chats, Admin and Releases keep their URLs and are reached from Settings.
+- **This is the first slice.** The task page as a timeline, a real Settings hub, the team page as
+  "what's blocking the team" and an admin inbox follow in later pull requests.

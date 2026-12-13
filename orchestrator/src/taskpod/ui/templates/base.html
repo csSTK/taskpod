@@ -18,14 +18,16 @@
       </a>
       {% if user %}
       {% set path = request.url.path %}
+      <form class="ask" method="get" action="/tasks/new" aria-label="New task">
+        <label for="ask-input" class="sr-only">Ask Claude to change something</label>
+        <input id="ask-input" name="prompt" placeholder="Ask Claude to…" autocomplete="off">
+        <button type="submit">Go</button>
+      </form>
       <nav aria-label="Main">
-        <a href="/" {% if path == "/" or path.startswith("/tasks") %}aria-current="page"{% endif %}>Tasks</a>
-        <a href="/scope" {% if path.startswith("/scope") %}aria-current="page"{% endif %}>Scope</a>
-        <a href="/dashboard" {% if path == "/dashboard" %}aria-current="page"{% endif %}>Dashboard</a>
-        <a href="/token" {% if path == "/token" %}aria-current="page"{% endif %}>{{ "My API key" if credential_kind == "api_key" else "My token" }}</a>
-        <a href="/notifications" {% if path == "/notifications" %}aria-current="page"{% endif %}>Notifications</a>
-        {% if user.is_admin and settings.repo_releases %}<a href="/releases" {% if path == "/releases" %}aria-current="page"{% endif %}>Releases</a>{% endif %}
-        {% if user.is_admin %}<a href="/admin" {% if path == "/admin" %}aria-current="page"{% endif %}>Admin</a>{% endif %}
+        <a href="/" {% if path == "/" %}aria-current="page"{% endif %}>Inbox</a>
+        <a href="/tasks" {% if path == "/tasks" %}aria-current="page"{% endif %}>All tasks</a>
+        <a href="/dashboard" {% if path == "/dashboard" %}aria-current="page"{% endif %}>Team</a>
+        <a href="/settings" {% if path.startswith(("/settings", "/token", "/notifications", "/templates", "/releases", "/admin")) %}aria-current="page"{% endif %}>Settings</a>
       </nav>
       <span class="spacer"></span>
       <form method="post" action="/logout" class="inline">

@@ -46,7 +46,7 @@ scripts/quickstart.sh --repos 'your-github-user/*'
 
 It creates a local kind cluster, installs the published chart and prints the `admin` password and
 what to do next: create the GitHub App from the Admin page, install it on a repository, save your
-Claude token, submit a task. The Tasks page shows a checklist of the steps until the first task is
+Claude token, submit a task. The Inbox shows a checklist of the steps until the first task is
 submitted. `scripts/quickstart.sh --down` removes the cluster. This trial has no TLS and, unless you
 add `--calico`, does not enforce the sandbox network allowlist; install as below for real use.
 
@@ -198,20 +198,25 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
 ## Using it
 
 1. Log in. On first login, confirm the usage notice.
-2. Under **My token**, paste a token you created on your own machine with `claude setup-token`. In
+2. Under **Settings → My token**, paste a token you created on your own machine with `claude setup-token`. In
    `api_key` mode, paste an Anthropic API key instead. The token is encrypted (AES-256-GCM) before
    it is stored, and no page or API returns it.
-3. Submit a task: pick a repository, give a title and optionally a ticket key, and paste the ticket
-   text.
-4. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
+3. Submit a task: type what should change into **Ask Claude to…** at the top of every page (or
+   choose **New task**), pick a repository, and optionally give a title (default: the first line of
+   the text) and a ticket key. **Talk it through first** opens a scoping chat instead.
+4. The home page, **Inbox**, sorts your tasks by what you have to do: **Needs you** (questions to
+   answer, tasks saved for later, and tasks that failed in the last 7 days, each with why in plain
+   words and the button that fixes it), **Working**, **Ready to review** (open pull requests) and
+   **Done this week**. **All tasks** lists every task with filters.
+5. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
    was produced by an automated Claude Code session and needs human review.
-5. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
+6. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
    HH:MM UTC") and runs again by itself after the reset. Your other queued tasks wait for the reset
    too. **Start now** runs it earlier, **Cancel task** drops it. With more than one Claude account
    (**My token**, *Claude accounts*: up to three more `claude setup-token` tokens, or
    `POST /api/me/accounts`), a run that hits the limit continues on your next account at once, and
    tasks only pause when all of them are at their limit.
-6. To change the pull request of a done task you submitted, review it on GitHub as you would any PR,
+7. To change the pull request of a done task you submitted, review it on GitHub as you would any PR,
    then use **Revise from review** on the task page (or `POST /api/tasks/{id}/revise`), optionally
    with extra instructions. Taskpod reads the review summaries, review comments and conversation
    comments written since the last revision, only from people with write access to the repository,
@@ -255,9 +260,9 @@ taskpod logs 1a2b3c4d -f
 See [cli/README.md](cli/README.md) for every command. Scripts can call the JSON API directly with
 `Authorization: Bearer <token>`.
 
-### Dashboard
+### Team dashboard
 
-**Dashboard** shows what Taskpod did for the team in the last 7, 30 or 90 days: tasks, pull
+**Team** shows what Taskpod did for the team in the last 7, 30 or 90 days: tasks, pull
 requests, merge rate, median time to PR and to merge, cost per repository and per week, why tasks
 failed, and (for admins) per person. Merges done on GitHub are picked up within about 15 minutes.
 

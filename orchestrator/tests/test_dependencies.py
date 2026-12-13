@@ -42,7 +42,7 @@ async def test_task_starts_after_its_dependency_opens_a_pr(web, cluster, git):
     await worker.tick()
     assert (await _get(c, first["id"]))["status"] == "starting"
     assert (await _get(c, second["id"]))["status"] == "waiting" and len(cluster.jobs) == 1
-    listed = (await c.get("/")).text.split('id="task-list"', 1)[1]
+    listed = (await c.get("/tasks")).text.split('id="task-list"', 1)[1]
     assert f"waits for <a href=\"/tasks/{first['id']}\">#{first['id'][:8]}</a>" in listed
     page = (await c.get(f"/tasks/{second['id']}")).text
     assert 'id="dependency"' in page and "starts by itself once its pull request is opened" in page
@@ -131,7 +131,7 @@ async def test_overlap_warning_on_the_form_and_the_task_page(web, cluster, git):
     client, app, settings = web
     c = await client("dep-w", token=True)
     first = (await c.post("/api/tasks", json={**TASK, "title": "Migrations"}, headers=csrf(c))).json()
-    form = (await c.get("/")).text
+    form = (await c.get("/tasks/new")).text
     assert "data-overlap" in form and f'name="start_after_click" value="{first["id"]}"' in form
 
     # One click on "Start after this" submits the form with the dependency.

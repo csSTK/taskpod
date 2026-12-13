@@ -97,7 +97,7 @@ async def test_template_pages(web):
     assert r.status_code == 303
     page = await c.get("/templates")
     assert "Weekly deps" in page.text
-    form = await c.get("/")
+    form = await c.get("/tasks/new")
     assert 'id="template-pick"' in form.text and 'data-title="Weekly deps"' in form.text
     r = await c.post("/templates", data={"csrf_token": c.csrf, "template_name": "", "title": "t", "prompt": "p"})
     assert r.status_code == 422 and "needs a name" in r.text

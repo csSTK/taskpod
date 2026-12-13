@@ -115,7 +115,7 @@ async def test_task_form_lists_installed_repositories_not_the_pattern(web, git):
     client, *_ = web
     git.installed = ["acme/shop", "elsewhere/x"]
     c = await client("ann", token=True)
-    page = (await c.get("/")).text
+    page = (await c.get("/tasks/new")).text
     assert ">acme/shop</option>" in page
     assert ">acme/*</option>" not in page and "elsewhere/x" not in page
     r = await c.post("/api/tasks", json=TASK, headers=csrf(c))

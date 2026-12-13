@@ -172,7 +172,7 @@ async def test_task_json_page_list_and_admin_summary(sessions, cluster, git):
         page = (await c.get(f"/tasks/{task_id}")).text
         assert "Time and usage" in page and "API-equivalent cost" in page and "Hit max turns" in page
         assert "$3.46" in page
-        assert "57 turns" in (await c.get("/")).text
+        assert "57 turns" in (await c.get("/tasks")).text
         admin = (await c.get("/admin")).text
         assert "Runs in the last 30 days" in admin and "100%" in admin
         assert "100% of plain runs hit max_turns (80)" in admin

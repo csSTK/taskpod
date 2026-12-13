@@ -7,6 +7,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -15,8 +16,8 @@ from starlette.datastructures import UploadFile
 
 from sqlalchemy import select
 
-from taskpod import (accounts, attachments, dashboard, intake, jira, notifications, partial, releases, revise,
-                     usage, wavework)
+from taskpod import (accounts, attachments, dashboard, inbox, intake, jira, notifications, partial, releases,
+                     revise, usage, wavework)
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service, vault
@@ -232,20 +233,48 @@ def _filtered(tasks, key: str):
 
 
 @router.get("/")
+async def inbox_page(request: Request, status: str | None = None):
+    """Home: the person's tasks sorted by what they have to do next (BUILD_SPEC 15, "Inbox")."""
+    if status is not None:  # links from before the inbox: the task list with that filter
+        return back(f"/tasks?status={quote(status, safe='')}")
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        tasks = await service.visible_tasks(s, user)
+        lanes = inbox.build(tasks, repo.now())
+        repos = await request.app.state.repos.available()
+        return render(request, "inbox.html", user, lanes=lanes, headline=inbox.headline(lanes),
+                      explain=inbox.explain, task_count=len(tasks),
+                      getting_started=_getting_started(request, user, repos, len(tasks)))
+
+
+@router.get("/tasks")
 async def tasks_page(request: Request, status: str = "all"):
+    """Every task of the person, with status filters."""
     async with _db(request) as s:
         user = await page_user(request, s)
         tasks, filters = _filtered(await service.visible_tasks(s, user), status)
-        repos = await request.app.state.repos.available()
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
-                      task_usage=await usage.list_figures(s, [t.id for t in tasks]),
-                      repos=repos, getting_started=_getting_started(request, user, repos, filters[0]["count"]),
-                      candidates=await service.dependency_candidates(s, user),
-                      templates=await service.list_templates(s, user))
+                      task_usage=await usage.list_figures(s, [t.id for t in tasks]))
+
+
+async def _render_new_task(request: Request, s, user: User, *, form: dict | None = None, status: int = 200,
+                           **extra) -> HTMLResponse:
+    return render(request, "new_task.html", user, form=form, status=status,
+                  repos=await request.app.state.repos.available(),
+                  candidates=await service.dependency_candidates(s, user),
+                  templates=await service.list_templates(s, user), **extra)
+
+
+@router.get("/tasks/new")
+async def new_task_page(request: Request, prompt: str = ""):
+    """The task form. The header's "Ask Claude to…" field opens it with the request filled in."""
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return await _render_new_task(request, s, user, form={"prompt": prompt} if prompt else None)
 
 
 def _getting_started(request: Request, user: User, repos: list[str], task_count: int) -> list[dict] | None:
-    """The first-run checklist on the Tasks page (BUILD_SPEC 15): None once every step is done."""
+    """The first-run checklist on the Inbox (BUILD_SPEC 15): None once every step is done."""
     app_ready = getattr(request.app.state.git, "configured", True)
     steps = [
         {"done": app_ready, "text": "Create the GitHub App" if user.is_admin else "An admin creates the GitHub App",
@@ -253,7 +282,7 @@ def _getting_started(request: Request, user: User, repos: list[str], task_count:
         {"done": bool(repos), "text": "Install the App on a repository and allow it in git.allowedRepos"
          if user.is_admin else "An admin adds a repository", "href": "/admin#repositories" if user.is_admin else None},
         {"done": user.has_token, "text": "Save your Claude token (claude setup-token)", "href": "/token"},
-        {"done": task_count > 0, "text": "Submit your first task", "href": "#new-task"},
+        {"done": task_count > 0, "text": "Submit your first task", "href": "/tasks/new"},
     ]
     return None if all(s["done"] for s in steps) else steps
 
@@ -271,13 +300,13 @@ async def tasks_submit(request: Request):
                         raise ServiceError(422, "invalid_task", "Start after works for one repository at a time.")
                     tasks = await service.create_batch(
                         s, request.app.state.settings, user, repos=[str(form.get("repo", ""))] + also,
-                        title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
+                        title=_title(form), prompt=str(form.get("prompt", "")),
                         ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
                         hold="hold" in form, git=request.app.state.git)
                     return back(f"/tasks/{tasks[0].id}")
                 task = await service.create_task(
                     s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
-                    title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
+                    title=_title(form), prompt=str(form.get("prompt", "")),
                     ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
                     hold="hold" in form, git=request.app.state.git, **_start_after(form))
             return back(f"/tasks/{task.id}")
@@ -285,13 +314,9 @@ async def tasks_submit(request: Request):
             if exc.code in ("csrf", "notice_not_accepted"):
                 raise
             async with _db(request) as s2:
-                user = await page_user(request, s2)
-                tasks, filters = _filtered(await service.visible_tasks(s2, user), "all")
-                return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter="all",
-                              error=exc.message, form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
-                              repos=await request.app.state.repos.available(), status=exc.status,
-                              candidates=await service.dependency_candidates(s2, user),
-                              templates=await service.list_templates(s2, user))
+                return await _render_new_task(request, s2, await page_user(request, s2), form=_form_after_error(form),
+                                              error=exc.message, suggestion=exc.details.get("suggestion"),
+                                              status=exc.status)
 
 
 # Dashboard (BUILD_SPEC 15, "Dashboard")
@@ -302,6 +327,15 @@ async def dashboard_page(request: Request, days: int = 30):
         user = await page_user(request, s)
         data = await dashboard.build(s, user, repo.now(), days)
         return render(request, "dashboard.html", user, d=data, periods=dashboard.PERIODS)
+
+
+# Settings: one page that leads to the person's own settings and, for admins, the admin pages.
+
+@router.get("/settings")
+async def settings_page(request: Request):
+    async with _db(request) as s:
+        user = await page_user(request, s)
+        return render(request, "settings.html", user)
 
 
 # Templates (BUILD_SPEC 15, "Templates")
@@ -342,6 +376,16 @@ async def template_delete(request: Request, template_id: str):
         user = await page_user(request, s)
         await service.delete_template(s, user, template_id)
     return back("/templates")
+
+
+def _title(form) -> str:
+    """The task's title: the field, or else the first line of the task text (the header's ask field
+    fills only the text)."""
+    title = str(form.get("title", "")).strip()
+    if title:
+        return title
+    first = next((line.strip() for line in str(form.get("prompt", "")).splitlines() if line.strip()), "")
+    return first if len(first) <= 80 else first[:79].rstrip() + "…"
 
 
 def _base_branch(form) -> str:

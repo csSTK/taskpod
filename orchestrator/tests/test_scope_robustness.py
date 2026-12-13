@@ -305,7 +305,7 @@ async def test_task_form_offers_the_case_fix(web, cluster, git):
     client, _, _ = web
     git.branches = {"main", "dev"}
     c = await client("ann", token=True)
-    page = (await c.get("/")).text
+    page = (await c.get("/tasks/new")).text
     assert 'list="task-branches"' in page and '<datalist id="task-branches">' in page
     form = {"csrf_token": c.csrf, "repo": "acme/shop", "title": "Fix it", "prompt": "Do it.", "base_branch": "Dev"}
     r = await c.post("/tasks", data=form)
