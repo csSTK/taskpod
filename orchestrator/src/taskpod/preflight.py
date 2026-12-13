@@ -297,9 +297,13 @@ MAX_RULE_REPOS = 30
 OUTSIDE_RULES = frozenset({"creation", "update"})
 # The default branch must not take direct pushes: an update restriction or a required pull request.
 BASE_RULES = frozenset({"update", "pull_request"})
-BRANCH_RULES_FIX = ("Add a ruleset that targets all branches except claude/** with 'Restrict creations', "
-                    "'Restrict updates' and 'Restrict deletions', and do not make the Taskpod GitHub App a "
-                    "bypass actor for pushes (README, Install step 1).")
+# Tags: a pushed tag can start a release workflow, so the sandbox must not create, move or delete one.
+TAG_RULES = frozenset({"creation", "update", "deletion"})
+# A `tag` release creates tags with the App's token, so creation must stay open there.
+TAG_RELEASE_RULES = frozenset({"update", "deletion"})
+BRANCH_RULES_FIX = ("Import the repository's taskpod-sandbox and taskpod-tags rulesets from the admin page: all "
+                    "branches except claude/** and all tags restrict creations, updates and deletions, and the "
+                    "Taskpod GitHub App is not a bypass actor for pushes (README, Install step 1).")
 
 
 def repos_to_check(settings, installed: list[str] | None) -> list[str]:
@@ -311,8 +315,9 @@ def repos_to_check(settings, installed: list[str] | None) -> list[str]:
     return sorted(exact)
 
 
-def push_rules_problems(rules) -> list[str]:
-    """What is missing in one repository's `PushRules` (git.base)."""
+def push_rules_problems(rules, *, tag_release: bool = False) -> list[str]:
+    """What is missing in one repository's `PushRules` (git.base). `tag_release`: the repository
+    has a `tag` release, so tag creation is left to the App."""
     problems = []
     missing = sorted(OUTSIDE_RULES - rules.other_branch_rules)
     if missing:
@@ -322,6 +327,9 @@ def push_rules_problems(rules) -> list[str]:
     blocked = sorted(OUTSIDE_RULES & rules.work_branch_rules)
     if blocked:
         problems.append(f"claude/** branches are restricted too ({', '.join(blocked)}), so tasks cannot push")
+    missing = sorted((TAG_RELEASE_RULES if tag_release else TAG_RULES) - rules.tag_rules)
+    if missing:
+        problems.append(f"tags are not restricted ({', '.join(missing)})")
     return problems
 
 
@@ -344,7 +352,9 @@ async def check_branch_rulesets(git, settings) -> Check:
     per_repo: dict[str, list[str]] = {}
     for name in repos:
         try:
-            problems = push_rules_problems(await git.push_rules(name))
+            release = settings.repo_releases.get(name)
+            problems = push_rules_problems(await git.push_rules(name),
+                                           tag_release=bool(release and release.type == "tag"))
         except Exception as exc:
             problems = [f"could not read its rules: {type(exc).__name__}: {exc}"]
         per_repo[name] = problems
@@ -352,9 +362,9 @@ async def check_branch_rulesets(git, settings) -> Check:
             bad.append(f"{name}: {'; '.join(problems)}")
     if bad:
         return Check(BRANCH_RULES_CHECK, WARN,
-                     "the sandbox Git token is not limited to claude/** branches in: " + " | ".join(bad + notes),
+                     "the sandbox Git token is not limited to claude/** branches and no tags in: " + " | ".join(bad + notes),
                      BRANCH_RULES_FIX, per_repo)
-    detail = (f"{len(repos)} repositories restrict branches outside claude/** "
+    detail = (f"{len(repos)} repositories restrict branches outside claude/** and tags "
               "(bypass actors are not visible to Taskpod; keep the App off them for pushes)")
     if notes:
         return Check(BRANCH_RULES_CHECK, WARN, detail + "; " + "; ".join(notes), BRANCH_RULES_FIX, per_repo)
@@ -365,8 +375,8 @@ def branch_rules_warning(report: dict | None) -> str | None:
     """Banner text when the last report found repositories without the claude/** ruleset."""
     for check in (report or {}).get("checks", []):
         if check.get("name") == BRANCH_RULES_CHECK and check.get("status") != PASS:
-            return ("Not every allowed repository has a ruleset that keeps the sandbox Git token on claude/** "
-                    "branches, so a task could push to other branches. See the preflight report on the admin page.")
+            return ("Not every allowed repository has the rulesets that keep the sandbox Git token on claude/** "
+                    "branches, so a task could push to other branches or tags. See the preflight report on the admin page.")
     return None
 
 

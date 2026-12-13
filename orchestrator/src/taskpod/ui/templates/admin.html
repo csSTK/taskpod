@@ -109,7 +109,7 @@
       <td>{% if row.ruleset is none %}<span class="muted">not checked yet</span>{% elif not row.ruleset %}<span class="status s-pass">pass</span>{% else %}<span class="status s-warn">missing</span><br><small>{{ row.ruleset|join("; ") }}</small>{% endif %}</td>
       <td>{{ row.pipeline }}</td>
       <td>{% if row.release %}{{ row.release.type }} <small class="muted">{{ row.release.source }}{% if row.release.to %} → {{ row.release.to }}{% endif %}</small>{% else %}<span class="muted">–</span>{% endif %}</td>
-      <td>{% if r.app %}<a href="/admin/repositories/{{ row.name }}/taskpod-sandbox.json">taskpod-sandbox</a>{% if row.release and row.release.type == "promote" %} · <a href="/admin/repositories/{{ row.name }}/taskpod-release.json">taskpod-release</a>{% endif %}
+      <td>{% if r.app %}<a href="/admin/repositories/{{ row.name }}/taskpod-sandbox.json">taskpod-sandbox</a> · <a href="/admin/repositories/{{ row.name }}/taskpod-tags.json">taskpod-tags</a>{% if row.release and row.release.type == "promote" %} · <a href="/admin/repositories/{{ row.name }}/taskpod-release.json">taskpod-release</a>{% endif %}
         · <a href="https://{{ git_host }}/{{ row.name }}/settings/rules">rules on GitHub</a>{% endif %}</td>
     </tr>
     {% endfor %}
@@ -132,8 +132,9 @@
         {% if r.patterns %}Nothing to do if it matches {% for p in r.patterns %}<code>{{ p }}</code>{{ ", " if not loop.last }}{% endfor %}: it appears in the table above and in the task form within a minute (or <a href="/admin?refresh=1#repositories">refresh now</a>).
         Otherwise, add it to <code>git.allowedRepos</code> in your Helm values and run <code>helm upgrade</code>.
         {% else %}<code>git.allowedRepos</code> lists exact repositories, so add it there and run <code>helm upgrade</code>. To skip this step next time, use an owner wildcard such as <code>{{ (r.owners[0] if r.owners else "your-org") }}/*</code>: then installing the App is enough.{% endif %}</li>
-      <li><strong>Keep the sandbox on <code>claude/**</code> branches.</strong> Download the repository's <em>taskpod-sandbox</em> ruleset from the table, then on GitHub open the repository's <em>Settings → Rules → Rulesets → New ruleset → Import a ruleset</em> and upload it.
-        It restricts every branch outside <code>claude/**</code>; repository admins can always bypass it, the Taskpod App only to merge pull requests.
+      <li><strong>Keep the sandbox on <code>claude/**</code> branches.</strong> Download the repository's <em>taskpod-sandbox</em> and <em>taskpod-tags</em> rulesets from the table, then on GitHub open the repository's <em>Settings → Rules → Rulesets → New ruleset → Import a ruleset</em> and upload each.
+        <em>taskpod-sandbox</em> restricts every branch outside <code>claude/**</code>; repository admins can always bypass it, the Taskpod App only to merge pull requests.
+        <em>taskpod-tags</em> stops tasks from creating, moving or deleting tags, which could start a release workflow; only repository admins bypass it. With a <code>tag</code> release it leaves tag creation open, since the App creates the release tag.
         Repositories with a promote release get a second file, <em>taskpod-release</em>, that lets the App fast-forward the release branch.
         If bots such as Renovate or Dependabot push branches there, add them as bypass actors after the import.</li>
       <li><strong>Optional settings</strong> in your Helm values: the pipeline (<code>git.repoPipelines</code>), one-click releases (<code>git.repoReleases</code>), and, if tasks may change <code>.github/workflows</code>, the App's <em>Workflows: read and write</em> permission.</li>

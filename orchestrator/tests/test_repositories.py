@@ -84,8 +84,23 @@ async def test_rulesets_exclude_work_beads_and_release_branches():
     assert {"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"} in shop["taskpod-release"]["bypass_actors"]
 
     lib = repos.rulesets(settings, "acme/lib", "4242")
-    assert list(lib) == ["taskpod-sandbox"]
+    assert list(lib) == ["taskpod-sandbox", "taskpod-tags"]
     assert lib["taskpod-sandbox"]["conditions"]["ref_name"]["exclude"] == ["refs/heads/claude/**"]
+
+
+async def test_tags_ruleset_covers_every_tag_and_bypasses_only_admins():
+    settings = make_settings(repo_releases={"acme/lib": ReleaseConfig(type="tag", source="main"),
+                                            "acme/shop": ReleaseConfig(type="promote", source="dev", to="prd")})
+    for repo in ("acme/plain", "acme/shop"):
+        tags = repos.rulesets(settings, repo, "4242")["taskpod-tags"]
+        assert tags["target"] == "tag" and tags["enforcement"] == "active"
+        assert tags["conditions"]["ref_name"] == {"include": ["~ALL"], "exclude": []}
+        assert {r["type"] for r in tags["rules"]} == {"creation", "update", "deletion"}
+        assert all(a["actor_type"] != "Integration" for a in tags["bypass_actors"])
+    # A tag release creates the tag with the App's token: creation open, moving and deleting closed.
+    lib = repos.rulesets(settings, "acme/lib", "4242")["taskpod-tags"]
+    assert {r["type"] for r in lib["rules"]} == {"update", "deletion"}
+    assert all(a["actor_type"] != "Integration" for a in lib["bypass_actors"])
 
 
 async def test_preflight_check_records_each_repository():

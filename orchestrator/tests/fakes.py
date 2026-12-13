@@ -358,7 +358,8 @@ class FakeGit:
     async def push_rules(self, repo: str) -> PushRules:
         return self.push_rule_sets.get(repo) or PushRules(
             repo=repo, default_branch="main", default_branch_rules=frozenset({"pull_request"}),
-            other_branch_rules=frozenset({"creation", "update", "deletion"}))
+            other_branch_rules=frozenset({"creation", "update", "deletion"}),
+            tag_rules=frozenset({"creation", "update", "deletion"}))
 
     async def installed_repos(self) -> list[str]:
         from taskpod.git.base import GitHostError
