@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from conftest import make_settings
 from taskpod import service
 from taskpod.db.models import Task, User
+from taskpod.git.base import Comparison
 from taskpod.worker import Worker
 import test_web
 from test_web import TASK, csrf
@@ -282,3 +283,56 @@ async def test_other_failures_stay_red(web, cluster, git):
     assert data["display_status"] == "failed"
     page = (await c.get(f"/tasks/{task['id']}")).text
     assert 'class="task-icon s-failed"' in page and 'id="stopped-note"' not in page
+
+
+async def finish_continued_run(worker, cluster, sessions, task_id, result: str = "no_changes"):
+    await worker.tick()
+    task = await load(sessions, task_id)
+    cluster.start_pod(task.job_name)
+    await worker.tick()
+    cluster.terminate(task.job_name, json.dumps({"result": result, "summary": "nothing left to do"}),
+                      exit_code=1)
+    await worker.tick()
+    await worker.tick()
+    return await load(sessions, task_id)
+
+
+async def test_continued_run_without_new_commits_opens_a_pr_for_the_earlier_work(sessions, user, cluster, git):
+    # The earlier attempts' commits are on the work branch but not on the base branch: a continued
+    # run that finds nothing left to add must still get them a pull request.
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    first = await fail_with_partial(worker, cluster, sessions, task_id)
+    branch = first.work_branch
+    git.comparisons[(first.base_branch, branch)] = Comparison(status="ahead", ahead_by=3, behind_by=0,
+                                                              head_sha="a" * 40)
+    await rerun(sessions, user, task_id)
+    task = await finish_continued_run(worker, cluster, sessions, task_id)
+    assert (task.status, task.failure_reason, task.commit_sha) == ("done", None, "a" * 40)
+    assert git.prs[branch][0].head == branch and task.pr_url
+    assert task.summary == "nothing left to do"
+    assert any("without new commits" in e for e in await events(sessions, task_id))
+
+
+async def test_continued_run_without_new_commits_and_nothing_unmerged_is_no_changes(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await fail_with_partial(worker, cluster, sessions, task_id)
+    await rerun(sessions, user, task_id)
+    task = await finish_continued_run(worker, cluster, sessions, task_id)  # compare: identical
+    assert (task.status, task.failure_reason) == ("failed", "no_changes") and git.prs == {}
+
+
+async def test_continued_run_keeps_no_changes_when_the_compare_fails(sessions, user, cluster, git, monkeypatch):
+    from taskpod.git.base import GitHostError
+
+    async def down(*args, **kwargs):
+        raise GitHostError("GitHub is down")
+
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await fail_with_partial(worker, cluster, sessions, task_id)
+    await rerun(sessions, user, task_id)
+    monkeypatch.setattr(git, "compare", down)
+    task = await finish_continued_run(worker, cluster, sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "no_changes") and git.prs == {}

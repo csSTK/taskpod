@@ -602,13 +602,19 @@ class Worker:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
                                f"The task ran longer than {timeout} seconds")
         elif result.result == "ok":
-            task.status = TaskStatus.PUSHING
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
-            # The task page shows the rest as its own step (BUILD_SPEC 10.6).
-            step = "Update pull request" if task.pr_url else "Open pull request"
-            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"TASKPOD_STEP pr {step}", Redactor())
-            await self._delete_sandbox(task)
+            await self._to_pushing(s, task)
+        elif result.result == "no_changes" and (head := await self._unmerged_earlier_work(task)):
+            # A continued run that added nothing on top of earlier attempts' commits: those still
+            # need their pull request (the runner only compares with where this attempt started).
+            task.commit_sha = head
+            await repo.add_event(
+                s, task.id, STAGE_ORCHESTRATOR,
+                f"runner finished without new commits, but {task.work_branch} holds earlier attempts' "
+                f"commits that are not on {task.base_branch} (head {head}): opening a pull request for them",
+                Redactor())
+            await self._to_pushing(s, task)
         elif result.result == "needs_input":
             questions = await self._read_questions(task.id, pod.name)
             task.questions = questions
@@ -631,6 +637,28 @@ class Worker:
         else:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                (result.summary or f"The runner reported {result.result!r}") + pod.pod_note())
+
+    async def _to_pushing(self, s: AsyncSession, task: Task) -> None:
+        """running -> pushing: the commits are on the work branch, the pull request comes next."""
+        task.status = TaskStatus.PUSHING
+        # The task page shows the rest as its own step (BUILD_SPEC 10.6).
+        step = "Update pull request" if task.pr_url else "Open pull request"
+        await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"TASKPOD_STEP pr {step}", Redactor())
+        await self._delete_sandbox(task)
+
+    async def _unmerged_earlier_work(self, task: Task) -> str | None:
+        """For a run that continued the task's own partial work (no pull request yet): the head of
+        the work branch when it has commits the base branch lacks, else None. A revision is left
+        out: its commits are on its pull request already, so no new commits there is no_changes."""
+        if not partial.has_partial_work(task):
+            return None
+        try:
+            cmp = await self.git.compare(task.repo, task.base_branch, task.work_branch)
+        except GitHostError as exc:
+            log.warning("comparing the work branch with the base failed",
+                        extra={"task_id": str(task.id), "error": str(exc)})
+            return None
+        return cmp.head_sha if cmp.ahead_by > 0 and cmp.head_sha else None
 
     # Early sandbox death (BUILD_SPEC 9): a pod killed right after it started, before the agent
     # did anything, gets a new pod for the same attempt. The restart count is the job name's
