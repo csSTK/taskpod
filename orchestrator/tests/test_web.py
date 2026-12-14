@@ -160,7 +160,7 @@ async def test_task_without_token_is_409_and_explained(web):
     c = await client("ann")
     r = await c.post("/api/tasks", json=TASK, headers=csrf(c))
     assert r.status_code == 409 and r.json()["code"] == "no_token"
-    page = await c.get("/")
+    page = await c.get("/tasks/new")
     assert 'id="no-token"' in page.text and "Save it" in page.text
 
 
@@ -414,15 +414,17 @@ async def test_task_list_filters(web, cluster, git):
     await c.post("/api/tasks", json={**TASK, "title": "Second task"}, headers=csrf(c))
     async with app.state.sessions() as s, s.begin():
         (await s.get(Task, uuid.UUID(first["id"]))).status = "failed"
-    page = (await c.get("/")).text
+    page = (await c.get("/tasks")).text
     assert "All <span class=\"count\">2</span>" in page and "Failed or cancelled <span class=\"count\">1</span>" in page
-    failed = (await c.get("/?status=failed")).text
-    assert 'hx-get="/?status=failed"' in failed  # the list keeps its filter while it refreshes
-    failed = failed.split('id="task-list"', 1)[1]  # the form above it offers tasks to start after
+    failed = (await c.get("/tasks?status=failed")).text
+    assert 'hx-get="/tasks?status=failed"' in failed  # the list keeps its filter while it refreshes
+    failed = failed.split('id="task-list"', 1)[1]
     assert "Fix date format" in failed and "Second task" not in failed
-    queued = (await c.get("/?status=active")).text.split('id="task-list"', 1)[1]
+    queued = (await c.get("/tasks?status=active")).text.split('id="task-list"', 1)[1]
     assert "Second task" in queued and "Fix date format" not in queued
-    assert "Second task" in (await c.get("/?status=nonsense")).text  # unknown filter shows all
+    assert "Second task" in (await c.get("/tasks?status=nonsense")).text  # unknown filter shows all
+    r = await c.get("/?status=failed")  # links from before the inbox
+    assert r.status_code == 303 and r.headers["location"] == "/tasks?status=failed"
 
 
 async def test_task_page_steps_and_raw_log(web, cluster, git):

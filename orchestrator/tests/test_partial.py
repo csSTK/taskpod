@@ -265,7 +265,7 @@ async def test_agent_stopped_on_purpose_shows_as_a_warning(web, cluster, git):
     assert 'class="task-icon s-stopped"' in page and 'aria-label="Stopped"' in page
     assert 'id="stopped-note"' in page and "error-card" not in page
     assert "Stopped, work saved" in page and ">Continue</button>" in page
-    listing = (await c.get("/")).text
+    listing = (await c.get("/tasks")).text
     assert 's-stopped' in listing and "<code>stopped</code>" not in listing
 
 

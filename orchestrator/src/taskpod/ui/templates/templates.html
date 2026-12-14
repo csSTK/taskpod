@@ -3,7 +3,7 @@
 {% block main %}
 <section class="card">
   <h1>Templates</h1>
-  <p class="muted">Saved task forms. Pick one in <a href="/#new-task">New task</a>; save one with <em>Save as template</em> below the form.{% if user.is_admin %} Admins can share a template with everyone.{% endif %}</p>
+  <p class="muted">Saved task forms. Pick one in <a href="/tasks/new">New task</a>; save one with <em>Save as template</em> below the form.{% if user.is_admin %} Admins can share a template with everyone.{% endif %}</p>
   {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
   {% if request.query_params.get("saved") %}<p id="template-saved">Template saved.</p>{% endif %}
   {% if templates %}

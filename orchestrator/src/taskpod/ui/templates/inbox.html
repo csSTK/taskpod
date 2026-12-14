@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% block main %}
+<div id="inbox" hx-get="/" hx-select="#inbox" hx-target="this" hx-swap="outerHTML" hx-trigger="every 5s">
+<div class="page-head">
+  <div>
+    <h1>{{ headline }}</h1>
+    <p class="muted">{{ lanes[1].tasks|length }} working · {{ lanes[2].tasks|length }} ready to review</p>
+  </div>
+  <span class="spacer"></span>
+  <a class="button" href="/tasks/new">New task</a>
+</div>
+
+{% if getting_started %}
+<section class="card" id="getting-started">
+  <h2>Get started</h2>
+  <ol class="checklist">
+    {% for step in getting_started %}
+    <li class="{{ 'done' if step.done else 'todo' }}">{% if step.done %}<span class="sr-only">Done: </span>{% endif %}{% if step.href and not step.done %}<a href="{{ step.href }}">{{ step.text }}</a>{% else %}{{ step.text }}{% endif %}</li>
+    {% endfor %}
+  </ol>
+  <p class="muted small">This list goes away once everything is set up. The <a href="https://github.com/csSTK/taskpod#install">README</a> explains each step.</p>
+</section>
+{% endif %}
+
+<div class="lanes">
+{% for lane in lanes %}
+<section class="lane lane-{{ lane.key }}" aria-labelledby="lane-{{ lane.key }}">
+  <h2 id="lane-{{ lane.key }}">{{ lane.label }} <span class="count">{{ lane.tasks|length }}</span></h2>
+  {% for t in lane.tasks %}
+  {% set st = t|display_status %}
+  <article class="inbox-card{% if lane.key == 'needs_you' %} attention{% endif %}" id="task-{{ t.short_id }}">
+    <h3><span class="task-icon">{{ m.task_icon(st, 18) }}</span><a href="/tasks/{{ t.id }}">{% if t.ticket_key %}{{ t.ticket_key }}: {% endif %}{{ t.title }}</a></h3>
+    <p class="muted small">{{ t.repo }}{% if t.attempt > 1 %} · attempt {{ t.attempt }}{% endif %}</p>
+    {% if t.status == "needs_input" %}
+    <p>Claude has questions before it can go on.</p>
+    <a class="button block" href="/tasks/{{ t.id }}#questions-title">Answer questions</a>
+    {% elif t.status == "waiting" and lane.key == "needs_you" %}
+    <p>Saved for later. It starts when you say so.</p>
+    <form method="post" action="/tasks/{{ t.id }}/start">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="block">Start now</button>
+    </form>
+    {% elif t.status == "failed" %}
+    {% set why = explain(t) %}
+    <p class="why">{{ why.text }}</p>
+    {% if why.action == "rerun" %}
+    <form method="post" action="/tasks/{{ t.id }}/rerun">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="block">Run again</button>
+    </form>
+    {% elif why.action == "token" %}
+    <a class="button block" href="/token">Save a new token</a>
+    {% else %}
+    <a class="button block" href="/tasks/{{ t.id }}">Open task</a>
+    {% endif %}
+    {% if t.failure_reason and st != "stopped" %}<p class="muted small">Code: <code>{{ t.failure_reason }}</code></p>{% endif %}
+    {% elif lane.key == "working" %}
+    <p class="s-text s-{{ st }}">{% if t.status == "waiting" and t.depends_pending %}Starts after <a href="/tasks/{{ t.depends_on }}">#{{ t.depends_on.hex[:8] }}</a>{% if t.depends_pending == "merged" %} is merged{% else %} has a pull request{% endif %}{% else %}{{ m.status_text(t) }}{% endif %}</p>
+    {% elif lane.key == "review" %}
+    {% if t.merge_state in ("requested", "fixing", "fixed") %}<p>Merging: waiting for checks.</p>{% endif %}
+    <a class="button block secondary-link" href="{{ t.pr_url }}">Review PR {{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>
+    <p class="muted small">Want changes? <a href="/tasks/{{ t.id }}#revise">Ask Claude to revise</a></p>
+    {% else %}
+    <p class="muted small">{% if t.status == "cancelled" %}Cancelled{% elif t.pr_state == "closed" %}Pull request closed{% elif t.pr_url %}Merged · <a href="{{ t.pr_url }}">PR {{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>{% else %}Done{% endif %}</p>
+    {% endif %}
+  </article>
+  {% else %}
+  <p class="muted small empty">{{ {"needs_you": "Nothing waits for you.", "working": "Nothing running.", "review": "No pull requests to review.", "done": "Nothing finished this week."}[lane.key] }}</p>
+  {% endfor %}
+</section>
+{% endfor %}
+</div>
+<p class="muted small"><a href="/tasks">All tasks</a> lists every task, including older ones.</p>
+</div>
+{% endblock %}

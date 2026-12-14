@@ -21,7 +21,7 @@ async def test_checklist_until_the_first_task(web):
     r = await c.put("/api/me/token", json={"token": test_web.CLAUDE_TOKEN}, headers=csrf(c))
     assert r.status_code == 200
     page = (await c.get("/")).text
-    assert 'class="todo"><a href="#new-task">Submit your first task' in page
+    assert 'class="todo"><a href="/tasks/new">Submit your first task' in page
 
     r = await c.post("/api/tasks", json={"repo": "acme/a", "title": "T", "prompt": "P"}, headers=csrf(c))
     assert r.status_code == 201
