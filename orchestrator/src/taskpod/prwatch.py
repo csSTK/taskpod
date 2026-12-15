@@ -114,12 +114,13 @@ class PRWatch:
         return started
 
     async def refresh_states(self, at: datetime) -> int:
-        """Record which PRs of recent done tasks were merged or closed, and when (the dashboard's
+        """Record which PRs of recent finished tasks (also ones whose later revision or merge fix
+        failed: the PR can be merged on GitHub all the same) were merged or closed, and when (the dashboard's
         merge rate and time to merge), for every user, every STATE_INTERVAL per PR."""
         async with self.sessions() as s:
             rows = (await s.execute(
                 select(Task).where(
-                    Task.status == TaskStatus.DONE, Task.pr_url.is_not(None),
+                    Task.status.in_(TaskStatus.TERMINAL), Task.pr_url.is_not(None),
                     or_(Task.pr_state.is_(None), Task.pr_state == "open"),
                     or_(Task.merge_state.is_(None), Task.merge_state == MergeState.FAILED),
                     Task.finished_at > at - STATE_WINDOW,

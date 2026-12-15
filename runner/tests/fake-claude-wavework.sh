@@ -51,6 +51,12 @@ case "$prompt" in
           && git add -A && git commit -qm "Bead one (${e}.1)" && echo half > two.txt
         cat /fixtures/plan_limit.from-source.jsonl; exit 1
       fi
+      if [ "${FAKE_NT:-push}" = commit-all ]; then
+        # Every child committed in order, then the plan limit before the beads are closed.
+        for n in 1 2; do echo "$n" > "bead$n.txt" && git add -A && git commit -qm "Bead $n (${e}.$n)"; done
+        git push -q origin HEAD:main; cat /fixtures/plan_limit.from-source.jsonl; exit 1
+      fi
+      if [ "${FAKE_NT:-push}" = stopped ]; then result "Stopped: the frontend checks cannot run here."; exit 0; fi
       if grep -q ' epic$' <<<"$kids"; then result "Stopped: ${e} has epics as children."; exit 0; fi
       echo "$e" >> README.md && git add -A && git commit -qm "Implement ${e}" && git push -q origin HEAD:main
       # shellcheck disable=SC2046
@@ -84,6 +90,8 @@ case "$prompt" in
                  result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
       loop)      bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open e2e-zz.1; bead e2e-x1.2 e2e-x1 task open
                  bead e2e-zz.1 e2e-zz task open e2e-x1.2
+                 result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
+      chain)     bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open; bead e2e-x1.2 e2e-x1 task open e2e-x1.1
                  result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;
       two)       bead e2e-x1 "" epic open; bead e2e-x1.1 e2e-x1 task open; bead e2e-x1.2 e2e-x1 task open
                  result $'Created the epic.\nTASKPOD_EPIC e2e-x1' ;;

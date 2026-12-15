@@ -14,9 +14,10 @@
   const search = document.getElementById("log-search");
   const expandAll = document.getElementById("expand-all");
   // "stopped": failed for a soft reason (the agent handed over, work saved), shown as a warning.
-  const TERMINAL = ["done", "failed", "stopped", "cancelled"];
+  const TERMINAL = ["done", "failed", "stopped", "cancelled", "dismissed"];
   const STATUS_TEXT = { waiting: "Waiting for you to start it", queued: "Queued", starting: "Starting", running: "Running", pushing: "Opening PR",
-    needs_input: "Needs your answers", done: "Done", failed: "Failed", stopped: "Stopped, work saved", cancelled: "Cancelled" };
+    needs_input: "Needs your answers", done: "Done", failed: "Failed", stopped: "Stopped, work saved", cancelled: "Cancelled",
+    dismissed: "Dismissed" };
 
   let taskStatus = root.dataset.status;
   const attempts = [];
@@ -736,3 +737,8 @@ document.addEventListener("submit", (e) => {
     if (box.open) localStorage.removeItem(KEY); else localStorage.setItem(KEY, "yes");
   });
 })();
+
+// The list of failed tasks refreshes itself; not while tasks are picked, or the picks would be lost.
+document.addEventListener("htmx:beforeRequest", (e) => {
+  if (e.target.id === "task-list" && e.target.querySelector('input[name="task_id"]:checked')) e.preventDefault();
+});

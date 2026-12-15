@@ -5,9 +5,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from taskpod.db.models import FailureReason, MergeState, Task, TaskStatus
+from taskpod import partial
+from taskpod.db.models import FailureReason, Task, TaskStatus
 
-# How long finished, failed and cancelled tasks stay in the inbox. Older ones are under All tasks.
+# How long finished, failed and cancelled tasks stay in the inbox. Older ones are under All tasks. A
+# failed task with saved work stays until its submitter goes on with it or dismisses it.
 RECENT = timedelta(days=7)
 
 # Lane key, heading. In this order on the page.
@@ -50,12 +52,8 @@ def _recent(task: Task, now: datetime) -> bool:
     return (task.finished_at or task.created_at) >= now - RECENT
 
 
-def _merged(task: Task) -> bool:
-    return task.pr_state == "merged" or task.merge_state == MergeState.MERGED or task.merged_at is not None
-
-
 def lane(task: Task, now: datetime) -> str | None:
-    """The inbox lane of a task, or None when it is old enough to leave the inbox."""
+    """The inbox lane of a task, or None when it is dismissed or old enough to leave the inbox."""
     status = task.status
     if status == TaskStatus.NEEDS_INPUT:
         return "needs_you"
@@ -65,8 +63,11 @@ def lane(task: Task, now: datetime) -> str | None:
     if status in (TaskStatus.QUEUED, *TaskStatus.ACTIVE):
         return "working"
     if status == TaskStatus.FAILED:
-        return "needs_you" if _recent(task, now) else None
-    if status == TaskStatus.DONE and task.pr_url and not _merged(task) and task.pr_state in (None, "open"):
+        if task.dismissed:
+            return None
+        if not task.pr_merged and task.pr_state != "closed":  # else settled, like a done task
+            return "needs_you" if _recent(task, now) or partial.has_partial_work(task) else None
+    if status == TaskStatus.DONE and task.pr_url and not task.pr_merged and task.pr_state in (None, "open"):
         return "review"
     return "done" if _recent(task, now) else None
 

@@ -41,7 +41,7 @@
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit" class="block">Start now</button>
     </form>
-    {% elif t.status == "failed" %}
+    {% elif t.status == "failed" and lane.key == "needs_you" %}
     {% set why = explain(t) %}
     <p class="why">{{ why.text }}</p>
     {% if why.action == "rerun" %}
@@ -55,6 +55,12 @@
     <a class="button block" href="/tasks/{{ t.id }}">Open task</a>
     {% endif %}
     {% if t.failure_reason and st != "stopped" %}<p class="muted small">Code: <code>{{ t.failure_reason }}</code></p>{% endif %}
+    <form method="post" action="/tasks/{{ t.id }}/dismiss" class="dismiss">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="from" value="inbox">
+      <button type="submit" class="secondary block">Dismiss</button>
+    </form>
+    {% if t is holding_work %}<p class="muted small">Work that has no pull request is saved on its branch. If you dismiss the task, the branch is deleted after {{ retention_days }} days.</p>{% endif %}
     {% elif lane.key == "working" %}
     <p class="s-text s-{{ st }}">{% if t.status == "waiting" and t.depends_pending %}Starts after <a href="/tasks/{{ t.depends_on }}">#{{ t.depends_on.hex[:8] }}</a>{% if t.depends_pending == "merged" %} is merged{% else %} has a pull request{% endif %}{% else %}{{ m.status_text(t) }}{% endif %}</p>
     {% elif lane.key == "review" %}

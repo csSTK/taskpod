@@ -206,8 +206,9 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    the text) and a ticket key. **Talk it through first** opens a scoping chat instead.
 4. The home page, **Inbox**, sorts your tasks by what you have to do: **Needs you** (questions to
    answer, tasks saved for later, and tasks that failed in the last 7 days, each with why in plain
-   words and the button that fixes it), **Working**, **Ready to review** (open pull requests) and
-   **Done this week**. **All tasks** lists every task with filters.
+   words and the button that fixes it, or **Dismiss** to drop it), **Working**, **Ready to review** (open pull requests) and
+   **Done this week**. **All tasks** lists every task with filters; under *Failed* you can pick
+   several and dismiss them together.
 5. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
    was produced by an automated Claude Code session and needs human review.
 6. If a task hits your Claude plan's usage limit, it pauses ("Paused: plan limit, resumes at
@@ -445,7 +446,8 @@ there.
   off, recovery codes used or renewed, lockouts).
 - **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
   cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
-  branches of failed or cancelled tasks without a PR after `sandbox.branchRetentionDays`. It
+  branches of cancelled, dismissed or failed tasks without a PR after `sandbox.branchRetentionDays`,
+  but keeps a failed task's branch that has unmerged commits until you dismiss the task. It
   deletes the log lines of tasks that finished more than `sandbox.eventRetentionDays` (30) ago;
   the tasks themselves stay.
 - **Upgrades:** `helm upgrade` keeps the generated master key, session secret and passwords, so saved

@@ -415,7 +415,7 @@ async def test_task_list_filters(web, cluster, git):
     async with app.state.sessions() as s, s.begin():
         (await s.get(Task, uuid.UUID(first["id"]))).status = "failed"
     page = (await c.get("/tasks")).text
-    assert "All <span class=\"count\">2</span>" in page and "Failed or cancelled <span class=\"count\">1</span>" in page
+    assert "All <span class=\"count\">2</span>" in page and "Failed <span class=\"count\">1</span>" in page
     failed = (await c.get("/tasks?status=failed")).text
     assert 'hx-get="/tasks?status=failed"' in failed  # the list keeps its filter while it refreshes
     failed = failed.split('id="task-list"', 1)[1]

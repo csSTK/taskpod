@@ -484,6 +484,20 @@ async def cancel_task(request: Request, task_id: str):
         return service.task_json(await service.cancel_task(s, user, task_id))
 
 
+@router.post("/api/tasks/{task_id}/dismiss")
+async def dismiss_task(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.dismiss_task(s, user, task_id))
+
+
+@router.post("/api/tasks/{task_id}/restore")
+async def restore_task(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await _user(request, s)
+        return service.task_json(await service.restore_task(s, user, task_id))
+
+
 @router.post("/api/tasks/{task_id}/start")
 async def start_task(request: Request, task_id: str):
     async with _db(request) as s, s.begin():

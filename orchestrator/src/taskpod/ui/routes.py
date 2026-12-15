@@ -51,6 +51,7 @@ templates.env.globals["TRIGGERS"] = usage.TRIGGERS
 templates.env.globals["limits"] = attachments  # screenshot limits for _shots_input.html
 templates.env.globals["END_REASONS"] = usage.END_REASONS
 templates.env.filters["display_status"] = service.display_status
+templates.env.tests["holding_work"] = partial.has_partial_work
 templates.env.filters["wave_duration"] = wavework.duration
 templates.env.filters["wave_headline"] = wavework.headline
 PLAIN_BANNER = ("Sandboxes on this cluster share the node kernel. "
@@ -189,14 +190,15 @@ async def notice_accept(request: Request):
 
 # Tasks
 
-# Task list filters: key, label, statuses.
+# Task list filters: key, label, statuses as shown (service.display_status).
 FILTERS = (
     ("all", "All", None),
     ("waiting", "Waiting", (TaskStatus.WAITING,)),
     ("active", "Active", (TaskStatus.QUEUED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.PUSHING)),
     ("needs_input", "Needs you", (TaskStatus.NEEDS_INPUT,)),
     ("done", "Done", (TaskStatus.DONE,)),
-    ("failed", "Failed or cancelled", (TaskStatus.FAILED, TaskStatus.CANCELLED)),
+    ("failed", "Failed", (TaskStatus.FAILED, "stopped")),
+    ("dropped", "Cancelled or dismissed", (TaskStatus.CANCELLED, "dismissed")),
 )
 
 # The steps each pipeline goes through, as the task page shows them before they start. The runner
@@ -226,9 +228,10 @@ def pipeline_steps(settings, pipeline: str) -> list[tuple[str, str]]:
 
 def _filtered(tasks, key: str):
     statuses = dict((k, st) for k, _, st in FILTERS).get(key)
-    filters = [{"key": k, "label": label, "count": len(tasks) if st is None else sum(t.status in st for t in tasks)}
+    as_shown = [(t, service.display_status(t)) for t in tasks]
+    filters = [{"key": k, "label": label, "count": sum(st is None or d in st for _, d in as_shown)}
                for k, label, st in FILTERS]
-    shown = tasks if statuses is None else [t for t in tasks if t.status in statuses]
+    shown = [t for t, d in as_shown if statuses is None or d in statuses]
     return shown, filters
 
 
@@ -243,7 +246,8 @@ async def inbox_page(request: Request, status: str | None = None):
         lanes = inbox.build(tasks, repo.now())
         repos = await request.app.state.repos.available()
         return render(request, "inbox.html", user, lanes=lanes, headline=inbox.headline(lanes),
-                      explain=inbox.explain, task_count=len(tasks),
+                      explain=inbox.explain,
+                      retention_days=request.app.state.settings.branch_retention_days, task_count=len(tasks),
                       getting_started=_getting_started(request, user, repos, len(tasks)))
 
 
@@ -254,7 +258,8 @@ async def tasks_page(request: Request, status: str = "all"):
         user = await page_user(request, s)
         tasks, filters = _filtered(await service.visible_tasks(s, user), status)
         return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
-                      task_usage=await usage.list_figures(s, [t.id for t in tasks]))
+                      task_usage=await usage.list_figures(s, [t.id for t in tasks]),
+                      pickable={t.id for t in tasks if status == "failed" and service.can_dismiss(t)})
 
 
 async def _render_new_task(request: Request, s, user: User, *, form: dict | None = None, status: int = 200,
@@ -429,10 +434,12 @@ async def task_page(request: Request, task_id: str):
                       batch=await service.batch_of(s, task),
                       start_when=service.START_WHEN,
                       cancellable=task.status in service.CANCELLABLE,
+                      dismissable=service.can_dismiss(task),
+                      retention_days=request.app.state.settings.branch_retention_days,
                       startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
                       rerunnable=task.user_id == user.id and service.can_rerun(task),
                       revisable=task.user_id == user.id and service.can_revise(task)
-                      and task.merge_state not in MergeState.OPEN and task.merge_state != MergeState.MERGED,
+                      and task.merge_state not in MergeState.OPEN and not task.pr_merged,
                       mergeable=user.is_admin and service.can_merge(task),
                       merge_open=task.merge_state in MergeState.OPEN,
                       merge_withdrawable=user.is_admin and task.merge_state in MergeState.POLLED,
@@ -463,6 +470,33 @@ async def task_cancel(request: Request, task_id: str):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         await service.cancel_task(s, user, task_id)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/dismiss")
+async def tasks_dismiss(request: Request):
+    """The tasks picked in the list of failed tasks."""
+    form = await _form(request)
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.dismiss_tasks(s, user, [str(t) for t in form.getlist("task_id")][:200])
+    return back("/tasks?status=failed")
+
+
+@router.post("/tasks/{task_id}/dismiss")
+async def task_dismiss(request: Request, task_id: str):
+    form = await _form(request)
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.dismiss_task(s, user, task_id)
+    return back("/" if form.get("from") == "inbox" else f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/restore")
+async def task_restore(request: Request, task_id: str):
+    async with _db(request) as s, s.begin():
+        user = await page_user(request, s)
+        await service.restore_task(s, user, task_id)
     return back(f"/tasks/{task_id}")
 
 

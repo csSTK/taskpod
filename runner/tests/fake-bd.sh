@@ -26,6 +26,10 @@ case "$1" in
              fi
              cat /tmp/fake-beads.json 2>/dev/null || echo '[]' ;;
   close)     [ -f "$store/$2.json" ] || exit 1
+             # Like the real one: refuses while a bead it depends on is open.
+             for dep in $(jq -r '.dependencies[]? | select(.dependency_type == "blocks") | .id' "$store/$2.json"); do
+               [ "$(jq -r .status "$store/$dep.json" 2>/dev/null || echo closed)" = closed ] || exit 1
+             done
              jq -c '.status = "closed"' "$store/$2.json" > "$store/$2.next" && mv "$store/$2.next" "$store/$2.json" ;;
   dolt)      [ "$2" = push ] && echo "Push complete." ;;
 esac
