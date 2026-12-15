@@ -17,14 +17,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskpod import usage
-from taskpod.db.models import MergeState, Task, TaskAttempt, TaskStatus, User
+from taskpod.db.models import Task, TaskAttempt, TaskStatus, User
 
 PERIODS = (7, 30, 90)
 SOURCES = {None: "Task form or API", "github_issue": "GitHub issues", "jira_issue": "Jira issues"}
 
 
 def merged(t: Task) -> bool:
-    return t.pr_state == "merged" or t.merge_state == MergeState.MERGED or t.merged_at is not None
+    return t.pr_merged
 
 
 def _hours(values: list[float]) -> float | None:

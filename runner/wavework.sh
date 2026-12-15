@@ -57,6 +57,12 @@ has_open_tasks() {  # has_open_tasks <epic>: whether a direct child that isn't a
   [ "$(child_list "$1" | jq '[.[] | select(.issue_type != "epic" and .status != "closed")] | length')" != 0 ]
 }
 
+# epic_implemented <epic>: on a continued run, whether the epic has children and all are closed.
+epic_implemented() {
+  [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ] || return 1
+  [ "$(child_list "$1" | jq 'length > 0 and all(.[]; .status == "closed")')" = true ]
+}
+
 # plan_run <epic>: works out the units of the run without changing any bead. Sets
 #   PREP_BEADS  open beads outside the epic that its beads depend on (directly or through each
 #               other), for one next-task-beads session before anything else
@@ -136,7 +142,8 @@ plan_run() {
 # stopped run pushes no beads, so they arrive open again and next-task would implement them a
 # second time. wavework names each child's commit "<title> (<bead-id>)"; the WIP commits of
 # save_partial name none, so a half-done bead stays open. Only commits on top of the real base
-# branch count. Best effort: never fails the run.
+# branch count, oldest first: bd refuses to close a bead while one it depends on is open. Best
+# effort: never fails the run.
 close_committed_beads() {
   local origin="$1" sha subject id ids closed=""
   [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ] || return 0
@@ -159,7 +166,7 @@ close_committed_beads() {
         log "warning: bd close ${id} failed"
       fi
     done
-  done < <(git -C "$origin" log --format='%h %s' "refs/taskpod/base..refs/heads/${TASKPOD_BASE_BRANCH}" 2>/dev/null)
+  done < <(git -C "$origin" log --reverse --format='%h %s' "refs/taskpod/base..refs/heads/${TASKPOD_BASE_BRANCH}" 2>/dev/null)
   [ -z "$closed" ] || log "closed beads already committed on ${START_BRANCH}:${closed}"
 }
 
@@ -197,6 +204,14 @@ run_wavework() {
   configured_base="$(jq -r '.baseBranch // empty' .claude/wavework.json)"
   if [ "$configured_base" != "$TASKPOD_BASE_BRANCH" ]; then
     finish error "" "wavework's baseBranch is '${configured_base}', but the task's base branch is '${TASKPOD_BASE_BRANCH}'"
+  fi
+  # Without this the agent takes its own unmerged commits for work that is already merged.
+  if [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ]; then
+    UNATTENDED_PROMPT="${UNATTENDED_PROMPT} This run continues earlier work of the same task. \
+origin is a local copy whose ${TASKPOD_BASE_BRANCH} starts from the task's branch ${START_BRANCH}, so \
+commits you find on origin/${TASKPOD_BASE_BRANCH} may exist only on that branch, not on GitHub's \
+${TASKPOD_BASE_BRANCH}. Never report them as merged or as being on ${TASKPOD_BASE_BRANCH}: they get a \
+pull request after this run."
   fi
   models="$(jq -r '[.models.planning // "opus", .models.orchestration // "opus"] | join(" ")' .claude/wavework.json)"
   local plan_model="${models% *}" orch_model="${models#* }"
@@ -320,6 +335,12 @@ answer instead of an option."
   new_sha="$(git -C "$origin" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"
   if [ "$new_sha" = "$base_sha" ]; then
     if [ "$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .status' 2>/dev/null)" = "closed" ]; then
+      finish no_changes "" "$SUMMARY"
+    elif epic_implemented "$epic"; then
+      # The agent stopped (a check it could not run, say), but every child of the epic was committed
+      # by earlier attempts. The orchestrator opens the pull request for those on no_changes.
+      log "every bead of ${epic} is implemented on ${START_BRANCH}: nothing is left for another run"
+      RETRY_ATTEMPTS=6 retry bd_quiet dolt push || log "warning: bd dolt push failed"
       finish no_changes "" "$SUMMARY"
     else
       fail_with_partial stopped "next-task stopped before pushing. ${SUMMARY}"

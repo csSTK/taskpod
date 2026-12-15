@@ -3,7 +3,8 @@
 {% if tasks %}
 <ul class="task-list">
   {% for t in tasks %}
-  <li class="task-row">
+  <li class="task-row{% if pickable %} pick{% endif %}">
+    {% if pickable %}<input type="checkbox" name="task_id" value="{{ t.id }}" form="dismiss-form" aria-label="Pick {{ t.title }}"{% if t.id not in pickable %} disabled{% endif %}>{% endif %}
     <span class="task-icon s-{{ t|display_status }}">{{ m.task_icon(t|display_status) }}</span>
     <span class="task-main">
       <a class="task-title" href="/tasks/{{ t.id }}">{% if t.ticket_key %}{{ t.ticket_key }}: {% endif %}{{ t.title }}</a>
@@ -12,7 +13,7 @@
         {% if t.attempt > 1 %} · attempt {{ t.attempt }}{% endif %}
         {% set u = (task_usage or {}).get(t.id) %}{% if u %} · <span class="task-usage" title="Run time and Claude Code turns, all attempts">{{ u.run_seconds|duration }}{% if u.turns is not none %}, {{ u.turns }} turns{% endif %}</span>{% endif %}
         · {% if t.status == "waiting" and t.depends_pending %}{% set dep = by_id.get(t.depends_on) %}<span class="s-text s-waiting">waits for <a href="/tasks/{{ t.depends_on }}">#{{ t.depends_on.hex[:8] }}</a>{% if t.depends_pending == "merged" %} to be merged{% endif %}</span>{% if dep and dep.status in ("failed", "cancelled") %} <span class="error">(it {{ dep.status }})</span>{% endif %}
-        {%- else %}<span class="s-text s-{{ t|display_status }}">{{ m.status_text(t) }}</span>{% endif %}{% if t.failure_reason and t.failure_reason != "stopped" %} <code>{{ t.failure_reason }}</code>{% endif %}
+        {%- else %}<span class="s-text s-{{ t|display_status }}">{{ m.status_text(t) }}</span>{% endif %}{% if t|display_status == "failed" and t.failure_reason %} <code>{{ t.failure_reason }}</code>{% if t is holding_work %} · <span class="s-text s-stopped">work saved</span>{% endif %}{% endif %}
         {% if t.pr_url %} · <a href="{{ t.pr_url }}">PR {{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}
       </span>
     </span>

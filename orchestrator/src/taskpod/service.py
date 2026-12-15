@@ -117,7 +117,13 @@ def me(user: User, settings: Settings) -> dict:
 
 def display_status(task: Task) -> str:
     """The status the UI shows: a failed task that ended for a soft reason (the agent stopped on
-    purpose and handed over) shows as `stopped`, a warning instead of a failure."""
+    purpose and handed over) shows as `stopped`, a warning instead of a failure. A failed task whose
+    pull request is merged all the same (only a later revision or merge fix failed) shows as `done`,
+    and one its submitter dismissed as `dismissed`."""
+    if task.status == TaskStatus.FAILED and task.pr_merged:
+        return "done"
+    if task.dismissed:
+        return "dismissed"
     if task.status == TaskStatus.FAILED and task.failure_reason in FailureReason.SOFT:
         return "stopped"
     return task.status
@@ -168,6 +174,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "created_at": task.created_at.isoformat() if task.created_at else None,
         "started_at": task.started_at.isoformat() if task.started_at else None,
         "finished_at": task.finished_at.isoformat() if task.finished_at else None,
+        "dismissed_at": task.dismissed_at.isoformat() if task.dismissed and task.dismissed_at else None,
     }
     if with_prompt:
         data["prompt"] = task.prompt
@@ -627,6 +634,51 @@ async def cancel_task(s: AsyncSession, user: User, task_id: str) -> Task:
     return task
 
 
+def can_dismiss(task: Task) -> bool:
+    """Failed, not dismissed yet, and not settled by its merged pull request."""
+    return task.status == TaskStatus.FAILED and task.dismissed_at is None and not task.pr_merged
+
+
+async def _dismiss(s: AsyncSession, user: User, task: Task) -> None:
+    task.dismissed_at = repo.now()
+    who = "its submitter" if task.user_id == user.id else f"admin {user.subject}"
+    await repo.add_event(s, task.id, "orchestrator", f"dismissed by {who}", Redactor())
+    audit(log, "task_dismissed", user_id=str(user.id), task_id=str(task.id))
+
+
+async def dismiss_task(s: AsyncSession, user: User, task_id: str) -> Task:
+    """Takes a failed task the user won't go on with out of the inbox (BUILD_SPEC 9, "Dismiss").
+    Its saved work is deleted after the branch retention days; until then it can be restored."""
+    task = await get_task(s, user, task_id, lock=True)
+    if not can_dismiss(task):
+        raise ServiceError(409, "not_dismissable", "Only a failed task can be dismissed, and only once.")
+    await _dismiss(s, user, task)
+    return task
+
+
+async def dismiss_tasks(s: AsyncSession, user: User, task_ids: list[str]) -> int:
+    """Dismisses the picked tasks. One that is no longer failed (run again in another tab) is left
+    alone. Locked in ID order, so two requests cannot deadlock."""
+    done = 0
+    for task_id in sorted(set(task_ids)):
+        task = await get_task(s, user, task_id, lock=True)
+        if can_dismiss(task):
+            await _dismiss(s, user, task)
+            done += 1
+    return done
+
+
+async def restore_task(s: AsyncSession, user: User, task_id: str) -> Task:
+    """Undoes a dismissal: the task is an open failure again."""
+    task = await get_task(s, user, task_id, lock=True)
+    if not task.dismissed:
+        raise ServiceError(409, "not_dismissed", "Only a dismissed task can be restored.")
+    task.dismissed_at = None
+    await repo.add_event(s, task.id, "orchestrator", "restored after being dismissed", Redactor())
+    audit(log, "task_restored", user_id=str(user.id), task_id=str(task.id))
+    return task
+
+
 def can_rerun(task: Task) -> bool:
     return task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED) and not task.pr_url
 
@@ -714,7 +766,7 @@ async def revise_task(s: AsyncSession, settings: Settings, git, user: User, task
 def can_merge(task: Task) -> bool:
     """Finished with a PR whose merge is not already under way."""
     return (task.status in TaskStatus.TERMINAL and pr_number(task.pr_url) is not None
-            and task.merge_state not in MergeState.OPEN and task.merge_state != MergeState.MERGED)
+            and task.merge_state not in MergeState.OPEN and not task.pr_merged)
 
 
 def _require_admin(user: User, what: str) -> None:

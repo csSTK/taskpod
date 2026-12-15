@@ -27,6 +27,12 @@
       </form>
       {% endif %}
       {% endif %}
+      {% if dismissable %}
+      <form method="post" action="/tasks/{{ task.id }}/dismiss">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary" id="dismiss" title="Take it out of the inbox: you won't go on with it">Dismiss</button>
+      </form>
+      {% endif %}
       {% if cancellable %}
       <form method="post" action="/tasks/{{ task.id }}/cancel">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -35,7 +41,7 @@
       {% endif %}
     </div>
     <p class="run-facts">
-      <span><strong class="s-text s-{{ task|display_status }}" id="task-status" data-status="{{ task|display_status }}">{% if task.status == "waiting" and task.depends_pending %}Waiting for another task{% else %}{{ m.status_text(task) }}{% endif %}</strong>{% if task.failure_reason and task.failure_reason != "stopped" %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
+      <span><strong class="s-text s-{{ task|display_status }}" id="task-status" data-status="{{ task|display_status }}">{% if task.status == "waiting" and task.depends_pending %}Waiting for another task{% else %}{{ m.status_text(task) }}{% endif %}</strong>{% if task|display_status == "failed" and task.failure_reason %} <code>{{ task.failure_reason }}</code>{% endif %} · attempt {{ task.attempt }}</span>
       <span>{{ task.base_branch }} → <code>{{ task.work_branch }}</code></span>
       <span>{{ task.pipeline }} pipeline</span>
       <span>{{ task.isolation or "not started" }}{% if task.isolation %} sandbox{% endif %}</span>
@@ -46,13 +52,21 @@
 </div>
 <main class="run">
   {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
-  {% if task.failure_reason == "stopped" %}<p class="card warn-card" id="stopped-note">The agent stopped on purpose before finishing and saved its work on <code>{{ task.work_branch }}</code>. Read why in the summary below, then continue the task.</p>
+  {% if task.dismissed %}
+  <form method="post" action="/tasks/{{ task.id }}/restore" class="card" id="dismissed-note">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <p>Dismissed on {{ task.dismissed_at.strftime("%Y-%m-%d %H:%M UTC") }}.{% if partial_work %} Its saved work is deleted {{ retention_days }} days after that.{% endif %}{% if task.failure_detail %} It had failed: {{ task.failure_detail }}{% endif %}</p>
+    <button type="submit" class="secondary" id="restore">Restore</button>
+  </form>
+  {% elif task.status == "failed" and task.pr_merged %}<p class="card" id="merged-note">The pull request is merged. Only this task's last attempt after it failed{% if task.failure_detail %}: {{ task.failure_detail }}{% else %}.{% endif %}</p>
+  {% elif task.failure_reason == "stopped" %}<p class="card warn-card" id="stopped-note">The agent stopped on purpose before finishing and saved its work on <code>{{ task.work_branch }}</code>. Read why in the summary below, then continue the task.</p>
   {% elif task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
   {% if partial_work %}<p class="card" id="partial-work">The unfinished work of this run is saved on
     <a href="{{ partial_work.tree }}"><code>{{ partial_work.branch }}</code></a>
     (<a href="{{ partial_work.compare }}">compare with {{ task.base_branch }}</a>). No pull request was opened.
     {% if task.status == "waiting" %}When the task resumes, it continues from there.{% endif %}
-    {% if rerunnable %}<strong>Continue</strong> runs again on this branch and picks up from there; <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}</p>{% endif %}
+    {% if rerunnable %}<strong>Continue</strong> runs again on this branch and picks up from there; <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}
+    {% if task.status == "cancelled" %}The branch is deleted {{ retention_days }} days after the task was cancelled.{% elif dismissable %}The branch is kept until you dismiss the task, then deleted after {{ retention_days }} days.{% endif %}</p>{% endif %}
   {% if batch|length > 1 %}
   <p class="card" id="batch">Submitted together for {{ batch|length }} repositories:
     {% for b in batch %}{% if b.id == task.id %}<strong>{{ b.repo }}</strong>{% else %}<a href="/tasks/{{ b.id }}">{{ b.repo }}</a> <span class="muted">({{ m.status_text(b) }})</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</p>
@@ -89,7 +103,7 @@
   {% endif %}
   {% if task.merge_state == "merged" %}
   <p class="card" id="merge-status"><strong>Merged</strong>{% if task.merged_at %} on {{ task.merged_at.strftime("%Y-%m-%d %H:%M UTC") }}{% endif %}. {{ task.merge_detail or "" }}</p>
-  {% elif task.merge_state == "failed" %}
+  {% elif task.merge_state == "failed" and not task.pr_merged %}
   <p class="card error-card" id="merge-status"><strong>Merge stopped.</strong> {{ task.merge_detail }}</p>
   {% elif merge_open %}
   <section class="card" id="merge-status">
@@ -222,7 +236,7 @@
     <pre class="summary">{{ revision }}</pre>{% endif %}
   </details>
 </main>
-{% for kind in ("done", "failed", "stopped", "running", "queued", "needs_input", "cancelled", "skipped") %}
+{% for kind in ("done", "failed", "stopped", "running", "queued", "needs_input", "cancelled", "dismissed", "skipped") %}
 <template id="icon-{{ kind }}">{{ m.icon(kind, 18) }}</template>
 {% endfor %}
 {% endblock %}

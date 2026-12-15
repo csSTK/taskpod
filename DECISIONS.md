@@ -1207,9 +1207,8 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   (guided form, action inbox, keyboard first); the action inbox was chosen. Each card carries one
   action, and a failure says in a sentence what went wrong and offers the fix, with the reason code
   kept below it for people who know them.
-- **Failures leave the inbox after 7 days** (so do merged, closed and cancelled tasks). There is no
-  "dismiss": a failed task you don't want to retry drops off by itself, and **All tasks** keeps the
-  full history with the old filters.
+- **Failures leave the inbox after 7 days** (so do merged, closed and cancelled tasks). **All tasks**
+  keeps the full history with the old filters. (There was no "dismiss" at first; see below.)
 - **The form moved to its own page** (`/tasks/new`), opened from an *Ask Claude to…* field in the
   header. The title may stay empty and becomes the first line of the text, so a one-line request
   needs no second field.
@@ -1217,3 +1216,20 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   Scoping chats, Admin and Releases keep their URLs and are reached from Settings.
 - **This is the first slice.** The task page as a timeline, a real Settings hub, the team page as
   "what's blocking the team" and an admin inbox follow in later pull requests.
+
+## Dismissing failed tasks, and no silent loss of work (2026-12-15)
+
+- **Failed tasks can be dismissed.** Letting them drop off after 7 days left the list full of red
+  tasks nobody could clear, which hid the few that mattered. A dismissal is a timestamp next to the
+  `failed` status, not a new status: statistics stay true and it can be undone.
+- **Several at once by picking, not "dismiss all".** On the installation this came from, 3 of 20
+  failed tasks held finished work that was nowhere else.
+- **A failed task's branch with unmerged commits is never deleted on its own.** The 7-day cleanup
+  had deleted one such branch. Such tasks stay in the inbox until someone continues or dismisses them.
+- **A continued wavework run that stops with every bead of its epic closed counts as finished.** It
+  ends with `no_changes`, for which the orchestrator opens the pull request of the earlier attempts'
+  commits; the agent's summary says what it could not check. A stop with open beads stays `stopped`.
+  Beads committed by earlier attempts are now closed oldest first: `bd` refuses to close a bead whose
+  dependency is open, so newest first left most of them open.
+- **The agent is told that `origin` is a local copy.** In a continued run its base branch starts from
+  the task's branch, so agents reported their own unmerged commits as "already on dev".

@@ -114,6 +114,8 @@ class Client:
 
 
 def _status(t: dict) -> str:
+    if t.get("display_status") == "dismissed":
+        return "dismissed"
     text = STATUS_TEXT.get(t["status"], t["status"])
     if t["status"] == "failed" and t.get("failure_reason"):
         text += f" ({t['failure_reason']})"
@@ -261,7 +263,8 @@ def cmd_logs(c: Client, args, out):
 def cmd_simple(c: Client, args, out):
     tid = c.task_id(args.task)
     body = {"instructions": args.message or ""} if args.command == "revise" else None
-    path = {"cancel": "cancel", "start": "start", "rerun": "rerun", "revise": "revise"}[args.command]
+    path = {"cancel": "cancel", "start": "start", "rerun": "rerun", "revise": "revise",
+            "dismiss": "dismiss"}[args.command]
     t = c.request("POST", f"/api/tasks/{tid}/{path}", json=body)
     print(f"{_short(t)}  {_status(t)}", file=out)
     return 0
@@ -321,7 +324,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("task")
     s.add_argument("-f", "--follow", action="store_true", help="keep following until the task ends")
     for name, text in (("cancel", "cancel a task"), ("start", "start a waiting task"),
-                       ("rerun", "run a failed task again"), ("revise", "revise a done task from its PR review")):
+                       ("dismiss", "drop a failed task"), ("rerun", "run a failed task again"),
+                       ("revise", "revise a done task from its PR review")):
         s = sub.add_parser(name, help=text)
         s.add_argument("task")
         if name == "revise":
@@ -344,6 +348,7 @@ def main(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None
         handlers = {"whoami": cmd_whoami, "repos": cmd_repos, "templates": cmd_templates, "submit": cmd_submit,
                     "list": cmd_list, "show": cmd_show, "logs": cmd_logs, "open": cmd_open,
                     "cancel": cmd_simple, "start": cmd_simple, "rerun": cmd_simple, "revise": cmd_simple,
+                    "dismiss": cmd_simple,
                     "wait": lambda c, a, o: _wait(c, c.task_id(a.task), o)}
         code = handlers[args.command](c, args, out)
         return code or 0

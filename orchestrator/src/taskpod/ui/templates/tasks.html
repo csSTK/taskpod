@@ -15,6 +15,14 @@
   {% endfor %}
 </nav>
 
+{% if pickable %}
+<form method="post" action="/tasks/dismiss" id="dismiss-form" class="dismiss-bar">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="secondary">Dismiss picked tasks</button>
+  <span class="muted small">For tasks you won't go on with. Open one marked <em>work saved</em> first: it may hold work that is not merged.</span>
+</form>
+{% endif %}
+
 <section id="task-list" hx-get="/tasks?status={{ current_filter }}" hx-select="#task-list" hx-target="this" hx-swap="outerHTML" hx-trigger="every 5s" aria-label="My tasks">
   {% include "_task_table.html" %}
 </section>

@@ -1099,15 +1099,23 @@ class Worker:
                                                   idle_days=self.settings.needs_input_days)
 
     async def delete_stale_branches(self) -> None:
-        """Only branches recorded in `tasks`, of failed or cancelled tasks without a PR."""
+        """Only branches recorded in `tasks`, of failed or cancelled tasks without a PR. A failed
+        task's branch with commits its base lacks is kept until the task is dismissed."""
         cutoff = now() - timedelta(days=self.settings.branch_retention_days)
+        ended = func.coalesce(Task.dismissed_at, Task.finished_at)
         async with self.sessions() as s:
             tasks = (await s.execute(
                 select(Task).where(Task.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)),
                                    Task.pr_url.is_(None), Task.branch_deleted_at.is_(None),
-                                   Task.finished_at < cutoff).limit(50))).scalars().all()
+                                   ended < cutoff).order_by(ended))).scalars().all()
+        tried = 0
         for task in tasks:
+            if tried >= 50:
+                break
             try:
+                if task.status == TaskStatus.FAILED and not task.dismissed and await self._keeps_unmerged_work(task):
+                    continue
+                tried += 1
                 deleted = await self.git.delete_branch(task.repo, task.work_branch)
             except GitHostError as exc:
                 log.warning("deleting a work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
@@ -1119,6 +1127,22 @@ class Worker:
                     await repo.add_event(s, t.id, STAGE_ORCHESTRATOR,
                                          f"deleted work branch {t.work_branch}", Redactor())
                     audit(log, "branch_deleted", task_id=str(t.id), branch=t.work_branch)
+
+    async def _keeps_unmerged_work(self, task: Task) -> bool:
+        """Whether the failed task's branch holds commits that are nowhere else. The task then offers
+        them ("Continue"), which keeps it in the inbox until its submitter decides."""
+        if not await self.git.branch_exists(task.repo, task.work_branch):
+            return False
+        if (await self.git.compare(task.repo, task.base_branch, task.work_branch)).ahead_by <= 0:
+            return False
+        async with self.sessions() as s, s.begin():
+            t = await s.get(Task, task.id, with_for_update=True)
+            if t.status == TaskStatus.FAILED and t.continue_branch != t.work_branch:
+                t.continue_branch = t.work_branch
+                await repo.add_event(s, t.id, STAGE_ORCHESTRATOR,
+                                     f"kept {t.work_branch}: it has commits that are not on {t.base_branch}. "
+                                     "Dismiss the task to let it be deleted", Redactor())
+        return True
 
     async def delete_old_events(self, batch: int = 10_000) -> int:
         """Log lines of tasks that finished more than `event_retention_days` ago; 0 keeps them.

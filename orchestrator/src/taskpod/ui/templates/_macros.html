@@ -2,7 +2,7 @@
 {% macro icon(kind, size=18) -%}
 {%- set label = {"done": "Done", "failed": "Failed", "running": "Running", "queued": "Waiting",
                  "needs_input": "Needs your answers", "cancelled": "Cancelled", "skipped": "Not run",
-                 "stopped": "Stopped"}.get(kind, kind) -%}
+                 "stopped": "Stopped", "dismissed": "Dismissed"}.get(kind, kind) -%}
 <svg class="icon icon-{{ kind }}" width="{{ size }}" height="{{ size }}" viewBox="0 0 24 24" fill="none" role="img" aria-label="{{ label }}">
 {%- if kind == "done" -%}
 <circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M7.5 12.5l3 3 6-6.5" stroke="var(--on-status)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -12,7 +12,7 @@
 <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path class="spin" d="M12 3a9 9 0 0 1 9 9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
 {%- elif kind == "needs_input" -%}
 <circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M10 9.5a2 2 0 1 1 2.8 1.8c-.5.3-.8.7-.8 1.2V13M12 16.5h.01" stroke="var(--on-status)" stroke-width="2" stroke-linecap="round"/>
-{%- elif kind == "cancelled" -%}
+{%- elif kind in ("cancelled", "dismissed") -%}
 <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/><path d="M6 18L18 6" stroke="currentColor" stroke-width="2"/>
 {%- else -%}
 <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"{% if kind == "skipped" %} stroke-dasharray="3 3"{% endif %}/>
@@ -22,7 +22,7 @@
 
 {# Task status -> icon kind. #}
 {% macro task_icon(status, size=20) -%}
-{{ icon({"done": "done", "failed": "failed", "stopped": "stopped", "cancelled": "cancelled", "needs_input": "needs_input",
+{{ icon({"done": "done", "failed": "failed", "stopped": "stopped", "cancelled": "cancelled", "dismissed": "dismissed", "needs_input": "needs_input",
          "queued": "queued", "waiting": "queued"}.get(status, "running"), size) }}
 {%- endmacro %}
 
@@ -34,4 +34,4 @@
 
 {% set STATUS_TEXT = {"waiting": "Waiting for you to start it", "queued": "Queued", "starting": "Starting", "running": "Running", "pushing": "Opening PR",
                       "needs_input": "Needs your answers", "done": "Done", "failed": "Failed",
-                      "stopped": "Stopped, work saved", "cancelled": "Cancelled"} %}
+                      "stopped": "Stopped, work saved", "cancelled": "Cancelled", "dismissed": "Dismissed"} %}

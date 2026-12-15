@@ -161,7 +161,7 @@ async def rerun_task(session: AsyncSession, task: Task, *, keep_branch: bool = F
         task.work_branch = f"{work_branch_for(task.id, task.ticket_key)}-r{task.attempt}"
         task.continue_branch = None
     task.status = TaskStatus.QUEUED
-    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "branch_deleted_at",
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "branch_deleted_at", "dismissed_at",
                   "started_at", "finished_at", "resume_at"):
         setattr(task, field, None)
     task.plan_limit_resumes = 0
@@ -205,7 +205,7 @@ async def revise_task(session: AsyncSession, task: Task, section: str, stage: st
     task.revised_at = now()
     task.status = TaskStatus.QUEUED
     for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
-                  "finished_at"):
+                  "finished_at", "dismissed_at"):
         setattr(task, field, None)
     await usage.open_attempt(session, task, "revise", now())
     await add_event(session, task.id, stage, section, Redactor())
@@ -219,7 +219,7 @@ async def queue_merge_fix(session: AsyncSession, task: Task, reason: str) -> Non
     task.continue_branch = task.work_branch
     task.status = TaskStatus.QUEUED
     for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
-                  "finished_at", "resume_at"):
+                  "finished_at", "resume_at", "dismissed_at"):
         setattr(task, field, None)
     task.plan_limit_resumes = 0
     await usage.open_attempt(session, task, "merge_fix", now())

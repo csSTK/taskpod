@@ -172,6 +172,9 @@ class Task(Base):
     batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
     source_ref: Mapped[str | None] = mapped_column(Text)
     source_url: Mapped[str | None] = mapped_column(Text)
+    # When the submitter (or an admin) dismissed the failed task. Only means something while the
+    # task is `failed`, see `dismissed`; a new attempt clears it.
+    dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -179,6 +182,15 @@ class Task(Base):
     @property
     def short_id(self) -> str:
         return self.id.hex[:8]
+
+    @property
+    def dismissed(self) -> bool:
+        return self.status == TaskStatus.FAILED and self.dismissed_at is not None
+
+    @property
+    def pr_merged(self) -> bool:
+        """Its pull request is merged, by Taskpod or on GitHub."""
+        return self.pr_state == "merged" or self.merge_state == MergeState.MERGED or self.merged_at is not None
 
 
 class TaskEvent(Base):

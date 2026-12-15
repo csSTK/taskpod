@@ -24,7 +24,7 @@ echo "$TOKEN" | taskpod login --url https://taskpod.example.com --token-stdin
 | `taskpod show ID` | A task's details (`--json`) |
 | `taskpod logs ID` | Its log; `-f` follows until it ends |
 | `taskpod wait ID` | Wait until it is done |
-| `taskpod cancel`, `start`, `rerun ID` | As the task page's buttons |
+| `taskpod cancel`, `start`, `rerun`, `dismiss ID` | As the task page's buttons |
 | `taskpod revise ID -m "..."` | Revise a done task from its PR review, with extra instructions |
 | `taskpod open ID` | Open it in the browser (`--print-only`) |
 | `taskpod templates` | Your and shared templates |

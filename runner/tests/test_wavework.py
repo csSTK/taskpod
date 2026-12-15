@@ -378,6 +378,34 @@ def test_continued_run_closes_the_beads_committed_earlier(sandbox):
 
 
 @needs_image
+def test_continued_run_that_stops_with_every_bead_implemented_is_no_changes(sandbox):
+    """The orchestrator then opens the pull request for the earlier attempts' commits."""
+    install_wavework(sandbox)
+    _, first = run(sandbox, t2t="chain", nt="commit-all")
+    assert first["result"] == "plan_limit"
+    (sandbox / "out" / "bd-calls").unlink()
+    proc, result = run(sandbox, t2t="chain", nt="stopped",
+                       extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "no_changes", proc.stdout
+    assert "frontend checks cannot run" in result["summary"]  # the pull request says what is open
+    # Oldest first: bd refuses to close e2e-x1.2 while e2e-x1.1, which it depends on, is open.
+    assert "closed beads already committed on claude/task-11111111: e2e-x1.1 e2e-x1.2" in proc.stdout
+    assert bd_calls(sandbox)[-1] == "bd dolt push"
+    nt = claude_calls(sandbox)[-1]
+    system = nt[nt.index("--append-system-prompt") + 1]
+    assert "may exist only on that branch" in system and "claude/task-11111111" in system
+
+
+@needs_image
+def test_continued_run_that_stops_with_an_open_bead_stays_stopped(sandbox):
+    install_wavework(sandbox)
+    _, first = run(sandbox, t2t="two", nt="commit-one")
+    assert first["result"] == "plan_limit"
+    _, result = run(sandbox, t2t="two", nt="stopped", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
+    assert result["result"] == "stopped"
+
+
+@needs_image
 def test_continued_run_builds_on_the_partial_work(sandbox):
     install_wavework(sandbox)
     _, first = run(sandbox, nt="partial")
