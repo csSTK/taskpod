@@ -167,6 +167,9 @@ class Task(Base):
     pr_state: Mapped[str | None] = mapped_column(Text)
     # Fixes of failing checks started by Taskpod, and the PR head the last one was for: one per head.
     ci_fixes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # The pull request was opened although the agent stopped at its final checks (a draft, BUILD_SPEC
+    # 9). Cleared by a revision that finishes.
+    gate_failed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     ci_fixed_sha: Mapped[str | None] = mapped_column(Text)
     # Tasks submitted together for several repositories share this id (BUILD_SPEC 9, "Batch").
     batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)

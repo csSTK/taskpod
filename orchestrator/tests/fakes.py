@@ -168,6 +168,7 @@ class FakeGit:
         self.branches_down = False  # the Git host cannot be reached for branch lookups
         self.branch_lookups = 0
         # Merging (BUILD_SPEC 9, "Merge")
+        self.drafts: set[str] = set()  # head branches whose pull request was opened as a draft
         self.mergeable: dict[int, str] = {}  # number -> GitHub mergeable_state (default clean)
         self.checks = CheckStatus()
         self.check_reads: list[str] = []
@@ -252,6 +253,8 @@ class FakeGit:
 
         if self.fail_pr:
             raise GitHostError("could not open pull request (HTTP 422)")
+        if pr.draft:
+            self.drafts.add(pr.head)
         if pr.head not in self.prs:
             self.prs[pr.head] = (pr, f"https://github.com/{pr.repo}/pull/{len(self.prs) + 1}")
         return self.prs[pr.head][1]

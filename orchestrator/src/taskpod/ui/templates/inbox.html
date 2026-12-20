@@ -66,6 +66,7 @@
     <p class="s-text s-{{ st }}">{% if t.status == "waiting" and t.depends_pending %}Starts after <a href="/tasks/{{ t.depends_on }}">#{{ t.depends_on.hex[:8] }}</a>{% if t.depends_pending == "merged" %} is merged{% else %} has a pull request{% endif %}{% else %}{{ m.status_text(t) }}{% endif %}</p>
     {% elif lane.key == "review" %}
     {% if t.merge_state in ("requested", "fixing", "fixed") %}<p>Merging: waiting for checks.</p>{% endif %}
+    {% if t.gate_failed %}<p class="s-text s-stopped">The final checks did not pass. The pull request says why.</p>{% endif %}
     <a class="button block secondary-link" href="{{ t.pr_url }}">Review PR {{ '#' ~ t.pr_url.rsplit('/', 1)[1] }}</a>
     <p class="muted small">Want changes? <a href="/tasks/{{ t.id }}#revise">Ask Claude to revise</a></p>
     {% else %}

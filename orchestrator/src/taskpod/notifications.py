@@ -82,7 +82,7 @@ def state(task: Task) -> State | None:
         return None  # a merge fix runs as an attempt: its end is not news, the merge's is
     if task.status == TaskStatus.DONE:
         kind = "pr_updated" if task.revised_at is not None else "pr_opened"
-        return State(f"{a}:done", kind, KINDS[kind])
+        return State(f"{a}:done", kind, KINDS[kind] + (", but its final checks did not pass" if task.gate_failed else ""))
     if task.status == TaskStatus.FAILED:
         if task.failure_reason in FailureReason.SOFT:
             return State(f"{a}:failed", "stopped", KINDS["stopped"])

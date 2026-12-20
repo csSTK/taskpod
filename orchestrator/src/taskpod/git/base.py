@@ -31,6 +31,7 @@ class PullRequestSpec:
     body: str
     base: str
     head: str
+    draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class PullRequestState:
     mergeable_state: str = "unknown"
     base: str = ""  # base branch name; "" when unknown
     merged_at: datetime | None = None  # when GitHub merged it
+    draft: bool = False
 
 
 @dataclass(frozen=True)
