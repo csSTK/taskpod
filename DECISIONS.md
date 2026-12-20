@@ -495,6 +495,13 @@ function, and their PRs conflicted. A task can now wait for another one (BUILD_S
 - **Migration `0004`.** Other branches in flight may also add a `0004`; whichever merges second
   renumbers its revision and `down_revision`.
 
+### A stopped dependency does not cancel its dependents (2026-12-20)
+
+- **Stopped is not failed.** One stop cancelled a whole chain of tasks that then had to be started
+  again one by one. They now wait until the stopped task is done, dismissed or cancelled.
+- **Run again keeps "start after"** when the other task can still finish. Dropping it started epics
+  whose base branch lacked the work they build on. Start now still skips the wait.
+
 ## Resume after the plan limit
 
 A run that hit the plan limit used to fail with `plan_limit`, and the task had to be queued

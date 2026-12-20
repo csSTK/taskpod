@@ -86,16 +86,67 @@ async def test_failed_dependency_cancels_the_task(web, cluster, git):
     await _set(app, first["id"], status="failed", failure_reason="timeout")
     await worker.tick()
     got = await _get(c, second["id"])
-    assert (got["status"], got["depends_pending"], got["depends_on"]) == ("cancelled", None, first["id"])
+    assert (got["status"], got["depends_on"]) == ("cancelled", first["id"])
     assert f"Task {first['id'][:8]}, which this task was set to start after, failed" in got["failure_detail"]
     assert (await _get(c, held["id"]))["status"] == "waiting"  # waiting without a dependency: left alone
     async with app.state.sessions() as s:
         lines = (await s.execute(select(TaskEvent.line).where(TaskEvent.task_id == uuid.UUID(second["id"])))).scalars()
         assert f"cancelled: task {first['id'][:8]} it starts after failed" in list(lines)
     assert "which this task was set to start after, failed" in (await c.get(f"/tasks/{second['id']}")).text
-    # Like any cancelled task without a PR, it can run again.
+    # Like any cancelled task without a PR, it can run again; without waiting, as the other one is still failed.
     got = (await c.post(f"/api/tasks/{second['id']}/rerun", headers=csrf(c))).json()
-    assert got["status"] == "queued"
+    assert (got["status"], got["depends_pending"]) == ("queued", None)
+
+
+async def test_run_again_waits_for_the_dependency_that_runs_again(web, cluster, git):
+    client, app, settings = web
+    c = await client("dep-again", token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    first = (await c.post("/api/tasks", json={**TASK, "hold": True}, headers=csrf(c))).json()
+    second = (await c.post("/api/tasks", json={**TASK, "start_after": first["id"]}, headers=csrf(c))).json()
+    await _set(app, first["id"], status="failed", failure_reason="timeout")
+    await worker.release_dependents()
+    assert (await _get(c, second["id"]))["status"] == "cancelled"
+    await _set(app, first["id"], status="running", failure_reason=None)
+    got = (await c.post(f"/api/tasks/{second['id']}/rerun", headers=csrf(c))).json()
+    assert (got["status"], got["depends_pending"], got["attempt"]) == ("waiting", "done", 2)
+    await worker.release_dependents()
+    assert (await _get(c, second["id"]))["status"] == "waiting"
+    await _set(app, first["id"], status="done", pr_url=PR)
+    await worker.release_dependents()
+    assert (await _get(c, second["id"]))["status"] == "queued"
+
+
+async def test_a_stopped_dependency_keeps_the_task_waiting(web, cluster, git):
+    client, app, settings = web
+    c = await client("dep-stop", token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    first = (await c.post("/api/tasks", json={**TASK, "hold": True}, headers=csrf(c))).json()
+    second = (await c.post("/api/tasks", json={**TASK, "start_after": first["id"]}, headers=csrf(c))).json()
+    await _set(app, first["id"], status="failed", failure_reason="stopped")
+    await worker.release_dependents()
+    got = await _get(c, second["id"])
+    assert (got["status"], got["depends_pending"]) == ("waiting", "done")
+    assert "which stopped and needs you" in (await c.get(f"/tasks/{second['id']}")).text
+    # Given up: dismissed.
+    assert (await c.post(f"/api/tasks/{first['id']}/dismiss", headers=csrf(c))).status_code == 200
+    await worker.release_dependents()
+    assert (await _get(c, second["id"]))["status"] == "cancelled"
+
+
+async def test_a_stopped_revision_still_releases_after_its_merge(web, cluster, git):
+    client, app, settings = web
+    c = await client("dep-rev", token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    first = (await c.post("/api/tasks", json={**TASK, "hold": True}, headers=csrf(c))).json()
+    second = (await c.post("/api/tasks", json={**TASK, "start_after": first["id"], "start_when": "merged"},
+                           headers=csrf(c))).json()
+    await _set(app, first["id"], status="failed", failure_reason="stopped", pr_url=PR)
+    await worker.release_dependents(poll_merges=True)
+    assert (await _get(c, second["id"]))["status"] == "waiting"
+    git.merged.add(PR)
+    await worker.release_dependents(poll_merges=True)
+    assert (await _get(c, second["id"]))["status"] == "queued"
 
 
 async def test_dependency_rules_and_cycles(web, cluster, git):
