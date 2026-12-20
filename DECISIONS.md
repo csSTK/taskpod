@@ -533,6 +533,14 @@ again by hand once the limit reset. Now it pauses and resumes on its own (BUILD_
   20 hours away) on the task page and list. Times are UTC like the rest of the UI. The live task
   page reloads when the task enters or leaves `waiting`, so the header and buttons are
   server-rendered; the log marks the stopped attempt as ended ("plan limit").
+## Continue once after the time limit (2026-12-20)
+
+- **Once, and only on saved work.** Six of nine timed-out runs finished on the next attempt, which a
+  person had to start. A second timeout in a row points to a task that is too large or stuck, so it
+  fails then. Each continuation can use the plan for a whole time limit again.
+- **Counted from `task_attempts`, no new column:** the attempts with trigger `timeout_resume` since the
+  last one a person started.
+
 ## Several Claude accounts per user (2026-12-06)
 
 A user can save up to three extra Claude plan tokens next to their token. A run uses the first

@@ -462,10 +462,9 @@ class Worker:
                     seconds=self.settings.timeout_for(task.pipeline) + jobs.TERMINATION_GRACE_SECONDS + 60)
                 if pod is not None and not pod.terminated and now() < grace_ends:
                     return  # still within its termination grace period
-                await self._check_partial_branch(s, task)
+                saved = await self._check_partial_branch(s, task)
                 timeout = self.settings.timeout_for(task.pipeline)
-                await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
-                                   f"The task ran longer than {timeout} seconds")
+                await self._time_limit(s, task, saved, f"The task ran longer than {timeout} seconds")
                 return
             if pod is not None and pod.terminated:
                 await self._handle_result(s, task, pod)
@@ -594,13 +593,13 @@ class Worker:
         task.commit_sha = result.commit
         await usage.end_attempt(s, task, "timeout" if timed_out and result.result != "ok" else result.result,
                                 pod.finished_at or now(), result.usage, pod_started_at=pod.started_at)
-        if result.result != "ok" and partial.accept_partial_branch(task, result.partial_branch):
+        saved = result.result != "ok" and partial.accept_partial_branch(task, result.partial_branch)
+        if saved:
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"partial work saved on {task.work_branch} ({result.commit or 'no commit'})", Redactor())
         if timed_out and result.result != "ok":
             timeout = self.settings.timeout_for(task.pipeline)
-            await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
-                               f"The task ran longer than {timeout} seconds")
+            await self._time_limit(s, task, saved, f"The task ran longer than {timeout} seconds")
         elif result.result == "ok":
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
@@ -630,8 +629,7 @@ class Worker:
                                f"Gave up after {task.plan_limit_resumes} automatic resumes.")
         elif result.result == "timeout":
             timeout = self.settings.timeout_for(task.pipeline)
-            await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
-                               f"The task reached its time limit of {timeout} seconds")
+            await self._time_limit(s, task, saved, f"The task reached its time limit of {timeout} seconds")
         elif result.result in RESULT_FAILURES:
             await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result], result.summary)
         else:
@@ -754,18 +752,38 @@ class Worker:
             f"automatic resume {task.plan_limit_resumes} of {self.settings.plan_limit_max_resumes}", Redactor())
         await self._finish(s, task, TaskStatus.WAITING, None, None)
 
-    async def _check_partial_branch(self, s: AsyncSession, task: Task) -> None:
-        """A pod that ended without a readable result may still have pushed partial work."""
-        if partial.has_partial_work(task) or task.pr_url:
+    async def _time_limit(self, s: AsyncSession, task: Task, saved: bool, detail: str) -> None:
+        """The run hit its time limit. When it saved work, the task continues on it by itself, at
+        most `timeout_max_resumes` times in a row; a run that saved nothing would only repeat itself."""
+        cap = self.settings.timeout_max_resumes
+        done = await usage.timeout_resumes(s, task)
+        if not saved or done >= cap:
+            if done:
+                detail += f". Gave up after {done} automatic continuation{'s' if done != 1 else ''}"
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT, detail)
             return
+        await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                             f"{detail}; continuing on its saved work ({done + 1} of {cap})", Redactor())
+        await usage.end_attempt(s, task, "timeout", now())
+        task.summary = None
+        await self._finish(s, task, TaskStatus.WAITING, None, None)
+        await repo.resume_task(s, task, "time limit reached", "timeout_resume")
+        audit(log, "task_timeout_resumed", task_id=str(task.id), user_id=str(task.user_id), resume=done + 1)
+
+    async def _check_partial_branch(self, s: AsyncSession, task: Task) -> bool:
+        """A pod that ended without a readable result may still have pushed partial work. Returns
+        whether it did; False too when the branch already held an earlier run's work."""
+        if partial.has_partial_work(task) or task.pr_url:
+            return False
         try:
             exists = await self.git.branch_exists(task.repo, task.work_branch)
         except GitHostError as exc:
             log.warning("checking the work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
-            return
-        if exists and partial.accept_partial_branch(task, task.work_branch):
-            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
-                                 f"partial work found on {task.work_branch}", Redactor())
+            return False
+        if not exists or not partial.accept_partial_branch(task, task.work_branch):
+            return False
+        await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"partial work found on {task.work_branch}", Redactor())
+        return True
 
     async def _read_questions(self, task_id: uuid.UUID, pod_name: str) -> str | None:
         for line in reversed(await self.cluster.pod_logs(pod_name)):

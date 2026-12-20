@@ -373,6 +373,7 @@ class Settings:
     housekeeping_interval_seconds: int = 300
     plan_limit_retry_seconds: int = 3600
     plan_limit_max_resumes: int = 6
+    timeout_max_resumes: int = 1
     # Webhooks may go to private, loopback or cluster addresses, and over plain http (off: only
     # https to public addresses, so a user cannot make the orchestrator call internal services).
     notify_allow_private_hosts: bool = False
@@ -507,6 +508,7 @@ class Settings:
             housekeeping_interval_seconds=_int(env, "TASKPOD_HOUSEKEEPING_INTERVAL_SECONDS", 300),
             plan_limit_retry_seconds=_int(env, "TASKPOD_PLAN_LIMIT_RETRY_SECONDS", 3600),
             plan_limit_max_resumes=_int(env, "TASKPOD_PLAN_LIMIT_MAX_RESUMES", 6, minimum=0),
+            timeout_max_resumes=_int(env, "TASKPOD_TIMEOUT_MAX_RESUMES", 1, minimum=0),
         )
 
     def repo_allowed(self, repo: str) -> bool:

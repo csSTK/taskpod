@@ -96,6 +96,7 @@ sandbox:
   # Plan limit: a task that hits it waits until the reset Claude Code reports and then resumes.
   planLimitRetrySeconds: 3600  # wait this long when no reset time is reported
   planLimitMaxResumes: 6       # automatic resumes per task; 0 fails it at once
+  timeoutMaxResumes: 1         # continue this often after the time limit, if work was saved; 0: never
   resources: {}          # requests/limits for task pods; defaults: 500m/1Gi/2Gi requests (cpu/memory/ephemeral-storage), 2/4Gi/10Gi limits; merged key by key, null drops a default
   # Extra environment variables for task pods, e.g. a switch that points a project's tests at the
   # sandbox's PostgreSQL (README: "Tests with a database"). Not secret: visible in the Job spec.
