@@ -70,6 +70,7 @@ class RunnerResult:
     commit: str | None = None
     summary: str | None = None
     resets_at: datetime | None = None  # plan_limit: when the limit resets, if Claude Code said
+    implemented: bool = False  # stopped: all of the work is committed, only the final checks are open
     partial_branch: str | None = None  # a failed run pushed its partial work there (BUILD_SPEC 10.3)
     usage: usage.Usage | None = None  # turns, tokens and API-equivalent cost of the attempt
 
@@ -90,7 +91,7 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
         resets_at = None
     partial_branch = data.get("partial_branch")
     return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"),
-                        resets_at=resets_at,
+                        resets_at=resets_at, implemented=data.get("implemented") is True,
                         partial_branch=partial_branch if isinstance(partial_branch, str) else None,
                         usage=usage.parse_usage(data.get("usage")))
 
@@ -114,8 +115,13 @@ def pr_body(task: Task, user: User) -> str:
     who = user.display_name or user.subject
     summary = (task.summary or "").strip() or "_No summary was returned by the session._"
     closes = intake.closes_line(task)
+    warning = (
+        "> **The final checks did not pass.** All of the work is committed, but the agent stopped at its "
+        "last checks: a test failed or could not run in the sandbox, or a review finding is still open. "
+        "It says why below. Check this pull request's own checks and the open points before you merge it.\n\n"
+    ) if task.gate_failed else ""
     return (
-        f"{summary}\n\n" + (f"{closes}\n\n" if closes else "") + "---\n\n"
+        f"{warning}{summary}\n\n" + (f"{closes}\n\n" if closes else "") + "---\n\n"
         f"Submitted by {who} · Taskpod task `{task.id}` · pipeline `{task.pipeline}`\n\n"
         "This change was produced by an automated Claude Code session and needs human review."
     )
@@ -602,6 +608,8 @@ class Worker:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
                                f"The task ran longer than {timeout} seconds")
         elif result.result == "ok":
+            if task.merge_state != MergeState.FIXING:  # a merge fix only merges the base branch
+                task.gate_failed = False
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"runner finished, commit {result.commit}", Redactor())
             await self._to_pushing(s, task)
@@ -614,6 +622,15 @@ class Worker:
                 f"runner finished without new commits, but {task.work_branch} holds earlier attempts' "
                 f"commits that are not on {task.base_branch} (head {head}): opening a pull request for them",
                 Redactor())
+            await self._to_pushing(s, task)
+        elif result.result == "stopped" and result.implemented and partial.has_partial_work(task):
+            # Everything is committed and only the final checks are open: a person can judge that on
+            # a draft pull request, where the repository's own CI also runs.
+            task.gate_failed = True
+            await repo.add_event(
+                s, task.id, STAGE_ORCHESTRATOR,
+                f"the agent stopped at its final checks with all of the work on {task.work_branch}: "
+                "opening a draft pull request", Redactor())
             await self._to_pushing(s, task)
         elif result.result == "needs_input":
             questions = await self._read_questions(task.id, pod.name)
@@ -801,7 +818,7 @@ class Worker:
                 await self._update_pull_request(s, task, user)
                 return
             spec = PullRequestSpec(repo=task.repo, title=pr_title(task), body=pr_body(task, user),
-                                   base=task.base_branch, head=task.work_branch)
+                                   base=task.base_branch, head=task.work_branch, draft=task.gate_failed)
             try:
                 task.pr_url = await self.git.open_pull_request(spec)
             except GitHostError as exc:

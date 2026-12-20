@@ -137,10 +137,13 @@ class GitHubApp:
         if resp.status_code == 200 and resp.json():
             return resp.json()[0]["html_url"]
 
-        resp = await self._request(
-            "POST", f"/repos/{pr.repo}/pulls", token,
-            json={"title": pr.title, "body": pr.body, "base": pr.base, "head": pr.head},
-        )
+        payload = {"title": pr.title, "body": pr.body, "base": pr.base, "head": pr.head}
+        resp = await self._request("POST", f"/repos/{pr.repo}/pulls", token,
+                                   json={**payload, "draft": True} if pr.draft else payload)
+        if pr.draft and resp.status_code == 422 and "draft" in resp.text.lower():
+            # Private repositories on GitHub's free plan have no drafts: say it in the title instead.
+            resp = await self._request("POST", f"/repos/{pr.repo}/pulls", token,
+                                       json={**payload, "title": f"[Checks not passed] {pr.title}"})
         if resp.status_code != 201:
             raise GitHostError(f"could not open pull request (HTTP {resp.status_code}) {_message(resp)}".strip())
         return resp.json()["html_url"]
@@ -191,7 +194,8 @@ class GitHubApp:
         return PullRequestState(number=number, state=state, head=head.get("ref", "") if same_repo else "",
                                 url=data.get("html_url", ""), head_sha=str(head.get("sha") or ""),
                                 mergeable_state=mergeable_state,
-                                base=str((data.get("base") or {}).get("ref") or ""), merged_at=merged_at)
+                                base=str((data.get("base") or {}).get("ref") or ""), merged_at=merged_at,
+                                draft=bool(data.get("draft")))
 
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
         token = await self._installation_token(repo, {"pull_requests": "read"})

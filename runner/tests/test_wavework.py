@@ -378,15 +378,47 @@ def test_continued_run_closes_the_beads_committed_earlier(sandbox):
 
 
 @needs_image
-def test_continued_run_that_stops_with_every_bead_implemented_is_no_changes(sandbox):
-    """The orchestrator then opens the pull request for the earlier attempts' commits."""
+def test_stop_at_the_final_checks_reports_the_work_as_implemented(sandbox):
+    """Every child is committed and only the final checks are open: a draft pull request follows."""
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="chain", nt="gate")
+    assert (result["result"], result.get("implemented")) == ("stopped", True), proc.stdout
+    assert result["partial_branch"] == "claude/task-11111111" and "2 flaky tests" in result["summary"]
+    gd = ["--git-dir", str(sandbox / "remote" / "repo.git")]
+    assert git(*gd, "rev-parse", "claude/task-11111111") == result["commit"]
+    assert {"Bead (e2e-x1.1)", "Bead (e2e-x1.2)"} <= set(pushed_log(sandbox))
+    calls = bd_calls(sandbox)
+    assert [c.split()[2] for c in calls if c.startswith("bd close")] == ["e2e-x1.1", "e2e-x1.2"]  # not the epic
+    assert calls[-1] == "bd dolt push"
+
+
+@needs_image
+def test_stop_in_a_sub_epic_with_other_work_open_is_not_implemented(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, t2t="nested", nt="gate")  # stops in e2e-x1.2; e2e-x1.1.1 never ran
+    assert result["result"] == "stopped" and "implemented" not in result
+    assert result["partial_branch"] == "claude/task-11111111"
+    assert "bd dolt push" not in bd_calls(sandbox)
+
+
+@needs_image
+def test_revision_that_stops_at_the_final_checks_stays_stopped(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, t2t="chain", nt="gate", extra_env={"TASKPOD_SAVE_PARTIAL": "0"})
+    assert result["result"] == "stopped" and "implemented" not in result
+
+
+@needs_image
+def test_continued_run_that_stops_with_every_bead_implemented_reports_it(sandbox):
+    """The orchestrator then opens a draft pull request for the earlier attempts' commits."""
     install_wavework(sandbox)
     _, first = run(sandbox, t2t="chain", nt="commit-all")
     assert first["result"] == "plan_limit"
     (sandbox / "out" / "bd-calls").unlink()
     proc, result = run(sandbox, t2t="chain", nt="stopped",
                        extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
-    assert result["result"] == "no_changes", proc.stdout
+    assert (result["result"], result.get("implemented")) == ("stopped", True), proc.stdout
+    assert result["commit"] == first["commit"]
     assert "frontend checks cannot run" in result["summary"]  # the pull request says what is open
     # Oldest first: bd refuses to close e2e-x1.2 while e2e-x1.1, which it depends on, is open.
     assert "closed beads already committed on claude/task-11111111: e2e-x1.1 e2e-x1.2" in proc.stdout
@@ -402,7 +434,7 @@ def test_continued_run_that_stops_with_an_open_bead_stays_stopped(sandbox):
     _, first = run(sandbox, t2t="two", nt="commit-one")
     assert first["result"] == "plan_limit"
     _, result = run(sandbox, t2t="two", nt="stopped", extra_env={"TASKPOD_CONTINUE_BRANCH": "claude/task-11111111"})
-    assert result["result"] == "stopped"
+    assert result["result"] == "stopped" and "implemented" not in result
 
 
 @needs_image

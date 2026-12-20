@@ -90,10 +90,11 @@ write_result() {
     # iconv -c drops a multi-byte character cut in half by head -c.
     clipped="$(printf '%s' "$summary" | head -c "$limit" | iconv -f UTF-8 -t UTF-8 -c || true)"
     message="$(jq -cn --arg r "$result" --arg c "$commit" --arg s "$clipped" --arg ra "$RESETS_AT" \
-      --arg p "$PARTIAL_BRANCH" --arg u "$usage" \
+      --arg p "$PARTIAL_BRANCH" --arg i "${IMPLEMENTED:-}" --arg u "$usage" \
       '{result: $r} + (if $c != "" then {commit: $c} else {} end) + (if $s != "" then {summary: $s} else {} end)
        + (if $r == "plan_limit" and ($ra | test("^[0-9]+$")) then {resets_at: ($ra | tonumber)} else {} end)
        + (if $p != "" then {partial_branch: $p} else {} end)
+       + (if $i != "" then {implemented: true} else {} end)
        + (if $u != "" then {usage: ($u | fromjson)} else {} end)')"
     [ "$(printf '%s' "$message" | wc -c)" -le "$MAX_MESSAGE_BYTES" ] && break
     limit=$((limit / 2))

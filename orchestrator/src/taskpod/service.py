@@ -159,6 +159,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "depends_on": str(task.depends_on) if task.depends_on else None,
         "depends_pending": task.depends_pending,
         "pr_url": task.pr_url,
+        "gate_failed": task.gate_failed,
         "auto_revisions": task.auto_revisions,
         "batch_id": str(task.batch_id) if task.batch_id else None,
         "ci_fixes": task.ci_fixes,
