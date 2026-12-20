@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -71,7 +72,23 @@ class RunnerResult:
     summary: str | None = None
     resets_at: datetime | None = None  # plan_limit: when the limit resets, if Claude Code said
     partial_branch: str | None = None  # a failed run pushed its partial work there (BUILD_SPEC 10.3)
+    needs: str | None = None  # stopped: what the agent needs from the submitter, in a sentence
     usage: usage.Usage | None = None  # turns, tokens and API-equivalent cost of the attempt
+
+
+# The first line of a stopped run's summary (runner: needs_first).
+_NEEDS = re.compile(r"\ATASKPOD_NEEDS\s+(\w+)\s*:\s*(\S.*)(?:\n+|\Z)")
+NEEDS_LABELS = {"decision": "Needs your decision", "environment": "The sandbox cannot do this",
+                "fix": "Still open"}
+
+
+def split_needs(summary: str | None) -> tuple[str | None, str | None]:
+    """(what a stopped run needs, the summary with that line in plain words)."""
+    m = _NEEDS.match(summary or "")
+    if m is None:
+        return None, summary
+    needs = f"{NEEDS_LABELS.get(m.group(1).lower(), 'Needs you')}: {m.group(2).strip()}"
+    return needs, f"{needs}\n\n{summary[m.end():]}".strip()
 
 
 def parse_termination_message(message: str | None) -> RunnerResult | None:
@@ -89,7 +106,10 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
     except (OverflowError, OSError, ValueError):
         resets_at = None
     partial_branch = data.get("partial_branch")
-    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=data.get("summary"),
+    needs, summary = None, data.get("summary")
+    if data["result"] == "stopped" and isinstance(summary, str):
+        needs, summary = split_needs(summary)
+    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=summary, needs=needs,
                         resets_at=resets_at,
                         partial_branch=partial_branch if isinstance(partial_branch, str) else None,
                         usage=usage.parse_usage(data.get("usage")))
@@ -633,7 +653,8 @@ class Worker:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.TIMEOUT,
                                f"The task reached its time limit of {timeout} seconds")
         elif result.result in RESULT_FAILURES:
-            await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result], result.summary)
+            await self._finish(s, task, TaskStatus.FAILED, RESULT_FAILURES[result.result],
+                               result.needs or result.summary)
         else:
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                (result.summary or f"The runner reported {result.result!r}") + pod.pod_note())

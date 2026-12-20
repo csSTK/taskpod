@@ -6,7 +6,9 @@
 <svg class="icon icon-{{ kind }}" width="{{ size }}" height="{{ size }}" viewBox="0 0 24 24" fill="none" role="img" aria-label="{{ label }}">
 {%- if kind == "done" -%}
 <circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M7.5 12.5l3 3 6-6.5" stroke="var(--on-status)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-{%- elif kind in ("failed", "stopped") -%}
+{%- elif kind == "stopped" -%}
+<circle cx="12" cy="12" r="10" fill="currentColor"/><rect x="8.25" y="8.25" width="7.5" height="7.5" rx="1" fill="var(--on-status)"/>
+{%- elif kind == "failed" -%}
 <circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7" stroke="var(--on-status)" stroke-width="2.2" stroke-linecap="round"/>
 {%- elif kind == "running" -%}
 <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path class="spin" d="M12 3a9 9 0 0 1 9 9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>

@@ -8,7 +8,7 @@ from conftest import make_settings
 from taskpod import service
 from taskpod.db.models import Task, User
 from taskpod.git.base import Comparison
-from taskpod.worker import Worker
+from taskpod.worker import Worker, parse_termination_message
 import test_web
 from test_web import TASK, csrf
 
@@ -267,6 +267,35 @@ async def test_agent_stopped_on_purpose_shows_as_a_warning(web, cluster, git):
     assert "Stopped, work saved" in page and ">Continue</button>" in page
     listing = (await c.get("/tasks")).text
     assert 's-stopped' in listing and "<code>stopped</code>" not in listing
+
+
+def test_what_a_stopped_run_needs_is_read_from_its_summary():
+    def parse(summary, result="stopped"):
+        return parse_termination_message(json.dumps({"result": result, "summary": summary}))
+
+    r = parse("TASKPOD_NEEDS decision: Keep the API?\n\nnext-task stopped.")
+    assert (r.needs, r.summary) == ("Needs your decision: Keep the API?", "Needs your decision: Keep the API?\n\nnext-task stopped.")
+    assert parse("TASKPOD_NEEDS other: Look.").needs == "Needs you: Look."
+    for r in (parse("next-task stopped."), parse("TASKPOD_NEEDS decision:"), parse("TASKPOD_NEEDS fix: x", "error")):
+        assert r.needs is None
+    assert parse("next-task stopped.").summary == "next-task stopped."
+
+
+async def test_inbox_says_what_a_stopped_task_needs(web, cluster, git):
+    client, app, settings = web
+    c = await client("partial-n", token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    task = (await c.post("/api/tasks", json=TASK, headers=csrf(c))).json()
+    await worker.tick()
+    name = next(iter(cluster.jobs))
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({"result": "stopped", "summary":
+                                        "TASKPOD_NEEDS decision: Keep <b>v1</b>?\n\nnext-task stopped."}), exit_code=1)
+    await worker.tick()
+    for page in ((await c.get("/")).text, (await c.get(f"/tasks/{task['id']}")).text):
+        assert "Needs your decision: Keep &lt;b&gt;v1&lt;/b&gt;?" in page and "TASKPOD_NEEDS" not in page
+        stopped = page.split('icon icon-stopped"', 1)[1].split("</svg>", 1)[0]
+        assert "<rect" in stopped and "M8.5 8.5l7 7" not in stopped  # its own sign, not the failure's X
 
 
 async def test_other_failures_stay_red(web, cluster, git):

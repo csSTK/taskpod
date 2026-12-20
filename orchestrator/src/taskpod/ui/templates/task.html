@@ -59,7 +59,7 @@
     <button type="submit" class="secondary" id="restore">Restore</button>
   </form>
   {% elif task.status == "failed" and task.pr_merged %}<p class="card" id="merged-note">The pull request is merged. Only this task's last attempt after it failed{% if task.failure_detail %}: {{ task.failure_detail }}{% else %}.{% endif %}</p>
-  {% elif task.failure_reason == "stopped" %}<p class="card warn-card" id="stopped-note">The agent stopped on purpose before finishing and saved its work on <code>{{ task.work_branch }}</code>. Read why in the summary below, then continue the task.</p>
+  {% elif task.failure_reason == "stopped" %}<p class="card warn-card" id="stopped-note">The agent stopped on purpose before finishing and saved its work on <code>{{ task.work_branch }}</code>.{% if task.failure_detail and task.failure_detail != task.summary %} <strong>{{ task.failure_detail }}</strong>{% endif %} Read why in the summary below, then continue the task.</p>
   {% elif task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
   {% if partial_work %}<p class="card" id="partial-work">The unfinished work of this run is saved on
     <a href="{{ partial_work.tree }}"><code>{{ partial_work.branch }}</code></a>
