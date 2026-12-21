@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -218,7 +218,10 @@ class Worker:
                 select(Task.id, Task.depends_pending, dep.repo, dep.pr_url)
                 .join(dep, dep.id == Task.depends_on)
                 .where(Task.status == TaskStatus.WAITING, Task.depends_pending.is_not(None),
-                       dep.status == TaskStatus.DONE))).all()
+                       # A revision that stopped leaves its pull request open: it can still be merged.
+                       or_(dep.status == TaskStatus.DONE,
+                           and_(dep.status == TaskStatus.FAILED, dep.failure_reason.in_(FailureReason.SOFT),
+                                dep.pr_url.is_not(None)))))).all()
         if poll_merges and any(pending == "merged" for _, pending, _, _ in rows):
             self._last_merge_poll = time.monotonic()
         merged: dict[str, bool] = {}
@@ -252,19 +255,23 @@ class Worker:
 
     async def cancel_orphaned_dependents(self) -> None:
         """Cancels `waiting` tasks whose dependency failed or was cancelled: they would never start.
+        A dependency that only stopped (FailureReason.SOFT) is usually continued, so its dependents
+        keep waiting until it is done, or is dismissed or cancelled.
         Like any cancelled task without a PR they can run again, e.g. after the dependency did."""
         dep = aliased(Task)
         async with self.sessions() as s, s.begin():
             rows = (await s.execute(
                 select(Task, dep.status).join(dep, dep.id == Task.depends_on)
                 .where(Task.status == TaskStatus.WAITING, Task.depends_pending.is_not(None),
-                       dep.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)))
+                       or_(dep.status == TaskStatus.CANCELLED,
+                           and_(dep.status == TaskStatus.FAILED,
+                                or_(dep.failure_reason.is_(None), dep.failure_reason.not_in(FailureReason.SOFT),
+                                    dep.dismissed_at.is_not(None)))))
                 .with_for_update(of=Task, skip_locked=True))).all()
             for task, dep_status in rows:
                 detail = (f"Task {task.depends_on.hex[:8]}, which this task was set to start after, "
                           f"{dep_status}. Run that task again, then run this one again.")
-                task.status = TaskStatus.CANCELLED
-                task.depends_pending = None
+                task.status = TaskStatus.CANCELLED  # depends_pending stays: service.rerun_task waits again
                 task.failure_detail = detail
                 task.finished_at = now()
                 await usage.end_attempt(s, task, "cancelled", task.finished_at)

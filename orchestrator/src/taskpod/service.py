@@ -720,9 +720,17 @@ async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: s
     task = await _own_task_to_run(s, settings, user, task_id)
     if not can_rerun(task):
         raise ServiceError(409, "not_rerunnable", "Only a failed or cancelled task without a pull request can run again.")
-    task.depends_pending = None  # a task run again by hand no longer waits for another one
+    # Cancelled because the task before it failed: wait for that one again, unless it is still failed.
+    dep = await dependency_of(s, task) if task.depends_pending else None
+    if dep is None or dep.status == TaskStatus.CANCELLED or (
+            dep.status == TaskStatus.FAILED and (dep.dismissed or dep.failure_reason not in FailureReason.SOFT)):
+        dep = None
     keep = partial.can_continue(task) and not fresh
     await repo.rerun_task(s, task, keep_branch=keep)
+    if dep is not None:
+        await _wait_for(s, task, dep, task.depends_pending)
+    else:
+        task.depends_pending = None
     audit(log, "task_rerun", user_id=str(user.id), task_id=str(task.id), attempt=task.attempt, continued=keep)
     return task
 

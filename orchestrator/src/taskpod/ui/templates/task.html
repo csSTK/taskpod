@@ -74,7 +74,9 @@
   {% endif %}
   {% if dependency %}{% set dep_link %}<a href="/tasks/{{ dependency.id }}">#{{ dependency.short_id }} {{ dependency.title }}</a>{% endset %}
   {% if task.status == "waiting" and task.depends_pending %}
-  {% if dependency.status in ("failed", "cancelled") %}
+  {% if dependency|display_status == "stopped" %}
+  <p class="card warn-card" id="dependency">Waits for {{ dep_link }}, which stopped and needs you. Continue that task: this one starts by itself once {{ start_when[task.depends_pending] }}. Or start it now without waiting.</p>
+  {% elif dependency.status in ("failed", "cancelled") %}
   <p class="card error-card" id="dependency">This task waits for {{ dep_link }}, which {{ dependency.status }}. It will not start by itself: start it now, cancel it, or run {{ dependency.title }} again.</p>
   {% else %}
   <p class="card" id="dependency">Waits for {{ dep_link }} ({{ m.STATUS_TEXT.get(dependency.status, dependency.status) }}{% if dependency.pr_url %}, <a href="{{ dependency.pr_url }}">PR {{ '#' ~ dependency.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}). It starts by itself once {{ start_when[task.depends_pending] }}.</p>
