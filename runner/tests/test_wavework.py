@@ -466,6 +466,17 @@ def test_stopped_next_task_is_stopped(sandbox):
 
 
 @needs_image
+def test_what_a_stopped_run_needs_survives_a_long_summary(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, nt="needs")
+    assert result["result"] == "stopped"
+    assert result["summary"].startswith("TASKPOD_NEEDS decision: Keep the old API or drop it?\n\nnext-task stopped")
+    assert result["summary"].count("TASKPOD_NEEDS") == 1
+    nt = claude_calls(sandbox)[-1]
+    assert "TASKPOD_NEEDS <kind>: <text>" in nt[nt.index("--append-system-prompt") + 1]
+
+
+@needs_image
 def test_bootstrap_failure(sandbox):
     install_wavework(sandbox)
     _, result = run(sandbox, extra_env={"FAKE_BD_BOOTSTRAP": "fail"})

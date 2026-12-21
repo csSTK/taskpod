@@ -50,6 +50,14 @@ async def test_finished_work_gets_a_draft_pr(sessions, user, cluster, git):
     assert service.task_json(task)["gate_failed"] is True
 
 
+async def test_the_draft_says_what_the_agent_needs(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task = await stop(worker, cluster, sessions, await submit(sessions, user), implemented=True,
+                      summary="TASKPOD_NEEDS environment: The e2e tests need Docker.\n\nStopped.")
+    body = git.prs[task.work_branch][0].body
+    assert "The sandbox cannot do this: The e2e tests need Docker." in body and "TASKPOD_NEEDS" not in body
+
+
 async def test_unfinished_work_still_stops(sessions, user, cluster, git):
     worker = Worker(make_settings(), sessions, cluster, git)
     task = await stop(worker, cluster, sessions, await submit(sessions, user))

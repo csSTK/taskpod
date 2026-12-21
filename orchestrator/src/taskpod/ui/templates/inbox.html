@@ -44,6 +44,7 @@
     {% elif t.status == "failed" and lane.key == "needs_you" %}
     {% set why = explain(t) %}
     <p class="why">{{ why.text }}</p>
+    {% if st == "stopped" and t.failure_detail %}<p class="needs">{{ t.failure_detail|truncate(300) }}</p>{% endif %}
     {% if why.action == "rerun" %}
     <form method="post" action="/tasks/{{ t.id }}/rerun">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

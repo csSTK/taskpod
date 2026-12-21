@@ -13,7 +13,10 @@
 
 UNATTENDED_PROMPT="This is an unattended run: no human can answer and AskUserQuestion is not \
 available. Wherever a skill says to ask the user, take its default option (for watching CI: \
-Skip). Wherever it says to stop and report, stop and report. Background commands are not \
+Skip). Wherever it says to stop and report, stop and report, and end your final message with one \
+line 'TASKPOD_NEEDS <kind>: <text>': the text says in one or two plain sentences what the submitter \
+has to decide or do next, and the kind is decision (a choice only they can make), environment \
+(something this sandbox cannot run) or fix (a problem that is still open). Background commands are not \
 available: never end your turn to wait for something, run it in the foreground. \
 ${SANDBOX_NOTE:-} For browser tests, download the browser of the project's Playwright version first, for example with playwright install chromium, without --with-deps: the system \
 libraries are installed."

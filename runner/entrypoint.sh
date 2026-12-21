@@ -86,6 +86,7 @@ sum_usage() {
 write_result() {
   local result="$1" commit="${2:-}" summary="${3:-}" limit=2000 message clipped usage
   usage="$(sum_usage)"
+  [ "$result" != stopped ] || summary="$(needs_first "$summary")"
   while :; do
     # iconv -c drops a multi-byte character cut in half by head -c.
     clipped="$(printf '%s' "$summary" | head -c "$limit" | iconv -f UTF-8 -t UTF-8 -c || true)"
@@ -100,6 +101,15 @@ write_result() {
     limit=$((limit / 2))
   done
   printf '%s' "$message" > "$TERMINATION_LOG"
+}
+
+# needs_first <summary>: moves the agent's `TASKPOD_NEEDS <kind>: <text>` line (UNATTENDED_PROMPT in
+# wavework.sh) to the start, where cutting a long summary cannot lose it.
+needs_first() {
+  local line
+  line="$(grep -E '^[`*]*TASKPOD_NEEDS ' <<<"$1" | tail -n 1 | tr -d '`*')"
+  [ -n "$line" ] || { printf '%s' "$1"; return 0; }
+  printf '%s\n\n%s' "${line:0:400}" "$(grep -vE '^[`*]*TASKPOD_NEEDS ' <<<"$1")"
 }
 
 # Writes the termination message and exits.

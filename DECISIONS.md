@@ -1232,6 +1232,13 @@ after the result-mapping change: 8 passed in 10 min 5 s.
 - **This is the first slice.** The task page as a timeline, a real Settings hub, the team page as
   "what's blocking the team" and an admin inbox follow in later pull requests.
 
+## A stopped task says what it needs (2026-12-20)
+
+- **Its own sign.** Stopped had the failure's X in another color, so a list of handed-over tasks read
+  as a list of failures. It is a stop square now.
+- **One line from the agent, not a guess from its report.** Stop reports run to many paragraphs. The
+  agent names the decision, the missing tool or the open problem in one line for the inbox.
+
 ## Dismissing failed tasks, and no silent loss of work (2026-12-15)
 
 - **Failed tasks can be dismissed.** Letting them drop off after 7 days left the list full of red

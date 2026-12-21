@@ -119,6 +119,7 @@ TASKPOD_QUESTIONS $q" ;;
                result "Epic e2e-x1 is done and pushed to main." ;;
       nothing) echo closed > /tmp/fake-epic-status; result "Nothing to change; epic closed." ;;
       stopped) result "Stopped: child e2e-x1.1 is blocked." ;;
+      needs)   result "Stopped: two ways are possible. $(printf 'x%.0s' {1..5000})"$'\n`TASKPOD_NEEDS decision: Keep the old API or drop it?`' ;;
       plan)    cat /fixtures/plan_limit.from-source.jsonl; exit 1 ;;
       # Two waves of implementer sub-agents in stream-json (fixture), then the push; the children
       # are closed in beads afterwards.
