@@ -1265,3 +1265,8 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   older orchestrator ignores it and behaves as before.
 - **This replaces `no_changes` for a continued run that stops with every bead closed.** Its pull request
   was an ordinary one before, although the checks had not passed then either.
+- **An epic's own session that stops is a stop, also after its sub-epics were pushed (2026-12-21).** The
+  runner only looked at whether the local origin had moved, so sub-epics or outside blockers pushed
+  before made the run `ok`, with an ordinary pull request that lacked the epic's own tasks. It now
+  compares the origin before and after that session. A session that pushed but left the epic open in
+  beads stays `ok`: the code is there, only the bookkeeping is not.

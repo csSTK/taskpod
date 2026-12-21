@@ -332,7 +332,7 @@ answer instead of an option."
   plan_run "$epic"
   [ -z "$PLAN_ERROR" ] || finish error "" "$PLAN_ERROR"
   SAVE_ENABLED=1
-  local unit summaries="" sessions=0
+  local unit unit_sha summaries="" sessions=0 base_ref="refs/heads/${TASKPOD_BASE_BRANCH}"
   if [ -n "$PREP_BEADS" ]; then
     step implement "Implement ${PREP_BEADS} with next-task-beads (${orch_model})"
     log "running next-task-beads ${PREP_BEADS} (model ${orch_model}): open beads outside ${epic} that it depends on"
@@ -358,6 +358,7 @@ answer instead of an option."
     fi
     step implement "Implement ${unit} with next-task (${orch_model})"
     log "running next-task ${unit} (model ${orch_model})"
+    unit_sha="$(git -C "$origin" rev-parse "$base_ref")"
     wave_beads "$unit"
     export TASKPOD_WAVE_EPIC="$unit"  # condense.jq then adds the wave progress lines (waves.jq)
     run_claude "$WORKDIR/next-task-${unit}.jsonl" "/next-task ${unit}" \
@@ -369,6 +370,12 @@ answer instead of an option."
     if [ "$unit" != "$epic" ] && [ "$(bead_status "$unit")" != "closed" ]; then
       stop_run "$epic" "next-task stopped before finishing ${unit}, a sub-epic of ${epic}. ${SUMMARY}"
     fi
+    # The epic's own session ended without a push. The base branch may still have moved: the blockers
+    # and the sub-epics push there too, and their work alone must not pass for the whole epic.
+    if [ "$unit" = "$epic" ] && [ "$(git -C "$origin" rev-parse "$base_ref")" = "$unit_sha" ] \
+       && [ "$(bead_status "$epic")" != "closed" ]; then
+      stop_run "$epic" "next-task stopped before pushing ${epic}. ${SUMMARY}"
+    fi
     summaries+="**${unit}**"$'\n'"${SUMMARY}"$'\n\n'
     sessions=$((sessions + 1))
   done
@@ -376,15 +383,10 @@ answer instead of an option."
     SUMMARY="${summaries%$'\n\n'}"
   fi
 
-  # 5. What reached the local origin? Only commits on top of the base count.
-  new_sha="$(git -C "$origin" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"
-  if [ "$new_sha" = "$base_sha" ]; then
-    if [ "$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .status' 2>/dev/null)" = "closed" ]; then
-      finish no_changes "" "$SUMMARY"
-    else
-      stop_run "$epic" "next-task stopped before pushing. ${SUMMARY}"
-    fi
-  fi
+  # 5. What reached the local origin? Only commits on top of the base count. A stop without a push
+  #    ended the run above, so here the epic needed no change.
+  new_sha="$(git -C "$origin" rev-parse "$base_ref")"
+  [ "$new_sha" != "$base_sha" ] || finish no_changes "" "$SUMMARY"
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
     finish error "" "the base branch was rewritten during the run"
   fi

@@ -257,6 +257,37 @@ def test_stopped_sub_epic_keeps_the_earlier_work(sandbox):
 
 
 @needs_image
+def test_parent_that_stops_after_its_sub_epics_is_not_ok(sandbox):
+    """The sub-epic is pushed already, but the parent's own task isn't done: no pull request may
+    pass for the whole epic."""
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="mixed", nt="parent-stopped")
+    assert prompts(sandbox) == ["/next-task e2e-x1.1", "/next-task e2e-x1"]
+    assert result["result"] == "stopped" and "implemented" not in result, proc.stdout
+    assert "the frontend checks cannot run here" in result["summary"]
+    assert result["partial_branch"] == "claude/task-11111111"  # the sub-epic's work is kept
+    assert pushed_log(sandbox) == ["Implement e2e-x1.1"]
+    assert "bd dolt push" not in bd_calls(sandbox)
+
+
+@needs_image
+def test_parent_that_stops_at_its_final_checks_reports_the_work_as_implemented(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="mixed", nt="parent-gate")
+    assert (result["result"], result.get("implemented")) == ("stopped", True), proc.stdout
+    assert pushed_log(sandbox) == ["Implement e2e-x1.1", "Bead (e2e-x1.2)"]
+    assert bd_calls(sandbox)[-1] == "bd dolt push"
+
+
+@needs_image
+def test_epic_that_stops_after_its_blockers_is_not_ok(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="blocked", nt="stopped")
+    assert result["result"] == "stopped" and "implemented" not in result, proc.stdout
+    assert pushed_log(sandbox) == ["Blockers (e2e-zz.4 e2e-zz.3)"]
+
+
+@needs_image
 def test_open_blockers_outside_the_epic_run_first(sandbox):
     """e2e-x1.1 depends on e2e-zz.4 outside the epic, which depends on e2e-zz.3 (open) and
     e2e-zz.2 (closed): the two open ones run with next-task-beads, then the epic."""

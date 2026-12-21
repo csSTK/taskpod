@@ -42,6 +42,8 @@ case "$prompt" in
     # as the next-task skill does. FAKE_NT=stop-sub: a sub-epic (not e2e-x1) stops without closing.
     if [ -d /tmp/fake-bd ]; then
       e="${prompt#/next-task }"
+      # FAKE_NT=parent-<mode>: the sub-epics finish and push, then the parent's session does <mode>.
+      case "${FAKE_NT:-}" in parent-*) if [ "$e" = e2e-x1 ]; then FAKE_NT="${FAKE_NT#parent-}"; else FAKE_NT=push; fi ;; esac
       if [ "${FAKE_NT:-push}" = stop-sub ] && [ "$e" != e2e-x1 ]; then result "Stopped: child ${e}.1 is blocked."; exit 0; fi
       kids="$(jq -r --arg e "$e" 'select(.parent == $e and .status != "closed") | "\(.id) \(.issue_type)"' /tmp/fake-bd/*.json)"
       cut -d' ' -f1 <<<"$kids" | tr '\n' ' ' >> /out/nt-open-kids; echo >> /out/nt-open-kids
