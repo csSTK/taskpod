@@ -51,6 +51,12 @@ case "$prompt" in
           && git add -A && git commit -qm "Bead one (${e}.1)" && echo half > two.txt
         cat /fixtures/plan_limit.from-source.jsonl; exit 1
       fi
+      if [ "${FAKE_NT:-push}" = gate ]; then
+        # Every open child committed in the epic's worktree, then a stop at the final checks.
+        git worktree add -q -b "epic/${e}" "../repo-${e}" && cd "../repo-${e}" || exit 1
+        for id in $(cut -d' ' -f1 <<<"$kids"); do echo "$id" > "$id.txt" && git add -A && git commit -qm "Bead (${id})"; done
+        result "Stopped: the full test run failed on 2 flaky tests."; exit 0
+      fi
       if [ "${FAKE_NT:-push}" = commit-all ]; then
         # Every child committed in order, then the plan limit before the beads are closed.
         for n in 1 2; do echo "$n" > "bead$n.txt" && git add -A && git commit -qm "Bead $n (${e}.$n)"; done

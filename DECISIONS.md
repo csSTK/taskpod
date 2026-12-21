@@ -1233,3 +1233,13 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   dependency is open, so newest first left most of them open.
 - **The agent is told that `origin` is a local copy.** In a continued run its base branch starts from
   the task's branch, so agents reported their own unmerged commits as "already on dev".
+
+## Draft pull requests for work that stopped at its final checks (2026-12-20)
+
+- **Finished work is not a failed task.** In two weeks 17 of 33 stopped runs had committed all of their
+  work and stopped at the last test run, mostly on flaky tests or tools the sandbox cannot run. The
+  pull requests later opened for them by hand passed CI. Three were real regressions, so it is a draft.
+- **The runner decides, by beads.** `implemented` is a field next to `stopped`, not a new result code: an
+  older orchestrator ignores it and behaves as before.
+- **This replaces `no_changes` for a continued run that stops with every bead closed.** Its pull request
+  was an ordinary one before, although the checks had not passed then either.

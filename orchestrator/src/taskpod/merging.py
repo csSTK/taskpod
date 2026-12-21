@@ -49,8 +49,8 @@ def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None, checks_
         return Decision("fail", f"Pull request #{pr.number} now targets {pr.base}, not {task.base_branch}.")
     if not task.merge_head_sha or pr.head_sha != task.merge_head_sha:
         return Decision("fail", HEAD_MOVED)
-    if pr.mergeable_state == "draft":
-        return Decision("fail", f"Pull request #{pr.number} is a draft.")
+    if pr.draft or pr.mergeable_state == "draft":
+        return Decision("fail", f"Pull request #{pr.number} is a draft. Mark it as ready for review on GitHub first.")
     if pr.mergeable_state in NEEDS_FIX:
         what = "has conflicts with" if pr.mergeable_state == "dirty" else "is behind"
         if task.merge_state == MergeState.REQUESTED:

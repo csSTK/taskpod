@@ -57,10 +57,15 @@ has_open_tasks() {  # has_open_tasks <epic>: whether a direct child that isn't a
   [ "$(child_list "$1" | jq '[.[] | select(.issue_type != "epic" and .status != "closed")] | length')" != 0 ]
 }
 
-# epic_implemented <epic>: on a continued run, whether the epic has children and all are closed.
+# epic_implemented <epic>: whether every task under the epic, at any depth, is closed. The epics
+# themselves may be open: next-task closes an epic only once its final checks passed.
 epic_implemented() {
-  [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ] || return 1
-  [ "$(child_list "$1" | jq 'length > 0 and all(.[]; .status == "closed")')" = true ]
+  local kids sub
+  kids="$(child_list "$1")"
+  jq -e 'length > 0 and all(.[]; .issue_type == "epic" or .status == "closed")' <<<"$kids" > /dev/null 2>&1 || return 1
+  for sub in $(jq -r '.[] | select(.issue_type == "epic" and .status != "closed") | .id' <<<"$kids"); do
+    epic_implemented "$sub" || return 1
+  done
 }
 
 # plan_run <epic>: works out the units of the run without changing any bead. Sets
@@ -137,21 +142,13 @@ plan_run() {
   [ "$EPIC_ORDER" = "$top" ] || log "epics in order: ${EPIC_ORDER}"
 }
 
-# close_committed_beads <origin>: on a continued run, closes the beads an earlier attempt of this
-# task committed but never closed. wavework closes beads only once a whole epic is pushed, and a
-# stopped run pushes no beads, so they arrive open again and next-task would implement them a
-# second time. wavework names each child's commit "<title> (<bead-id>)"; the WIP commits of
-# save_partial name none, so a half-done bead stays open. Only commits on top of the real base
-# branch count, oldest first: bd refuses to close a bead while one it depends on is open. Best
-# effort: never fails the run.
-close_committed_beads() {
-  local origin="$1" sha subject id ids closed=""
-  [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ] || return 0
-  if ! retry git -C "$origin" fetch --quiet "$REMOTE_URL" \
-       "+refs/heads/${TASKPOD_BASE_BRANCH}:refs/taskpod/base" > /dev/null 2>&1; then
-    log "warning: could not fetch ${TASKPOD_BASE_BRANCH}; not checking which beads are already committed"
-    return 0
-  fi
+# close_beads_in <repository> <range> <reason>: closes the open beads named in the range's commits.
+# wavework names each child's commit "<title> (<bead-id>)"; the WIP commits of save_partial name
+# none, so a half-done bead stays open. Oldest first: bd refuses to close a bead while one it
+# depends on is open. Sets CLOSED_BEADS. Best effort: never fails the run.
+close_beads_in() {
+  local dir="$1" range="$2" reason="$3" sha subject id ids
+  CLOSED_BEADS=""
   while read -r sha subject; do
     [[ "$subject" == "WIP (taskpod)"* ]] && continue
     [[ "$subject" =~ \(([A-Za-z0-9._-]+(,[[:space:]]*[A-Za-z0-9._-]+)*)\)[[:space:]]*$ ]] || continue
@@ -160,14 +157,59 @@ close_committed_beads() {
       [ -n "$id" ] || continue
       # Only open beads that aren't epics: an epic is done only once all its children are.
       bead_json "$id" | jq -e '.status != "closed" and .issue_type != "epic"' > /dev/null 2>&1 || continue
-      if bd_quiet close "$id" --reason "Committed in ${sha} by an earlier attempt of this task (${START_BRANCH})" > /dev/null; then
-        closed+=" ${id}"
+      if bd_quiet close "$id" --reason "Committed in ${sha} ${reason}" > /dev/null; then
+        CLOSED_BEADS+=" ${id}"
       else
         log "warning: bd close ${id} failed"
       fi
     done
-  done < <(git -C "$origin" log --reverse --format='%h %s' "refs/taskpod/base..refs/heads/${TASKPOD_BASE_BRANCH}" 2>/dev/null)
-  [ -z "$closed" ] || log "closed beads already committed on ${START_BRANCH}:${closed}"
+  done < <(git -C "$dir" log --reverse --format='%h %s' "$range" 2>/dev/null)
+}
+
+# close_committed_beads <origin>: on a continued run, closes the beads an earlier attempt of this
+# task committed but never closed. wavework closes beads only once a whole epic is pushed, and a
+# stopped run pushes no beads, so they arrive open again and next-task would implement them a
+# second time. Only commits on top of the real base branch count.
+close_committed_beads() {
+  local origin="$1"
+  [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ] || return 0
+  if ! retry git -C "$origin" fetch --quiet "$REMOTE_URL" \
+       "+refs/heads/${TASKPOD_BASE_BRANCH}:refs/taskpod/base" > /dev/null 2>&1; then
+    log "warning: could not fetch ${TASKPOD_BASE_BRANCH}; not checking which beads are already committed"
+    return 0
+  fi
+  close_beads_in "$origin" "refs/taskpod/base..refs/heads/${TASKPOD_BASE_BRANCH}" \
+    "by an earlier attempt of this task (${START_BRANCH})"
+  [ -z "$CLOSED_BEADS" ] || log "closed beads already committed on ${START_BRANCH}:${CLOSED_BEADS}"
+}
+
+# stop_run <epic> <summary>: next-task ended its session on purpose before it finished the epic.
+# Saves the work and ends with `stopped`. When every task of the epic is committed, only the final
+# checks are open (tests that fail or cannot run in the sandbox, a review finding): `implemented`
+# in the result then makes the orchestrator open a draft pull request instead of failing the task.
+stop_run() {
+  local epic="$1" summary="$2" commit
+  trap - ERR
+  write_result stopped "" "$summary"  # first, so it survives a kill during the push
+  trap '' TERM
+  save_partial stopped
+  commit="$PARTIAL_COMMIT"
+  # A continued run that added nothing: the work branch already holds the earlier attempts' work.
+  [ -n "$commit" ] || [ "$START_BRANCH" != "$TASKPOD_WORK_BRANCH" ] || commit="$BASE_SHA"
+  # A revision (TASKPOD_SAVE_PARTIAL=0) has its pull request already.
+  if [ -n "$commit" ] && [ "${TASKPOD_SAVE_PARTIAL:-1}" != 0 ]; then
+    write_result stopped "$PARTIAL_COMMIT" "$summary"
+    close_beads_in "$REPO_DIR" "${BASE_SHA}..${commit}" "by a Taskpod run that stopped at its final checks (${TASKPOD_WORK_BRANCH})"
+    if epic_implemented "$epic"; then
+      # shellcheck disable=SC2034  # read by write_result in entrypoint.sh
+      IMPLEMENTED=1
+      log "every task of ${epic} is committed on ${TASKPOD_WORK_BRANCH}; only the final checks are open"
+      write_result stopped "$commit" "$summary"
+      RETRY_ATTEMPTS=6 retry bd_quiet dolt push || log "warning: bd dolt push failed"
+      finish stopped "$commit" "$summary"
+    fi
+  fi
+  finish stopped "$PARTIAL_COMMIT" "$summary"
 }
 
 run_wavework() {
@@ -322,7 +364,7 @@ answer instead of an option."
     classify "$WORKDIR/next-task-${unit}.jsonl"
     [ "$CODE" = "ok" ] || fail_with_partial "$CODE" "$SUMMARY"
     if [ "$unit" != "$epic" ] && [ "$(bead_status "$unit")" != "closed" ]; then
-      fail_with_partial stopped "next-task stopped before finishing ${unit}, a sub-epic of ${epic}. ${SUMMARY}"
+      stop_run "$epic" "next-task stopped before finishing ${unit}, a sub-epic of ${epic}. ${SUMMARY}"
     fi
     summaries+="**${unit}**"$'\n'"${SUMMARY}"$'\n\n'
     sessions=$((sessions + 1))
@@ -336,14 +378,8 @@ answer instead of an option."
   if [ "$new_sha" = "$base_sha" ]; then
     if [ "$(bd show "$epic" --json 2>/dev/null | jq -r 'if type == "array" then .[0] else . end | .status' 2>/dev/null)" = "closed" ]; then
       finish no_changes "" "$SUMMARY"
-    elif epic_implemented "$epic"; then
-      # The agent stopped (a check it could not run, say), but every child of the epic was committed
-      # by earlier attempts. The orchestrator opens the pull request for those on no_changes.
-      log "every bead of ${epic} is implemented on ${START_BRANCH}: nothing is left for another run"
-      RETRY_ATTEMPTS=6 retry bd_quiet dolt push || log "warning: bd dolt push failed"
-      finish no_changes "" "$SUMMARY"
     else
-      fail_with_partial stopped "next-task stopped before pushing. ${SUMMARY}"
+      stop_run "$epic" "next-task stopped before pushing. ${SUMMARY}"
     fi
   fi
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
