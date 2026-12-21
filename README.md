@@ -184,6 +184,7 @@ out of the commit. Downloads go through the egress proxy, so the registries must
 | `sandbox.repoImages` | `{}` | Per `"owner/name"`: the image its tasks run in, e.g. a toolchain image |
 | `sandbox.env`, `sandbox.repoEnv` | `{}` | Extra environment variables for task pods, for all repositories or per `"owner/name"` (wins over `env`). Not secret. Taskpod's own names (`TASKPOD_*`, `ANTHROPIC_*`, `CLAUDE_CODE_*`, proxy variables, `HOME`, `PATH`) are rejected. See [Tests with a database](#tests-with-a-database) |
 | `sandbox.planLimitMaxResumes` | `6` | How often a task that hit the Claude plan limit resumes on its own after the reset; `0` fails it at once |
+| `sandbox.timeoutMaxResumes` | `1` | How often a task that hit its time limit continues on its own on the work it saved; `0` fails it at once |
 | `sandbox.planLimitRetrySeconds` | `3600` | Wait before resuming when Claude Code reports no reset time |
 | `egress.extraHosts` | `[]` | Extra hosts sandboxes may reach, e.g. package registries. Newer Playwright versions (seen with 1.58 and 1.65) get Chromium through a redirect to `storage.googleapis.com`; that host is shared by all Google Cloud Storage buckets, so it is not on by default |
 | `intake.jira.*` | off | Jira Cloud intake: `url`, `email`, `apiTokenSecretRef`, `label` (`taskpod`), `projects` (`KEY: owner/name`) |

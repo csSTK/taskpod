@@ -170,8 +170,8 @@ async def rerun_task(session: AsyncSession, task: Task, *, keep_branch: bool = F
     await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}{how}", Redactor())
 
 
-async def resume_task(session: AsyncSession, task: Task, why: str) -> None:
-    """Queue a task paused by the plan limit again, as its next attempt (BUILD_SPEC 9).
+async def resume_task(session: AsyncSession, task: Task, why: str, trigger: str = "plan_limit_resume") -> None:
+    """Queue a task stopped by the plan limit or the time limit again, as its next attempt (BUILD_SPEC 9).
 
     Same work branch. If the run pushed partial work there, the worker set `continue_branch` to it,
     so this attempt continues on it.
@@ -180,7 +180,7 @@ async def resume_task(session: AsyncSession, task: Task, why: str) -> None:
     task.status = TaskStatus.QUEUED
     task.resume_at = None
     task.job_name = None
-    await usage.open_attempt(session, task, "plan_limit_resume", now())
+    await usage.open_attempt(session, task, trigger, now())
     await add_event(session, task.id, "orchestrator", f"{why}, queued as attempt {task.attempt}", Redactor())
 
 

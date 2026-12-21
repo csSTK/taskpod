@@ -4,9 +4,11 @@ work branch, the task records it, and "Run again" continues on it unless the use
 import json
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import select
+
 from conftest import make_settings
 from taskpod import service
-from taskpod.db.models import Task, User
+from taskpod.db.models import Task, TaskAttempt, User
 from taskpod.git.base import Comparison
 from taskpod.worker import Worker
 import test_web
@@ -98,7 +100,7 @@ async def test_start_fresh_uses_a_new_branch_without_the_partial_work(sessions, 
 
 
 async def test_continued_run_that_fails_again_keeps_the_branch(sessions, user, cluster, git):
-    worker = Worker(make_settings(), sessions, cluster, git)
+    worker = Worker(make_settings(timeout_max_resumes=0), sessions, cluster, git)
     task_id = await submit(sessions, user)
     first = await fail_with_partial(worker, cluster, sessions, task_id)
     await rerun(sessions, user, task_id)
@@ -119,15 +121,61 @@ async def test_only_the_tasks_own_branch_is_accepted(sessions, user, cluster, gi
 
 
 async def test_runner_timeout_result(sessions, user, cluster, git):
-    worker = Worker(make_settings(task_timeout_seconds=900), sessions, cluster, git)
+    worker = Worker(make_settings(timeout_max_resumes=0, task_timeout_seconds=900), sessions, cluster, git)
     task_id = await submit(sessions, user)
     task = await fail_with_partial(worker, cluster, sessions, task_id, "timeout")
     assert (task.status, task.failure_reason, task.continue_branch) == ("failed", "timeout", task.work_branch)
     assert task.failure_detail == "The task reached its time limit of 900 seconds"
 
 
-async def test_deadline_waits_for_the_stopping_pod_and_reads_its_result(sessions, user, cluster, git):
+async def test_time_limit_continues_once_on_the_saved_work(sessions, user, cluster, git):
     worker = Worker(make_settings(task_timeout_seconds=900), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    task = await fail_with_partial(worker, cluster, sessions, task_id, "timeout")
+    branch = task.work_branch
+    assert (task.status, task.attempt, task.failure_reason, task.continue_branch) == ("queued", 2, None, branch)
+    assert any("continuing on its saved work (1 of 1)" in e for e in await events(sessions, task_id))
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert env_of(cluster, task.job_name)["TASKPOD_CONTINUE_BRANCH"] == branch
+    assert "## Earlier partial work" in cluster.secrets[task.job_name].data["prompt.md"]
+    # The second time limit in a row fails the task.
+    task = await fail_with_partial(worker, cluster, sessions, task_id, "timeout")
+    assert (task.status, task.attempt, task.failure_reason) == ("failed", 2, "timeout")
+    assert "Gave up after 1 automatic continuation" in task.failure_detail
+    async with sessions() as s:
+        rows = (await s.execute(select(TaskAttempt).where(TaskAttempt.task_id == task_id)
+                                .order_by(TaskAttempt.attempt))).scalars().all()
+        assert [(r.trigger, r.end_reason) for r in rows] == [("submitted", "timeout"), ("timeout_resume", "timeout")]
+    # Run again by a person: one more automatic continuation.
+    await rerun(sessions, user, task_id)
+    task = await fail_with_partial(worker, cluster, sessions, task_id, "timeout")
+    assert (task.status, task.attempt) == ("queued", 4)
+
+
+async def test_time_limit_without_saved_work_fails(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    task = await fail_with_partial(worker, cluster, sessions, task_id, "timeout", branch="main")  # not accepted
+    assert (task.status, task.failure_reason, task.attempt) == ("failed", "timeout", 1)
+
+
+async def test_hard_deadline_continues_on_a_branch_it_finds(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    cluster.start_pod(task.job_name)
+    await worker.tick()
+    git.pushed_branches.add(task.work_branch)
+    cluster.deadline(task.job_name)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.attempt, task.continue_branch) == ("queued", 2, task.work_branch)
+
+
+async def test_deadline_waits_for_the_stopping_pod_and_reads_its_result(sessions, user, cluster, git):
+    worker = Worker(make_settings(timeout_max_resumes=0, task_timeout_seconds=900), sessions, cluster, git)
     task_id = await submit(sessions, user)
     await worker.tick()
     name = (await load(sessions, task_id)).job_name
@@ -159,7 +207,7 @@ async def test_deadline_does_not_wait_forever_for_a_stuck_pod(sessions, user, cl
 
 
 async def test_pod_gone_without_result_finds_the_pushed_branch(sessions, user, cluster, git):
-    worker = Worker(make_settings(), sessions, cluster, git)
+    worker = Worker(make_settings(timeout_max_resumes=0), sessions, cluster, git)
     task_id = await submit(sessions, user)
     await worker.tick()
     task = await load(sessions, task_id)

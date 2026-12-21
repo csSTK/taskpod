@@ -170,6 +170,7 @@ All orchestrator settings come from environment variables, set by the chart.
 | `TASKPOD_BRANCH_RETENTION_DAYS` | Days before work branches of failed tasks without a PR are deleted | `7` |
 | `TASKPOD_EVENT_RETENTION_DAYS` | Days after a task finishes before its `task_events` lines are deleted; `0` keeps them | `30` |
 | `TASKPOD_PLAN_LIMIT_RETRY_SECONDS` | Pause after a plan limit hit when the runner reports no reset time | `3600` |
+| `TASKPOD_TIMEOUT_MAX_RESUMES` | Automatic continuations after the time limit, when the run saved work; `0` fails the task at once | `1` |
 | `TASKPOD_PLAN_LIMIT_MAX_RESUMES` | Automatic resumes per task after the plan limit; `0` fails the task at once | `6` |
 
 Only `subscription` must be implemented in v1. The other `TASKPOD_MODEL_AUTH` values must be accepted by the config parser and fail with a clear "not implemented in v1" error, so the switch exists.
@@ -390,6 +391,7 @@ A reconcile loop (`worker.py`) runs every 5 seconds and on Job watch events:
 Rules that belong to the lifecycle:
 
 - Plan limit: a run that ends with `plan_limit` does not fail. The task becomes `waiting` with `resume_at` set to the reset time the runner reported (`resets_at`, section 10.3) plus one minute, or, without one, to now plus `TASKPOD_PLAN_LIMIT_RETRY_SECONDS`. `plan_limit_resumes` counts these pauses; once it reaches `TASKPOD_PLAN_LIMIT_MAX_RESUMES`, the next `plan_limit` fails the task with `plan_limit` as before. At `resume_at` the loop queues the task again on the same work branch as its next attempt, continuing on the partial work the stopped run pushed there (see Partial work below); Start now does the same earlier, and the task can be cancelled while it waits. The limit belongs to the user's plan, so while a task of a user is paused, the loop starts none of that user's other `queued` tasks; they start after the reset, or once the paused task is started or cancelled. The task page and list show "Paused: plan limit, resumes at HH:MM UTC", and `task_events` records the pause and the resume. A `waiting` task without `resume_at` (Save for later) is never queued by the loop and holds nothing back.
+- Time limit: a run that ends with `timeout` and saved partial work does not fail the first time. The loop queues the task again at once as its next attempt (trigger `timeout_resume`) on the same work branch, at most `TASKPOD_TIMEOUT_MAX_RESUMES` times since a person last started the task; after that, or when the run saved nothing new, it fails with `timeout`. Revisions save no partial work, so they fail as before.
 - Answering a `needs_input` task increments `tasks.attempt` and returns it to `queued`. Its previous Job and Secret are already deleted at that point (step 6).
 - A `needs_input` task that waits longer than `TASKPOD_NEEDS_INPUT_DAYS` is set to `cancelled` by the cleanup CronJob.
 - A `needs_input` task has no pod and does not count towards `TASKPOD_MAX_PARALLEL_PER_USER`. Active means `starting`, `running` or `pushing`.

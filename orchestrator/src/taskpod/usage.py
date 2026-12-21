@@ -31,6 +31,7 @@ TRIGGERS = {
     "continue": "Continue partial work",
     "revise": "Revise from review",
     "plan_limit_resume": "Plan limit resume",
+    "timeout_resume": "Continue after time limit",
     "merge_fix": "Merge base branch",
     "unknown": "Earlier attempt",
 }
@@ -115,6 +116,19 @@ async def open_attempt(s: AsyncSession, task: Task, trigger: str, at: datetime) 
     row.trigger = trigger
     if task.status == "queued" and row.queued_at is None:
         row.queued_at = at
+
+
+async def timeout_resumes(s: AsyncSession, task: Task) -> int:
+    """Automatic continuations after the time limit since a person last started the task. A plan
+    limit resume in between neither counts nor resets the count."""
+    count = 0
+    for trigger in (await s.execute(select(TaskAttempt.trigger).where(TaskAttempt.task_id == task.id)
+                                    .order_by(TaskAttempt.attempt.desc()))).scalars():
+        if trigger == "timeout_resume":
+            count += 1
+        elif trigger != "plan_limit_resume":
+            break
+    return count
 
 
 async def mark_queued(s: AsyncSession, task: Task, at: datetime) -> None:

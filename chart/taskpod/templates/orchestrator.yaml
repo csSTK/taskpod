@@ -99,6 +99,7 @@ spec:
             - {name: TASKPOD_NEEDS_INPUT_DAYS, value: {{ .Values.sandbox.needsInputDays | quote }}}
             - {name: TASKPOD_PLAN_LIMIT_RETRY_SECONDS, value: {{ .Values.sandbox.planLimitRetrySeconds | quote }}}
             - {name: TASKPOD_PLAN_LIMIT_MAX_RESUMES, value: {{ .Values.sandbox.planLimitMaxResumes | quote }}}
+            - {name: TASKPOD_TIMEOUT_MAX_RESUMES, value: {{ .Values.sandbox.timeoutMaxResumes | quote }}}
             - {name: TASKPOD_EVENT_RETENTION_DAYS, value: {{ .Values.sandbox.eventRetentionDays | quote }}}
             - {name: TASKPOD_INTAKE_LABEL, value: {{ .Values.intake.github.label | quote }}}
             - {name: TASKPOD_INTAKE_POLL_SECONDS, value: {{ .Values.intake.github.pollSeconds | quote }}}
