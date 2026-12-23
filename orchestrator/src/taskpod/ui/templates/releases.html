@@ -49,7 +49,7 @@
     <tbody>
     {% for r in history %}
     <tr><td>{{ r.at.strftime("%Y-%m-%d %H:%M UTC") }}</td><td>{{ r.repo }}</td>
-      <td>{% if r.url %}<a href="{{ r.url }}">{{ r.ref }}</a>{% else %}{{ r.ref }}{% endif %} <span class="muted">{{ r.kind }}</span></td>
+      <td>{% if r.url %}<a href="{{ r.url }}">{{ r.ref }}</a>{% else %}{{ r.ref }} <span class="muted">(not confirmed)</span>{% endif %} <span class="muted">{{ r.kind }}</span></td>
       <td><code>{{ r.sha[:12] }}</code></td><td>{{ r.commits }}</td></tr>
     {% endfor %}
     </tbody>
