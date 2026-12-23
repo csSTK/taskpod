@@ -641,8 +641,8 @@ async def scope_message(request: Request, scope_id: str):
         try:
             async with s.begin():
                 user = await page_user(request, s)
-                await service.add_scope_message(s, user, scope_id, str(form.get("message", "")),
-                                                await _form_screenshots(form))
+                await service.add_scope_message(s, request.app.state.settings, user, scope_id,
+                                                str(form.get("message", "")), await _form_screenshots(form))
         except ServiceError as exc:
             if exc.code != "invalid_screenshot":
                 raise

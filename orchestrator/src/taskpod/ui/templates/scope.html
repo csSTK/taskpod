@@ -70,6 +70,12 @@
     </form>
     <p class="composer-note muted">Each answer runs in a short-lived sandbox on your Claude seat that can read {{ scope.repo }} but not push.
       Screenshots are deleted when the task's pull request is opened.</p>
+    {% if busy and not scope.task_id %}
+    <form method="post" action="/scope/{{ scope.id }}/close" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="link" id="stop-scope">Stop the agent and close this chat</button>
+    </form>
+    {% endif %}
     {% else %}
     <p class="composer-note muted">This chat is closed.{% if scope.task_id %} <a href="/tasks/{{ scope.task_id }}">Open the task</a>.{% endif %}</p>
     {% endif %}

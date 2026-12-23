@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from kubernetes.client.rest import ApiException
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -990,6 +991,9 @@ class Worker:
                 await self._end_scope_turn(s, sc, error=f"The runner image could not be pulled: {pod.waiting_reason}")
 
     async def _start_scope_turn(self, s: AsyncSession, sc: ScopeSession) -> None:
+        if not self.settings.repo_allowed(sc.repo):
+            await self._end_scope_turn(s, sc, error=f"{sc.repo} is no longer an allowed repository.")
+            return
         try:
             isolation = await self._isolation()
         except RuntimeClassMissing as exc:
@@ -1026,8 +1030,17 @@ class Worker:
         manifest = jobs.job_manifest(run, self.settings, runtime_class=isolation.runtime_class, attachments=shots)
         del claude_token, git_token
         sc.job_name = jobs.job_name(run)
-        await self.cluster.create_secret(secret)
-        await self.cluster.create_job(manifest)
+        try:
+            await self.cluster.create_secret(secret)
+            await self.cluster.create_job(manifest)
+        except ApiException as exc:
+            if not 400 <= (exc.status or 0) < 500 or exc.status in (401, 408, 429):
+                raise  # may pass: the next tick tries again
+            log.warning("the cluster refused a scoping turn", extra={"scope_id": str(sc.id), "status": exc.status})
+            await self._end_scope_turn(s, sc, error=(
+                f"The cluster refused the agent's sandbox (HTTP {exc.status} {exc.reason or ''}".rstrip()
+                + "). Send your message again, or ask an admin if it keeps happening."))
+            return
         job = await self.cluster.get_job(sc.job_name)
         if job is not None:
             await self.cluster.set_secret_owner(sc.job_name, job)
@@ -1073,6 +1086,10 @@ class Worker:
                            tools=json.dumps([redact(t) for t in tools]) if tools else None))
         if turn.draft is not None:
             sc.draft = redact(json.dumps(turn.draft, ensure_ascii=False))
+        if turn.cut:
+            s.add(ScopeMessage(session_id=sc.id, role="error", text=(
+                f"The agent's draft was too long and was cut: {', '.join(turn.cut)}. Check it before you create "
+                "the task, or ask the agent to shorten it.")))
         await self._end_scope_turn(s, sc)
 
     async def _scope_restarts(self, s: AsyncSession, sc: ScopeSession) -> list[datetime]:

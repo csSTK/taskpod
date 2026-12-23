@@ -459,7 +459,7 @@ async def create_template(s: AsyncSession, settings: Settings, user: User, *, na
     name, title, prompt = (name or "").strip()[:100], (title or "").strip()[:300], (prompt or "").strip()
     if not name or not title or not prompt:
         raise ServiceError(422, "invalid_template", "A template needs a name, a title and a task text.")
-    if len(prompt) > 100_000:
+    if len(prompt) > scope.MAX_TASK_TEXT:
         raise ServiceError(422, "invalid_template", "The task text is too long for a template.")
     repo_name = (repo_name or "").strip() or None
     if repo_name and (not _valid_repo(repo_name) or not settings.repo_allowed(repo_name)):
@@ -953,7 +953,7 @@ async def list_scopes(s: AsyncSession, user: User) -> list[ScopeSession]:
     return list(rows.scalars())
 
 
-async def add_scope_message(s: AsyncSession, user: User, scope_id: str, message: str,
+async def add_scope_message(s: AsyncSession, settings: Settings, user: User, scope_id: str, message: str,
                             screenshots: list[tuple[str | None, bytes]] | None = None) -> ScopeSession:
     sc = await get_scope(s, user, scope_id, lock=True)
     text = _message_text(message)
@@ -963,6 +963,8 @@ async def add_scope_message(s: AsyncSession, user: User, scope_id: str, message:
         raise ServiceError(409, "scope_closed", "This scoping chat is closed.")
     if not user.has_token:
         raise ServiceError(409, "no_token", "Save your Claude token before you continue.")
+    if not settings.repo_allowed(sc.repo):
+        raise ServiceError(403, "repo_not_allowed", f"{sc.repo} is no longer an allowed repository.")
     count, size = await attachments.chat_usage(s, sc.id)
     await _add_user_message(s, sc, text, _screenshots(screenshots, chat_count=count, chat_bytes=size))
     sc.status = ScopeStatus.QUEUED
@@ -971,9 +973,9 @@ async def add_scope_message(s: AsyncSession, user: User, scope_id: str, message:
 
 
 async def close_scope(s: AsyncSession, user: User, scope_id: str) -> ScopeSession:
+    """Also while the agent answers: the worker's next tick deletes the turn's Job and Secret
+    (Worker.sweep), and its answer is dropped."""
     sc = await get_scope(s, user, scope_id, lock=True)
-    if sc.status in ScopeStatus.BUSY:
-        raise ServiceError(409, "scope_busy", "The agent is still answering. Wait for its reply.")
     sc.status = ScopeStatus.CLOSED
     sc.updated_at = repo.now()
     if not sc.task_id:  # no task will need them
