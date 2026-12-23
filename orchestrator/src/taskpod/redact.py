@@ -10,7 +10,8 @@ MASK = "[REDACTED]"
 # Anthropic keys and OAuth tokens (spec), and GitHub tokens (ghs_ installation tokens, ghp_ etc.).
 PATTERNS = (
     re.compile(r"sk-ant-[A-Za-z0-9_-]+"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    # `.`, `_` and `-` too: an installation token may be `ghs_<app id>_<JWT>`.
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_.-]{20,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
 )
 

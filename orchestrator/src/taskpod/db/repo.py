@@ -20,7 +20,8 @@ def now() -> datetime:
 
 
 def make_engine(database_url: str) -> AsyncEngine:
-    return create_async_engine(database_url, pool_pre_ping=True)
+    # hide_parameters: database errors are logged, and the values may be prompts or password hashes.
+    return create_async_engine(database_url, pool_pre_ping=True, hide_parameters=True)
 
 
 def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
@@ -107,8 +108,10 @@ async def job_created_event(session: AsyncSession, task: Task) -> int | None:
 
 
 async def users_with_queued_tasks(session: AsyncSession) -> list[uuid.UUID]:
+    """Users whose queued tasks may start; a disabled user's stay queued."""
     rows = await session.execute(
-        select(Task.user_id).where(Task.status == TaskStatus.QUEUED).distinct()
+        select(Task.user_id).join(User, User.id == Task.user_id)
+        .where(Task.status == TaskStatus.QUEUED, User.disabled_at.is_(None)).distinct()
     )
     return list(rows.scalars())
 

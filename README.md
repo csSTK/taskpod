@@ -244,9 +244,24 @@ the app after the password; a recovery code works once instead. Five wrong codes
 second step for 15 minutes. The JSON login (`POST /auth/local/login`) takes the code as `totp`.
 API tokens are not affected. With `auth.mode: oidc`, your identity provider handles MFA.
 
-A user who lost both their phone and their recovery codes: an admin clicks **Reset** in the
+A user who lost both their phone and their recovery codes: another admin clicks **Reset** in the
 *Two-factor* column on **Admin**. A locked-out admin runs
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod reset-mfa admin`.
+
+### Users who leave, and leaked passwords
+
+On **Admin**, *Disable* ends a user's sessions, deletes their API tokens, blocks their login and
+keeps their queued tasks from starting; a task that runs at that moment goes on until you cancel it.
+With OIDC, do this too when you remove someone from the identity provider: Taskpod asks it only at
+login, and an API token works without one. *New password* (local accounts) sets a password and ends
+the old sessions and API tokens. The password of `admin` comes from the Secret `taskpod-generated`
+(or your `secrets.existingSecret`): change it there and restart the orchestrator. *Clear* removes a
+GitHub or Jira account that a user linked by mistake.
+
+**Switching from local accounts to OIDC:** the first person who logs in with OIDC becomes admin, so
+do that yourself right after the switch. To make someone else admin, run
+`kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod set-admin <user id>` with
+the user id (`sub`) of your provider; given an email, it prints the user ids that have it.
 
 ### Command line
 
@@ -452,8 +467,8 @@ there.
 - **Metrics:** `/metrics` (Prometheus) serves tasks by status, queue length, failures by reason, and
   task duration.
 - **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
-  submissions, tokens saved or deleted, cancels, user creation and two-factor changes (turned on or
-  off, recovery codes used or renewed, lockouts).
+  submissions, tokens saved or deleted, cancels, user creation, failed logins, disabled users, password
+  resets and two-factor changes (turned on or off, recovery codes used or renewed, lockouts).
 - **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
   cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
   branches of cancelled, dismissed or failed tasks without a PR after `sandbox.branchRetentionDays`,

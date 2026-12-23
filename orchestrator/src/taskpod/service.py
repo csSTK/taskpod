@@ -12,7 +12,7 @@ import re
 import uuid
 from datetime import timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -112,6 +112,7 @@ def me(user: User, settings: Settings) -> dict:
         "auto_revise": user.auto_revise_since is not None,
         "auto_fix_ci": user.auto_fix_ci_since is not None,
         "mfa": user.mfa_enabled_at is not None,
+        "disabled": user.disabled_at is not None,
     }
 
 
@@ -226,7 +227,7 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
 async def list_accounts(s: AsyncSession, user: User) -> list[dict]:
     """The user's Claude accounts in the order runs use them (taskpod.accounts); never a token."""
     at = repo.now()
-    return [accounts.as_json(a, at) for a in await accounts.pool(s, user.id)]
+    return [accounts.as_json(a, at) for a in await accounts.saved(s, user.id)]
 
 
 async def add_account(s: AsyncSession, cluster, settings: Settings, user: User, token: str,
@@ -277,9 +278,11 @@ async def set_jira_account(s: AsyncSession, user: User, value: str | None) -> No
     except ValueError as exc:
         raise ServiceError(422, "invalid_jira_account", str(exc)) from None
     if account:
-        other = (await s.execute(select(User.id).where(User.jira_account == account, User.id != user.id))).first()
+        # Someone's login email counts as theirs too: an explicit link would win over it.
+        other = (await s.execute(select(User.id).where(
+            or_(User.jira_account == account, func.lower(User.email) == account), User.id != user.id))).first()
         if other:
-            raise ServiceError(409, "account_taken", "Another Taskpod user linked this Jira account. Ask an admin if that is wrong.")
+            raise ServiceError(409, "account_taken", "This Jira account belongs to another Taskpod user. Ask an admin if that is wrong.")
     user.jira_account = account
     audit(log, "jira_account_linked" if account else "jira_account_unlinked", user_id=str(user.id))
 
@@ -316,6 +319,8 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
                       hold: bool = False, start_after: str | None = None, start_when: str | None = None,
                       git=None) -> Task:
     """`git`: the Git host to check the base branch with (None: no check)."""
+    if user.disabled_at is not None:
+        raise ServiceError(403, "account_disabled", "This Taskpod account is disabled.")
     if user.accepted_notice_at is None:
         raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
     if not user.has_token:
@@ -878,6 +883,47 @@ async def answer_task(s: AsyncSession, user: User, task_id: str, answers: str | 
 
 async def list_users(s: AsyncSession) -> list[User]:
     return list((await s.execute(select(User).order_by(User.created_at))).scalars())
+
+
+async def get_user(s: AsyncSession, user_id: str) -> User:
+    try:
+        user = await s.get(User, uuid.UUID(str(user_id)))
+    except ValueError:
+        user = None
+    if user is None:
+        raise ServiceError(404, "not_found", "No such user.")
+    return user
+
+
+async def set_disabled(s: AsyncSession, admin: User, user_id: str, disabled: bool) -> None:
+    """Disable a user (they left, or their account is abused) or enable them again. Disabling ends
+    their sessions, deletes their API tokens and keeps their queued tasks from starting; a run under
+    way goes on. Nobody can disable themselves, so one admin always remains."""
+    from taskpod.auth import sessions as _sessions
+    user = await get_user(s, user_id)
+    if user.id == admin.id:
+        raise ServiceError(409, "own_account", "You cannot disable your own account. Ask another admin.")
+    # Locked in one order and read again: two admins must not disable each other at the same time.
+    await s.execute(select(User).where(User.id.in_((admin.id, user.id))).order_by(User.id)
+                    .with_for_update(key_share=True).execution_options(populate_existing=True))
+    if admin.disabled_at is not None or not admin.is_admin:
+        raise ServiceError(403, "admin_only", "Only admins can do that.")
+    if disabled == (user.disabled_at is not None):
+        return
+    user.disabled_at = repo.now() if disabled else None
+    tokens = await _sessions.revoke_access(s, user) if disabled else 0
+    audit(log, "user_disabled" if disabled else "user_enabled", user_id=str(user.id), by=str(admin.id),
+          api_tokens_deleted=tokens)
+
+
+async def clear_link(s: AsyncSession, admin: User, user_id: str, kind: str) -> None:
+    """Remove the GitHub or Jira account a user linked, e.g. when it is someone else's."""
+    user = await get_user(s, user_id)
+    if kind not in ("github", "jira"):
+        raise ServiceError(404, "not_found", "No such link.")
+    attr = "github_login" if kind == "github" else "jira_account"
+    audit(log, "link_cleared", user_id=str(user.id), by=str(admin.id), kind=kind, account=getattr(user, attr))
+    setattr(user, attr, None)
 
 
 # Scoping chats (BUILD_SPEC 15.1)

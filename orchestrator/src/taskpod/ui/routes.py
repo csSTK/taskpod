@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
@@ -21,7 +21,7 @@ from taskpod import (accounts, attachments, dashboard, inbox, intake, jira, noti
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service, vault
-from taskpod.api.routes import screenshot_response
+from taskpod.api.routes import IdPath, SlotPath, screenshot_response
 from taskpod.auth import local, mfa, sessions
 from taskpod.db import repo
 from taskpod.db.models import IntakeRecord, MergeState, ScopeStatus, TaskStatus, User
@@ -86,13 +86,24 @@ def render(request: Request, name: str, user: User | None = None, status: int = 
 async def page_user(request: Request, s, *, notice: bool = True, admin: bool = False) -> User:
     user = await sessions.current_user(request, s)
     if user is None:
+        sessions.remember_target(request)
         raise Redirect("/login")
     if not await sessions.csrf_ok(request):
         raise ServiceError(403, "csrf", "Your session expired. Reload the page and try again.")
     if notice and user.accepted_notice_at is None:
+        sessions.remember_target(request)
         raise Redirect("/notice")
     if admin and not user.is_admin:
         raise ServiceError(403, "admin_only", "Only admins can open this page.")
+    return user
+
+
+async def _admin_session(request: Request, s) -> User:
+    """An admin in a browser session, for changes to accounts and to the GitHub App: a leaked API
+    token must not become an account of its own or weaken someone's login."""
+    user = await page_user(request, s, admin=True)
+    if sessions.token_auth(request):
+        raise ServiceError(403, "session_required", "Do this from a browser session.")
     return user
 
 
@@ -126,14 +137,19 @@ async def login_submit(request: Request):
     if not await sessions.csrf_ok(request):
         return render(request, "login.html", error="Your session expired. Try again.", status=403)
     async with _db(request) as s, s.begin():
-        user = await local.authenticate(s, str(form.get("username", "")), str(form.get("password", "")))
+        try:
+            user = await local.authenticate(s, str(form.get("username", "")), str(form.get("password", "")),
+                                            device=sessions.device(request), address=sessions.client_address(request))
+        except ServiceError as exc:  # too many attempts
+            return render(request, "login.html", error=exc.message, status=exc.status)
         if user is None:
             return render(request, "login.html", error="Wrong user name or password.", status=401)
         if mfa.enabled(user):
             sessions.start_mfa(request, user)
             return back("/login/mfa")
-        sessions.login(request, user)
-    return back("/")
+        response = back(sessions.login(request, user))
+        sessions.remember_device(request, response, user)
+    return response
 
 
 @router.get("/login/mfa")
@@ -154,13 +170,15 @@ async def login_mfa_submit(request: Request):
         if user is None:
             request.session.clear()
             return render(request, "login.html", error="That took too long. Log in again.", status=401)
+        await mfa.lock(s, user)
         try:
             mfa.verify(_master_key(request), user, str(form.get("code", "")))
         except mfa.MfaError as exc:
             # Returned, not raised: the failure counter must be committed.
             return render(request, "login_mfa.html", error=str(exc), status=401)
-        sessions.login(request, user)
-    return back("/")
+        response = back(sessions.login(request, user))
+        sessions.remember_device(request, response, user)
+    return response
 
 
 @router.post("/logout")
@@ -185,7 +203,7 @@ async def notice_accept(request: Request):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s, notice=False)
         await service.accept_notice(s, user)
-    return back("/")
+    return back(sessions.take_target(request))
 
 
 # Tasks
@@ -654,7 +672,7 @@ async def scope_message(request: Request, scope_id: str):
 
 
 @router.get("/scope/{scope_id}/screenshots/{attachment_id}")
-async def scope_screenshot(request: Request, scope_id: str, attachment_id: int):
+async def scope_screenshot(request: Request, scope_id: str, attachment_id: IdPath):
     async with _db(request) as s:
         user = await page_user(request, s)
         return screenshot_response(await service.get_screenshot(s, user, scope_id, attachment_id))
@@ -889,6 +907,7 @@ async def mfa_enable(request: Request):
         try:
             async with s.begin():
                 user = await _mfa_user(request, s)
+                await mfa.lock(s, user)
                 codes = mfa.confirm_setup(_master_key(request), user, str(form.get("code", "")))
                 # Sessions that logged in without the second factor end; this one goes on.
                 user.session_epoch = (user.session_epoch or 0) + 1
@@ -908,6 +927,7 @@ async def mfa_recovery(request: Request):
     async with _db(request) as s:
         async with s.begin():
             user = await _mfa_user(request, s)
+            await mfa.lock(s, user)
             try:
                 mfa.verify(_master_key(request), user, str(form.get("code", "")))
                 codes = mfa.regenerate_recovery(user)
@@ -927,9 +947,11 @@ async def mfa_disable(request: Request):
     async with _db(request) as s:
         async with s.begin():
             user = await _mfa_user(request, s)
-            if await local.authenticate(s, user.subject, str(form.get("password", ""))) is None:
+            if await local.authenticate(s, user.subject, str(form.get("password", "")), device=sessions.device(request),
+                                        address=sessions.client_address(request)) is None:
                 error = "Wrong password."
             else:
+                await mfa.lock(s, user)
                 try:
                     mfa.verify(_master_key(request), user, str(form.get("code", "")))
                     mfa.disable(user)
@@ -1002,7 +1024,7 @@ async def token_account_add(request: Request):
 
 
 @router.post("/token/accounts/{slot}/delete")
-async def token_account_delete(request: Request, slot: int):
+async def token_account_delete(request: Request, slot: SlotPath):
     async with _db(request) as s, s.begin():
         user = await page_user(request, s)
         try:
@@ -1104,7 +1126,7 @@ async def admin_create_user(request: Request):
     async with _db(request) as s:
         try:
             async with s.begin():
-                user = await page_user(request, s, admin=True)
+                user = await _admin_session(request, s)
                 await local.create_account(
                     s, username=str(form.get("username", "")), password=str(form.get("password", "")),
                     display_name=str(form.get("display_name", "")), email=str(form.get("email", "")),
@@ -1119,14 +1141,42 @@ async def admin_create_user(request: Request):
 @router.post("/admin/users/{user_id}/mfa/reset")
 async def admin_reset_mfa(request: Request, user_id: str):
     async with _db(request) as s, s.begin():
-        admin = await page_user(request, s, admin=True)
-        try:
-            target = await s.get(User, uuid.UUID(user_id))
-        except ValueError:
-            target = None
-        if target is None:
-            raise ServiceError(404, "not_found", "No such user.")
+        admin = await _admin_session(request, s)
+        target = await service.get_user(s, user_id)
+        if target.id == admin.id:  # that needs the password and a code
+            raise ServiceError(409, "own_account", "Turn off your own two-factor authentication under My token.")
         mfa.disable(target, by=admin)
+    return back("/admin")
+
+
+@router.post("/admin/users/{user_id}/password")
+async def admin_reset_password(request: Request, user_id: str):
+    form = await _form(request)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                admin = await _admin_session(request, s)
+                await local.reset_password(s, admin, await service.get_user(s, user_id), str(form.get("password", "")))
+        except local.AccountError as exc:
+            async with _db(request) as s2:
+                user = await page_user(request, s2, admin=True)
+                return await _render_admin(request, s2, user, error=str(exc), status=422)
+    return back("/admin")
+
+
+@router.post("/admin/users/{user_id}/{action}")
+async def admin_user_action(request: Request, user_id: str, action: Literal["disable", "enable"]):
+    async with _db(request) as s, s.begin():
+        admin = await _admin_session(request, s)
+        await service.set_disabled(s, admin, user_id, action == "disable")
+    return back("/admin")
+
+
+@router.post("/admin/users/{user_id}/links/{kind}/clear")
+async def admin_clear_link(request: Request, user_id: str, kind: str):
+    async with _db(request) as s, s.begin():
+        admin = await _admin_session(request, s)
+        await service.clear_link(s, admin, user_id, kind)
     return back("/admin")
 
 
@@ -1137,7 +1187,7 @@ async def admin_reset_mfa(request: Request, user_id: str):
 async def admin_github_app_start(request: Request):
     form = await _form(request)
     async with _db(request) as s:
-        user = await page_user(request, s, admin=True)
+        user = await _admin_session(request, s)
         if getattr(request.app.state.git, "configured", True):
             raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
         base = _base_url(request)

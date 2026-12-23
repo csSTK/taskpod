@@ -7,6 +7,7 @@ one step forward. Nothing needed for correctness is held in memory.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -215,6 +216,7 @@ class Worker:
         self._branch_rechecks: dict[tuple[uuid.UUID, int, bool], float] = {}
         self._proxy_waits: set[tuple[uuid.UUID, int]] = set()  # tasks told that the egress proxy does not resolve
         self._progress_at = time.monotonic()
+        self.stopping = asyncio.Event()  # set on shutdown: the step under way is the last one
         self.notify_transport = None  # httpx transport for webhooks; tests replace it
 
     # Loop
@@ -224,13 +226,18 @@ class Worker:
         # Its own loop (issue intake, watching PRs): a slow Git host or Jira must not delay task steps.
         self._intake_task = asyncio.create_task(self.run_intake_forever())
         self._housekeeping_task = asyncio.create_task(self.run_housekeeping_forever())
-        while True:
-            try:
-                await self.tick()
-            except Exception:
-                log.exception("reconcile tick failed")
-            self._progress()
-            await asyncio.sleep(self.settings.reconcile_interval_seconds)
+        try:
+            while not self.stopping.is_set():
+                try:
+                    await self.tick()
+                except Exception:
+                    log.exception("reconcile tick failed")
+                self._progress()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.stopping.wait(), self.settings.reconcile_interval_seconds)
+        finally:
+            self._intake_task.cancel()
+            self._housekeeping_task.cancel()
 
     def _progress(self) -> None:
         """Called after every step of a tick, so a long tick that still gets on never looks stuck."""
@@ -277,6 +284,8 @@ class Worker:
         for task in pushing:
             await self._guard(task.id, self.open_pull_request)
         await self.reconcile_scopes()
+        if self.stopping.is_set():
+            return
         await self.sweep()
         await self.notify()
 
@@ -331,6 +340,8 @@ class Worker:
 
     async def _guard(self, task_id: uuid.UUID, step) -> None:
         """One task's error must not stop the others."""
+        if self.stopping.is_set():
+            return
         try:
             await step(task_id)
         except Exception:
@@ -507,6 +518,11 @@ class Worker:
             elif decision.action == "fail":
                 await self._merge_failed(s, task, decision.detail)
             elif decision.action == "fix":
+                owner = await s.get(User, task.user_id)
+                if owner.disabled_at is not None:  # the fix would run on their Claude account
+                    await self._merge_failed(s, task, f"{decision.detail}. Taskpod cannot fix that: the "
+                                                      "submitter's account is disabled")
+                    return
                 task.merge_state = MergeState.FIXING
                 task.merge_detail = decision.detail
                 await self._merge_event(s, task, decision.detail)
@@ -1130,6 +1146,8 @@ class Worker:
             if sc is None or sc.status not in ScopeStatus.BUSY:
                 return
             if sc.status == ScopeStatus.QUEUED:
+                if (await s.get(User, sc.user_id)).disabled_at is not None:
+                    return
                 if await self._scope_restart_backoff(s, sc):
                     return
                 running = await s.scalar(select(func.count()).select_from(ScopeSession).where(

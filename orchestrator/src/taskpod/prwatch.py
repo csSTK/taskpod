@@ -93,6 +93,7 @@ class PRWatch:
             rows = await s.execute(
                 select(Task, User).join(User, User.id == Task.user_id).where(
                     or_(User.auto_revise_since.is_not(None), User.auto_fix_ci_since.is_not(None)),
+                    User.disabled_at.is_(None),
                     Task.status == TaskStatus.DONE,
                     Task.pr_url.is_not(None),
                     or_(Task.merge_state.is_(None), Task.merge_state == MergeState.FAILED),
