@@ -1,6 +1,7 @@
 """Jira intake (BUILD_SPEC 15.4) against a mocked Jira Cloud REST API v3."""
 
 import json
+import re
 from datetime import datetime, timezone
 
 import httpx
@@ -38,10 +39,10 @@ class FakeJira:
         self.search_status = 200
 
     def add(self, key, *, summary="Fix invoice date", description="The date is wrong.", updated="2026-12-06T10:00:00.000+0000",
-            labeller="acc-alice", email=None, event_id=None, reporter="acc-rep"):
+            labeller="acc-alice", email=None, event_id=None, creator="acc-creator"):
         event_id = event_id or "100" + key.split("-")[1]
         self.issues[key] = {"summary": summary, "description": adf(description), "project": {"key": key.split("-")[0]},
-                            "updated": updated, "reporter": {"accountId": reporter}}
+                            "updated": updated, "creator": {"accountId": creator}, "reporter": {"accountId": "acc-rep"}}
         self.ids.setdefault(key, str(10_000 + len(self.ids)))
         self.changelogs[key] = [] if labeller is None else [
             {"id": "1", "author": {"accountId": "x"}, "items": [{"field": "status", "fromString": "A", "toString": "B"}]},
@@ -64,7 +65,9 @@ class FakeJira:
             key = path.split("/")[5]
             found = sorted(self.comments.get(key, []), key=lambda c: c["created"],
                            reverse=request.url.params["orderBy"].startswith("-"))
-            return httpx.Response(200, json={"comments": found[:int(request.url.params["maxResults"])]})
+            start = int(request.url.params["startAt"])
+            return httpx.Response(200, json={"startAt": start, "total": len(found), "comments":
+                                             found[start:start + int(request.url.params["maxResults"])]})
         if path.endswith("/comment") and request.method == "POST":
             self.posted.append((path.split("/")[5], json.loads(request.content)["body"]))
             return httpx.Response(201, json={})
@@ -100,7 +103,7 @@ async def test_labelled_jira_issue_becomes_a_task(sessions, user, git):
     fj = FakeJira()
     fj.add("SHOP-142")
     fj.comments["SHOP-142"] = [
-        {"author": {"displayName": "Bob"}, "body": adf("Also the PDF."), "created": "2026-12-05T09:00:00.000+0000"},
+        {"author": {"displayName": "Alice", "accountId": "acc-alice"}, "body": adf("Also the PDF."), "created": "2026-12-05T09:00:00.000+0000"},
         {"author": {"displayName": "Taskpod bot"}, "body": adf("[Taskpod] Taskpod started a task: x"), "created": "2026-12-05"}]
     git.default_branches[REPO] = "dev"
     it = JiraIntake(settings(), sessions, git, fj.client())
@@ -110,8 +113,8 @@ async def test_labelled_jira_issue_becomes_a_task(sessions, user, git):
     assert (task.user_id, task.repo, task.base_branch, task.ticket_key) == (user.id, REPO, "dev", "SHOP-142")
     assert task.title == "Fix invoice date"
     assert (task.source, task.source_ref, task.source_url) == ("jira_issue", "SHOP-142", f"{BASE}/browse/SHOP-142")
-    assert "The date is wrong." in task.prompt and "**Bob**" in task.prompt and "Also the PDF." in task.prompt
-    assert "[Taskpod]" not in task.prompt
+    assert "The date is wrong." in task.prompt and "**Alice**" in task.prompt and "Also the PDF." in task.prompt
+    assert "[Taskpod]" not in task.prompt and "left out" not in task.prompt
     assert f"Jira: [SHOP-142]({BASE}/browse/SHOP-142)" in pr_body(task, user)
     [(key, body)] = fj.posted
     assert key == "SHOP-142" and f"https://taskpod.example/tasks/{task.id}" in text_of(body)
@@ -126,14 +129,24 @@ async def test_labelled_jira_issue_becomes_a_task(sessions, user, git):
     assert len(await tasks(sessions)) == 1
 
 
-async def test_label_from_creation_uses_the_reporter(sessions, user, git):
-    await ready(sessions, user, account="acc-rep")
+async def test_label_from_creation_uses_the_creator(sessions, user, git):
+    await ready(sessions, user, account="acc-creator")
     fj = FakeJira()
-    fj.add("SHOP-1", labeller=None, reporter="acc-rep")
+    fj.add("SHOP-1", labeller=None)
     assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
+    search = next(r for r in fj.requests if r.url.path == "/rest/api/3/search/jql")
+    assert "creator" in search.url.params["fields"].split(",")
     async with sessions() as s:
         [r] = (await s.execute(select(IntakeRecord))).scalars().all()
     assert r.key == "jira:10000@created"
+
+
+async def test_label_from_creation_never_uses_the_reporter(sessions, user, git):
+    await ready(sessions, user, account="acc-rep")
+    fj = FakeJira()
+    fj.add("SHOP-1", labeller=None)
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 0
+    assert await tasks(sessions) == [] and "no Taskpod user has linked" in text_of(fj.posted[0][1])
 
 
 async def test_email_match_and_unlinked(sessions, user, git):
@@ -229,7 +242,7 @@ def history(id_, field, before, after, *, author="acc-alice", created="2026-12-0
 
 @pytest.mark.parametrize("log, expected", [
     ([history("5", "labels", "backend", "backend TaskPod")], "acc-alice"),  # JQL finds it in any case
-    ([history("5", "labels", "taskpod", "taskpod backend")], "acc-rep"),  # created with it, changed later
+    ([history("5", "labels", "taskpod", "taskpod backend")], "acc-creator"),  # created with it, changed later
     ([history("5", "labels", "", "backend")], None),  # the label is there, but nothing says since when
 ])
 async def test_label_actor(log, expected):
@@ -266,7 +279,7 @@ async def test_records_of_earlier_versions_count(sessions, user, git):
     fj = FakeJira()
     fj.add("WEB-1", event_id="77")
     await add_record(sessions, "SHOP-1@77")  # handled before it moved
-    fj.add("WEB-2", labeller=None, reporter="acc-alice")
+    fj.add("WEB-2", labeller=None, creator="acc-alice")
     fj.changelogs["WEB-2"] = [history("80", "Key", "SHOP-2", "WEB-2")]
     await add_record(sessions, "SHOP-2@created")
     fj.add("WEB-3")  # its label in another case was recorded as `created`
@@ -284,13 +297,33 @@ async def test_long_threads_keep_the_newest_comments(sessions, user, git):
     await ready(sessions, user)
     fj = FakeJira()
     fj.add("SHOP-5")
-    fj.comments["SHOP-5"] = [{"author": {"displayName": "Bob"}, "body": adf(f"comment-{i:03d}"),
+    fj.comments["SHOP-5"] = [{"author": {"displayName": "Alice", "accountId": "acc-alice"}, "body": adf(f"comment-{i:03d}"),
                               "created": f"2026-12-01T{i // 60:02d}:{i % 60:02d}:00.000+0000"} for i in range(140)]
     assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
     [task] = await tasks(sessions)
     assert "comment-109" not in task.prompt
     assert task.prompt.index("comment-110") < task.prompt.index("comment-139")
-    assert "Anyone who may comment" in task.prompt
+
+
+async def test_only_comments_of_the_labeller_and_taskpod_users(sessions, user, git):
+    await ready(sessions, user)
+    for name, values in {"linked": {"jira_account": "acc-linked"}, "mail": {"email": "Mail@acme.test"},
+                         "gone": {"jira_account": "acc-gone", "disabled_at": datetime.now(timezone.utc)}}.items():
+        await test_web.make_user(sessions, name)
+        async with sessions() as s, s.begin():
+            await s.execute(update(User).where(User.subject.like(f"%{name}")).values(**values))
+    fj = FakeJira()
+    fj.add("SHOP-6")
+    authors = [{"accountId": "acc-alice"}, {"accountId": "acc-linked"},
+               {"accountId": "acc-mail", "emailAddress": "mail@acme.test"}, {"accountId": "acc-gone"}, {}]
+    authors += [{"accountId": f"customer-{i}", "displayName": "Alice"} for i in range(120)]  # more than a page
+    fj.comments["SHOP-6"] = [{"author": a, "body": adf(f"text-{i:03d}"),
+                              "created": f"2026-12-01T{i // 60:02d}:{i % 60:02d}:00.000+0000"}
+                             for i, a in enumerate(authors)]
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
+    [task] = await tasks(sessions)
+    assert re.findall(r"text-\d+", task.prompt) == ["text-000", "text-001", "text-002"]
+    assert "122 comments on the issue left out" in task.prompt
 
 
 async def test_one_broken_issue_does_not_stop_the_others(sessions, user, git):
