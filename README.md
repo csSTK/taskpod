@@ -244,8 +244,8 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    log says why. *Fix failing checks on my tasks' pull requests* does the same
    when the checks of a pull request your task pushed fail: Taskpod runs one revision per commit
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
-   job's log (at most 2 per task). If such an automatic run finds nothing to change, it says so on
-   the pull request and the task stays done.
+   job's log (at most 2 per task). If a revision finds nothing to change, however it was
+   started, it says so on the pull request and the task stays done.
 
 ### Two-factor authentication
 
@@ -311,7 +311,9 @@ and within a minute Taskpod starts a task for it: as the Taskpod user who linked
 account on **My token**, with your Claude token. The task gets the issue's title, text and the
 comments of people with write access; its pull request says `Closes #<n>`. Taskpod comments on the
 issue with the task link, or with what is missing (no linked account, no saved token). To run it
-again, remove the label and add it again. The App needs *Issues: read and write*; an App created
+again, remove the label and add it again. If someone else edits the title or description after you
+added the label, Taskpod starts nothing and asks you on the issue to read it and label it again.
+The App needs *Issues: read and write*; an App created
 before Taskpod 0.2.8 needs it added on GitHub (*Settings → Developer settings → GitHub Apps →
 Permissions*) and accepted on each installation.
 
@@ -327,7 +329,9 @@ intake:
     projects: {SHOP: acme/shop}
 ```
 
-The task gets the last 30 comments, whoever wrote them.
+The task gets the last 30 comments by the person who added the label and by people who linked their
+Jira account in Taskpod, and says how many others were left out. An issue created with the label
+belongs to its creator, not to its reporter.
 
 Users link their Jira account on **My token** (paste their Jira profile URL). The task carries the
 issue key as its ticket key, and the PR links the Jira issue.
