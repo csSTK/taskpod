@@ -260,8 +260,9 @@ def _probe_job(env: Env, name: str) -> dict:
                                 {"name": "SYSTEM_NS", "value": env.system_ns},
                                 {"name": "DIRECT_URL", "value": direct_url(env)}],
                         "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}},
-                        # Room for a gVisor or Kata sandbox around the few curl calls.
-                        "resources": {"requests": {"cpu": "100m", "memory": "128Mi"},
+                        # Room for a gVisor or Kata sandbox around the few curl calls. Requests equal the
+                        # limits: some kubelets stop a gVisor pod right after its start otherwise (exit 143).
+                        "resources": {"requests": {"cpu": "500m", "memory": "256Mi"},
                                       "limits": {"cpu": "500m", "memory": "256Mi"}},
                     }],
                 },
