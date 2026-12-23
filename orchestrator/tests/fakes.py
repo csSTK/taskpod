@@ -7,7 +7,8 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import CheckStatus, Comparison, Feedback, PullRequestSpec, PullRequestState, PushRules, Release
+from taskpod.git.base import (CheckStatus, Comparison, Feedback, GitHostUnavailable, PullRequestSpec, PullRequestState,
+                              PushRules, Release)
 from taskpod.k8s.cluster import SecretInfo
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
@@ -154,6 +155,7 @@ class FakeGit:
         self.minted: list[str] = []
         self.prs: dict[str, tuple[PullRequestSpec, str]] = {}
         self.fail_pr = False
+        self.down = False  # every call for a token, a pull request or a comment gets a 502
         self.deleted_branches: list[str] = []
         self.existing_branches: set[str] | None = None  # None: every branch exists
         self.merged: set[str] = set()  # PR URLs that count as merged
@@ -243,7 +245,12 @@ class FakeGit:
         self.minted.append(token)
         return token
 
+    def _check_up(self) -> None:
+        if self.down:
+            raise GitHostUnavailable("GET /repos/acme/shop/installation (HTTP 502)")
+
     async def sandbox_token(self, repo: str) -> str:
+        self._check_up()
         token = f"ghs_{next(self._counter):036d}"
         self.minted.append(token)
         return token
@@ -251,6 +258,7 @@ class FakeGit:
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         from taskpod.git.base import GitHostError
 
+        self._check_up()
         if self.fail_pr:
             raise GitHostError("could not open pull request (HTTP 422)")
         if pr.draft:
@@ -335,6 +343,7 @@ class FakeGit:
     async def comment_on_pull_request(self, repo: str, number: int, body: str, marker: str) -> None:
         from taskpod.git.base import GitHostError
 
+        self._check_up()
         if self.fail_comment:
             raise GitHostError("could not comment on pull request #1 (HTTP 403)")
         if not any(marker in b for n, b in self.comments if n == number):

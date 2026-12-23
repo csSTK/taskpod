@@ -48,7 +48,7 @@
     {% if why.action == "rerun" %}
     <form method="post" action="/tasks/{{ t.id }}/rerun">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="block">Run again</button>
+      <button type="submit" class="block">{% if t.failure_reason == "pr_failed" and t is holding_work %}Open pull request{% else %}Run again{% endif %}</button>
     </form>
     {% elif why.action == "token" %}
     <a class="button block" href="/token">Save a new token</a>

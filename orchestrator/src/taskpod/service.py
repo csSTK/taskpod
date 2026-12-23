@@ -716,10 +716,15 @@ async def start_task(s: AsyncSession, settings: Settings, user: User, task_id: s
 
 async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: str, *, fresh: bool = False) -> Task:
     """Queues a failed or cancelled task again, with its earlier answers. It continues on the partial
-    work an earlier run left on its work branch, unless there is none or `fresh` asks to start over."""
+    work an earlier run left on its work branch, unless there is none or `fresh` asks to start over.
+    When only the pull request is missing, no run is needed: the loop opens it."""
     task = await _own_task_to_run(s, settings, user, task_id)
     if not can_rerun(task):
         raise ServiceError(409, "not_rerunnable", "Only a failed or cancelled task without a pull request can run again.")
+    if partial.can_retry_pull_request(task) and not fresh:
+        await repo.retry_pull_request(s, task)
+        audit(log, "pull_request_retried", user_id=str(user.id), task_id=str(task.id))
+        return task
     # Cancelled because the task before it failed: wait for that one again, unless it is still failed.
     dep = await dependency_of(s, task) if task.depends_pending else None
     if dep is None or dep.status == TaskStatus.CANCELLED or (

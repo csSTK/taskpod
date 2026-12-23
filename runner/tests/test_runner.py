@@ -515,6 +515,76 @@ def test_push_failed_names_the_missing_workflows_permission(sandbox):
 
 
 @needs_image
+@pytest.mark.parametrize("mode, code", [("nested", "ok"), ("nested_max_turns", "max_turns")])
+def test_git_repositories_inside_the_tree_do_not_lose_the_work(sandbox, mode, code):
+    proc, result = run_entrypoint(sandbox, mode)
+    assert result["result"] == code, proc.stdout + proc.stderr
+    files = remote_git(sandbox, "ls-tree", "-r", "--name-only", WORK).splitlines()
+    assert files == ["README.md", "demo/app.txt", "demo/inner/lib.txt", "sp ace/f.txt"]
+    assert "hello" in remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert "leaving out reference/" in proc.stdout
+
+
+@needs_image
+def test_commits_pushed_during_a_revision_are_merged(sandbox):
+    push_earlier_work(sandbox)
+    proc, result = run_entrypoint(sandbox, "moved", extra_env={"TASKPOD_CONTINUE_BRANCH": WORK,
+                                                               "TASKPOD_SAVE_PARTIAL": "0"})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert remote_git(sandbox, "rev-parse", WORK) == result["commit"]
+    assert remote_git(sandbox, "ls-tree", "-r", "--name-only", WORK).splitlines() == [
+        "README.md", "earlier.txt", "review.txt"]
+    assert "hello" in remote_git(sandbox, "show", f"{WORK}:README.md")
+
+
+@needs_image
+def test_conflicting_push_during_a_revision_saves_the_work_elsewhere(sandbox):
+    push_earlier_work(sandbox)
+    proc, result = run_entrypoint(sandbox, "moved_conflict", extra_env={"TASKPOD_CONTINUE_BRANCH": WORK,
+                                                                        "TASKPOD_SAVE_PARTIAL": "0"})
+    assert result["result"] == "push_failed" and "partial_branch" not in result, proc.stdout + proc.stderr
+    saved = f"{WORK}-saved-{result['commit'][:8]}"
+    assert f"The work is saved on the branch {saved}." in result["summary"]
+    assert "hello" in remote_git(sandbox, "show", f"{saved}:README.md")
+    assert "bye" in remote_git(sandbox, "show", f"{WORK}:README.md")  # the reviewer's commit stays
+
+
+@needs_image
+def test_merge_fix_never_takes_in_commits_pushed_meanwhile(sandbox):
+    # Its commit is merged without another approval.
+    push_earlier_work(sandbox)
+    work = sandbox / "seed-earlier"
+    (work / "README.md").write_text("# Test repo\nfrom the PR\n")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "pr", cwd=work)
+    git("push", "-q", "origin", WORK, cwd=work)
+    push_to_main(sandbox, "README.md", "# Test repo\nfrom main\n")
+    for p in (sandbox / "remote").rglob("*"):
+        p.chmod(0o777 if p.is_dir() else 0o666)
+    proc, result = run_entrypoint(sandbox, "moved_resolve", extra_env=MERGE_ENV)
+    assert result["result"] == "push_failed", proc.stdout + proc.stderr
+    assert remote_git(sandbox, "log", "-1", "--format=%s", WORK) == "from a reviewer"
+
+
+@needs_image
+def test_refused_workflow_change_keeps_the_rest_of_the_work(sandbox):
+    hook = sandbox / "remote" / "repo.git" / "hooks" / "pre-receive"
+    hook.write_text("""#!/bin/sh
+while read old new ref; do
+  if git rev-list "$new" --not --all | while read c; do git ls-tree -r --name-only "$c"; done | grep -q '^.github/workflows/'; then
+    echo 'refusing to allow a GitHub App to create or update workflow `ci.yml` without `workflows` permission' >&2; exit 1
+  fi
+done
+""")
+    hook.chmod(0o777)
+    proc, result = run_entrypoint(sandbox, "workflow")
+    assert result["result"] == "push_failed" and result.get("partial_branch") == WORK, proc.stdout + proc.stderr
+    assert result["commit"] == remote_git(sandbox, "rev-parse", WORK)
+    assert remote_git(sandbox, "ls-tree", "-r", "--name-only", WORK) == "README.md"
+    assert "hello" in remote_git(sandbox, "show", f"{WORK}:README.md")
+    assert "Continue the task from there." in result["summary"] and "+on: push" in proc.stdout
+
+
+@needs_image
 def test_disk_guard_stops_the_agent_and_saves_its_work(sandbox):
     # A limit the clone and the test database alone exceed: the first measurement stops the agent.
     started = time.monotonic()

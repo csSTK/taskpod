@@ -444,6 +444,7 @@ async def task_page(request: Request, task_id: str):
                       merge_open=task.merge_state in MergeState.OPEN,
                       merge_withdrawable=user.is_admin and task.merge_state in MergeState.POLLED,
                       revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
+                      pr_retry=partial.can_retry_pull_request(task),
                       partial_work=partial.links(task, request.app.state.settings.git_host),
                       usage=await usage.task_usage(s, task, repo.now()),
                       steps=[{"id": i, "title": t} for i, t in pipeline_steps(

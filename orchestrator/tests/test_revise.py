@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 
-from taskpod.git.base import REVISION_MARKER, Feedback, GitHostError, pr_number
+from taskpod.git.base import REVISION_MARKER, Feedback, GitHostError, GitHostUnavailable, pr_number
 from taskpod.git.github import GitHubApp
 from taskpod.worker import Worker
 from conftest import CLAUDE_TOKEN
@@ -173,6 +173,23 @@ async def test_revise_form_and_failed_comment(web, cluster, git):
 
 
 # GitHub App calls against a mocked GitHub API
+
+@pytest.mark.parametrize("answer, transient", [
+    (httpx.Response(502), True),
+    (httpx.Response(429, json={"message": "slow down"}), True),
+    (httpx.Response(403, headers={"x-ratelimit-remaining": "0"}, json={"message": "x"}), True),
+    (httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."}), True),
+    (httpx.Response(403, json={"message": "Resource not accessible by integration"}), False),
+    (httpx.Response(401, json={"message": "Bad credentials"}), False),
+])
+async def test_only_outages_and_rate_limits_are_worth_a_retry(answer, transient):
+    app = GitHubApp("1", "unused", client=httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: answer), base_url="https://api.github.com"))
+    app._app_jwt = lambda: "app-jwt"
+    with pytest.raises(GitHostError) as err:
+        await app.sandbox_token("acme/shop")
+    assert isinstance(err.value, GitHostUnavailable) is transient
+
 
 def mock_github(routes: dict, calls: list) -> GitHubApp:
     def handler(request: httpx.Request) -> httpx.Response:

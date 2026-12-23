@@ -17,7 +17,7 @@
       {% if rerunnable %}
       <form method="post" action="/tasks/{{ task.id }}/rerun">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" id="rerun"{% if partial_work %} title="Continue on the partial work on {{ partial_work.branch }}"{% endif %}>{% if partial_work %}Continue{% else %}Run again{% endif %}</button>
+        <button type="submit" id="rerun"{% if pr_retry %} title="Open the pull request for the finished work on {{ partial_work.branch }}"{% elif partial_work %} title="Continue on the partial work on {{ partial_work.branch }}"{% endif %}>{% if pr_retry %}Open pull request{% elif partial_work %}Continue{% else %}Run again{% endif %}</button>
       </form>
       {% if partial_work %}
       <form method="post" action="/tasks/{{ task.id }}/rerun">
@@ -62,11 +62,11 @@
   {% elif task.failure_reason == "stopped" %}<p class="card warn-card" id="stopped-note">The agent stopped on purpose before finishing and saved its work on <code>{{ task.work_branch }}</code>.{% if task.failure_detail and task.failure_detail != task.summary %} <strong>{{ task.failure_detail }}</strong>{% endif %} Read why in the summary below, then continue the task.</p>
   {% elif task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
   {% if task.gate_failed and task.status == "done" and not task.pr_merged %}<p class="card warn-card" id="gate-failed">All of the work is on the <a href="{{ task.pr_url }}">pull request</a>, but the agent stopped at its final checks. Read why in the summary below and look at the pull request's own checks before you merge it.</p>{% endif %}
-  {% if partial_work %}<p class="card" id="partial-work">The unfinished work of this run is saved on
+  {% if partial_work %}<p class="card" id="partial-work">The {% if pr_retry %}finished{% else %}unfinished{% endif %} work of this run is saved on
     <a href="{{ partial_work.tree }}"><code>{{ partial_work.branch }}</code></a>
     (<a href="{{ partial_work.compare }}">compare with {{ task.base_branch }}</a>). No pull request was opened.
     {% if task.status == "waiting" %}When the task resumes, it continues from there.{% endif %}
-    {% if rerunnable %}<strong>Continue</strong> runs again on this branch and picks up from there; <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}
+    {% if rerunnable %}{% if pr_retry %}<strong>Open pull request</strong> tries that again without a new run;{% else %}<strong>Continue</strong> runs again on this branch and picks up from there;{% endif %} <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}
     {% if task.status == "cancelled" %}The branch is deleted {{ retention_days }} days after the task was cancelled.{% elif dismissable %}The branch is kept until you dismiss the task, then deleted after {{ retention_days }} days.{% endif %}</p>{% endif %}
   {% if batch|length > 1 %}
   <p class="card" id="batch">Submitted together for {{ batch|length }} repositories:

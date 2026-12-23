@@ -211,9 +211,93 @@ push_failed_summary() {
   # shellcheck disable=SC2016  # literal backticks from GitHub's message
   if grep -q 'without `workflows` permission' "$PUSH_LOG" 2>/dev/null; then
     summary="${summary}. The work changes .github/workflows: give the GitHub App the Workflows: read \
-and write permission and accept it in the App's installation, then continue the task."
+and write permission and accept it in the App's installation."
   fi
   printf '%s' "$summary"
+}
+
+# publish_work <git dir> <commit>: the final push of the finished work to TASKPOD_WORK_BRANCH. Sets
+# PUSHED to the branch's new head. When the branch moved during the run (someone pushed to the pull
+# request), merges the new commits and pushes again. If GitHub still refuses, the work is saved
+# where it can be (rescue_work), since this pod holds the only copy, and the run ends push_failed.
+publish_work() {
+  local gitdir="$1" summary round
+  PUSHED="$2"
+  for round in 1 2 3; do
+    push_work -C "$gitdir" push --quiet --no-verify "$REMOTE_URL" "${PUSHED}:refs/heads/${TASKPOD_WORK_BRANCH}" && return 0
+    if [ "$round" = 3 ] || ! grep -q -e '! \[rejected\]' "$PUSH_LOG" || ! merge_moved_branch "$gitdir"; then break; fi
+  done
+  SAVE_ENABLED=""  # partial work would go to the same branch the same way
+  summary="$(push_failed_summary)"
+  write_result push_failed "$PUSHED" "$summary"  # survives a kill during the rescue
+  RESCUED=""
+  rescue_work "$gitdir"
+  finish push_failed "${PARTIAL_COMMIT:-$PUSHED}" "${summary}${RESCUED:+ ${RESCUED}}"
+}
+
+# merge_moved_branch <git dir>: merges the remote work branch into $PUSHED, in a worktree of its own
+# (<git dir> may be bare). Not for a merge fix: its commit is merged into the base branch without
+# another look, so it must not bring in commits nobody approved.
+merge_moved_branch() {
+  local gitdir="$1" theirs wt merged=""
+  [ "${TASKPOD_MERGE_BASE:-}" != 1 ] || return 1
+  log "${TASKPOD_WORK_BRANCH} moved during the run; merging its new commits"
+  retry timeout 120 git -C "$gitdir" fetch --quiet "$REMOTE_URL" "refs/heads/${TASKPOD_WORK_BRANCH}" 2>&1 || return 1
+  theirs="$(git -C "$gitdir" rev-parse -q --verify FETCH_HEAD)" || return 1
+  wt="$(mktemp -d "$WORKDIR/moved.XXXXXX")" || return 1
+  if git -C "$gitdir" -c core.hooksPath=/dev/null worktree add --quiet --force --detach "$wt" "$PUSHED" 2>&1 \
+      && git -C "$wt" -c core.hooksPath=/dev/null merge --quiet --no-edit --no-verify \
+           -m "Merge new commits of ${TASKPOD_WORK_BRANCH}" "$theirs" 2>&1; then
+    merged="$(git -C "$wt" rev-parse HEAD)"
+  fi
+  git -C "$gitdir" worktree remove --force "$wt" > /dev/null 2>&1 || true
+  [ -n "$merged" ] || { log "warning: the new commits of ${TASKPOD_WORK_BRANCH} conflict with this run's work"; return 1; }
+  PUSHED="$merged"
+}
+
+# rescue_work <git dir>: after a refused final push, saves $PUSHED on a branch of its own next to the
+# work branch, or, when only changes to .github/workflows were refused, the rest of the work as
+# partial work on the work branch. Sets RESCUED to a sentence for the summary. Best effort.
+rescue_work() {
+  local gitdir="$1" sha="$PUSHED" ref="${TASKPOD_WORK_BRANCH}-saved-${PUSHED:0:8}" what="The work is"
+  # shellcheck disable=SC2016  # literal backticks from GitHub's message
+  if grep -q 'without `workflows` permission' "$PUSH_LOG" 2>/dev/null; then
+    sha="$(without_workflows "$gitdir" "$PUSHED")" && [ -n "$sha" ] || return 0
+    what="The work without its changes to .github/workflows (they are in the log) is"
+    # A revision's work branch is an open pull request: half of the work does not belong there.
+    [ "${TASKPOD_SAVE_PARTIAL:-1}" = 0 ] || ref="$TASKPOD_WORK_BRANCH"
+    log "changes to .github/workflows that could not be pushed:"
+    git -C "$gitdir" diff "$BASE_SHA" "$PUSHED" -- .github/workflows 2>/dev/null | head -c 50000 || true
+  fi
+  if ! retry timeout 120 git -C "$gitdir" push --quiet --no-verify "$REMOTE_URL" "${sha}:refs/heads/${ref}" 2>&1; then
+    log "warning: the work could not be saved on ${ref} either"
+    return 0
+  fi
+  log "saved the work on ${ref} (${sha})"
+  RESCUED="${what} saved on the branch ${ref}."
+  if [ "$ref" = "$TASKPOD_WORK_BRANCH" ]; then
+    PARTIAL_BRANCH="$ref"
+    PARTIAL_COMMIT="$sha"
+    RESCUED="${RESCUED} Continue the task from there."
+  fi
+}
+
+# without_workflows <git dir> <commit>: prints a commit on top of $BASE_SHA with the files of <commit>,
+# but .github/workflows as in $BASE_SHA. One commit, because GitHub checks every pushed commit.
+# Prints nothing when no other change is left.
+without_workflows() {
+  local gitdir="$1" commit="$2" index tree
+  index="$WORKDIR/rescue.index"
+  rm -f "$index"
+  GIT_INDEX_FILE="$index" git -C "$gitdir" read-tree "$commit" || return 1
+  GIT_INDEX_FILE="$index" git -C "$gitdir" rm -r --cached --quiet --ignore-unmatch -- .github/workflows > /dev/null || return 1
+  if git -C "$gitdir" cat-file -e "${BASE_SHA}:.github/workflows" 2>/dev/null; then
+    GIT_INDEX_FILE="$index" git -C "$gitdir" read-tree --prefix=.github/workflows/ "${BASE_SHA}:.github/workflows" || return 1
+  fi
+  tree="$(GIT_INDEX_FILE="$index" git -C "$gitdir" write-tree)" || return 1
+  [ "$tree" != "$(git -C "$gitdir" rev-parse "${BASE_SHA}^{tree}")" ] || return 0
+  git -C "$gitdir" commit-tree "$tree" -p "$BASE_SHA" -m "WIP (taskpod): ${TASKPOD_TITLE}" \
+    -m "Everything but the changes to .github/workflows, which GitHub refused." -m "Task: ${TASKPOD_TASK_ID}"
 }
 
 # clone_into <dir> <git clone args...>: one clone attempt into an empty <dir>.
@@ -328,6 +412,38 @@ clear_stale_index_lock() {
   rm -f "$lock" && log "removed a stale ${lock}"
 }
 
+# stage_all [dir]: `git add -A` that copes with Git repositories inside the working tree (a `git init`
+# or a scaffolding tool, a cloned reference). Git refuses one without commits, and then stages
+# nothing at all; one with commits becomes a link to a commit nobody else has. So a repository made
+# here is added as plain files (its .git moves out of the tree), and a clone of another repository
+# or a worktree is left out. When a file cannot be added, stages the others and returns 1.
+stage_all() {
+  local dir="${1:-.}" entry nested moved _
+  local -a skip
+  for _ in 1 2 3 4 5; do  # a nested repository can hold another one
+    moved=""
+    skip=()
+    while IFS= read -r -d '' entry; do  # only repositories are listed with a slash at the end
+      nested="$dir/$entry"
+      [[ "$entry" == */ ]] && [ -e "${nested}.git" ] || continue
+      if [ -d "${nested}.git" ] \
+          && { ! git -C "$nested" rev-parse -q --verify HEAD > /dev/null 2>&1 || [ -z "$(git -C "$nested" remote 2>/dev/null)" ]; } \
+          && mv "${nested}.git" "$(mktemp -d "$WORKDIR/nested-git.XXXXXX")/" 2>/dev/null; then
+        log "adding the files of the Git repository inside the working tree: ${entry}"
+        moved=1
+      else
+        log "warning: leaving out ${entry}: it is a clone or a worktree of a Git repository"
+        skip+=(":(top,literal,exclude)${entry%/}")
+      fi
+    done < <(git -C "$dir" ls-files --others --exclude-standard -z 2>/dev/null)
+    [ -n "$moved" ] || break
+  done
+  git -C "$dir" add -A -- . "${skip[@]}" && return 0
+  log "warning: git add failed; adding what can be added"
+  git -C "$dir" add -A --ignore-errors -- . "${skip[@]}"
+  return 1
+}
+
 # save_partial <reason> [push timeout]: after a failed or stopped run, commits whatever is in the
 # working tree as a clearly labelled WIP commit and pushes it to TASKPOD_WORK_BRANCH, and to no
 # other branch. Opens no pull request. Sets PARTIAL_BRANCH and PARTIAL_COMMIT once the remote
@@ -346,7 +462,7 @@ save_partial() {
     return 0
   fi
   clear_stale_index_lock
-  git add -A > /dev/null 2>&1 || true
+  stage_all 2>&1 || true
   if ! git diff --cached --quiet 2>/dev/null; then
     # No hooks: a project's commit hooks must not reject unfinished work.
     if ! git -c core.hooksPath=/dev/null commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
@@ -405,7 +521,7 @@ save_worktrees() {
     git -C "$wt" rebase --abort > /dev/null 2>&1 || true
     git -C "$wt" merge --abort > /dev/null 2>&1 || true
     clear_stale_index_lock "$wt"
-    git -C "$wt" add -A > /dev/null 2>&1 || true
+    stage_all "$wt" 2>&1 || true
     if ! git -C "$wt" diff --cached --quiet 2>/dev/null; then
       git -C "$wt" -c core.hooksPath=/dev/null commit --quiet --no-verify -m "WIP (taskpod): ${TASKPOD_TITLE}" \
         -m "Unfinished work in ${wt##*/}, saved automatically after the run stopped. No pull request was opened." \
@@ -771,7 +887,7 @@ if [ -n "$MERGE_CONFLICTS" ]; then
   [ -z "$left" ] || finish merge_conflicts "" "Conflict markers are left in:${left}"
   if git rev-parse -q --verify MERGE_HEAD > /dev/null; then
     clear_stale_index_lock
-    git add -A
+    stage_all || finish merge_conflicts "" "Concluding the merge failed"
     git -c core.hooksPath=/dev/null commit --quiet --no-edit --no-verify || finish merge_conflicts "" "Concluding the merge failed"
   fi
 fi
@@ -784,7 +900,7 @@ step push "Commit and push ${TASKPOD_WORK_BRANCH}"
 # 4. Anything to commit? The agent may have committed despite the instructions; keep that.
 #    A killed git command may have left index.lock behind.
 clear_stale_index_lock
-git add -A
+stage_all  # when it fails, on_err saves what was staged as partial work
 if git diff --cached --quiet && [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then
   finish no_changes "" "$SUMMARY"
 fi
@@ -798,12 +914,8 @@ if ! git diff --cached --quiet; then
 fi
 COMMIT="$(git rev-parse HEAD)"
 log "pushing ${TASKPOD_WORK_BRANCH} (${COMMIT})"
-if ! push_work push --quiet --no-verify origin "HEAD:refs/heads/${TASKPOD_WORK_BRANCH}"; then
-  # Partial work would go to the same branch the same way: no second push.
-  SAVE_ENABLED=""
-  finish push_failed "$COMMIT" "$(push_failed_summary)"
-fi
+publish_work "$REPO_DIR" "$COMMIT"  # finishes with push_failed when GitHub refuses the push
 SAVE_ENABLED=""
 
 # 6. Result.
-finish ok "$COMMIT" "$SUMMARY"
+finish ok "$PUSHED" "$SUMMARY"

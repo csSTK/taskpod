@@ -3,6 +3,17 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Finished work is not lost
+
+- **Retry state is in memory.** The pauses of a Git host outage are not stored: a restart tries at
+  once and starts the 30 minutes again, which needs no migration and harms nothing.
+- **A moved branch is merged, not rebased**, so the push stays a fast-forward. On a conflict no
+  second agent run resolves it; the work goes to a `-saved-` branch for a person to merge. Taskpod
+  does not track or delete these branches.
+- **Nested Git repositories.** One without commits made `git add -A` stage nothing. A repository
+  with a remote and commits counts as a clone of something else and is left out; any other one
+  is the agent's work and is added as files.
+
 ## Factories other than wavework
 
 The user wants other factories to work with Taskpod as seamlessly as wavework, installed as a

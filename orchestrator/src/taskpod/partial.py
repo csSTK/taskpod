@@ -10,7 +10,7 @@ earlier work.
 
 from __future__ import annotations
 
-from taskpod.db.models import Task, TaskStatus
+from taskpod.db.models import FailureReason, Task, TaskStatus
 
 # Statuses in which the task page shows the partial work: failed or cancelled ("Run again"), or
 # paused by the plan limit (the resume continues on it).
@@ -29,6 +29,11 @@ def has_partial_work(task: Task) -> bool:
 def can_continue(task: Task) -> bool:
     """A failed or cancelled task whose next run can continue on its partial work."""
     return task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED) and has_partial_work(task)
+
+
+def can_retry_pull_request(task: Task) -> bool:
+    """Finished, but its pull request could not be opened: only that is left to do."""
+    return can_continue(task) and task.failure_reason == FailureReason.PR_FAILED and bool(task.commit_sha)
 
 
 def accept_partial_branch(task: Task, reported: str | None) -> bool:

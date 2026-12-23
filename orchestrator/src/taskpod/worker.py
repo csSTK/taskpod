@@ -25,7 +25,7 @@ from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
                                 TaskStatus, User)
-from taskpod.git.base import GitHost, GitHostError, MergeRefused, PullRequestSpec, pr_number
+from taskpod.git.base import GitHost, GitHostError, GitHostUnavailable, MergeRefused, PullRequestSpec, pr_number
 from taskpod.k8s import jobs
 from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
 from taskpod.logs import audit
@@ -56,6 +56,8 @@ MERGE_ADVANCE_SECONDS = 30  # how often a requested merge reads its pull request
 PLAN_LIMIT_MARGIN = timedelta(seconds=60)
 # A reported reset further away than this is not trusted (the weekly limit resets within 7 days).
 PLAN_LIMIT_MAX_WAIT = timedelta(days=8)
+GIT_RETRY_SECONDS = 1800  # how long a task step waits for a Git host that is down
+GIT_RETRY_MAX_PAUSE = 300
 SWITCH_EVENT = "plan limit of Claude account"  # a run moved on to the user's next account
 
 STAGE_RUNNER = "runner"
@@ -157,6 +159,14 @@ def _restarts(job_name: str | None, base: str) -> int:
     return int(suffix) if job_name and job_name != suffix and suffix.isdigit() else 0
 
 
+@dataclass
+class GitRetry:
+    """A task step that waits for the Git host to work again."""
+    since: float
+    tries: int = 0
+    next_at: float = 0.0
+
+
 class Worker:
     def __init__(self, settings: Settings, sessions: async_sessionmaker[AsyncSession], cluster, git: GitHost):
         self.settings = settings
@@ -168,6 +178,7 @@ class Worker:
         self._last_housekeeping = 0.0
         self._last_merge_poll = 0.0
         self._last_merge_advance = 0.0
+        self._git_retries: dict[tuple[uuid.UUID, int], GitRetry] = {}  # by task and attempt; in memory: a restart tries at once
         self.notify_transport = None  # httpx transport for webhooks; tests replace it
 
     # Loop
@@ -217,6 +228,31 @@ class Worker:
         if time.monotonic() - self._last_housekeeping >= self.settings.housekeeping_interval_seconds:
             self._last_housekeeping = time.monotonic()
             await self.housekeeping()
+
+    # A Git host that is down for a moment must not fail a task (BUILD_SPEC 9, "Git host outage").
+
+    def _waits_for_git(self, task: Task) -> bool:
+        retry = self._git_retries.get((task.id, task.attempt))
+        return retry is not None and time.monotonic() < retry.next_at
+
+    async def _retry_git(self, s: AsyncSession, task: Task, exc: GitHostError) -> bool:
+        """Whether the task's current step is tried again later, instead of failing the task."""
+        if not isinstance(exc, GitHostUnavailable):
+            self._git_retries.pop((task.id, task.attempt), None)
+            return False
+        at = time.monotonic()
+        retry = self._git_retries.setdefault((task.id, task.attempt), GitRetry(since=at))
+        if at - retry.since >= GIT_RETRY_SECONDS:
+            del self._git_retries[(task.id, task.attempt)]
+            return False
+        if retry.tries == 0:
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"the Git host does not work right now, trying again for up to "
+                                 f"{GIT_RETRY_SECONDS // 60} minutes: {exc}", Redactor())
+        log.warning("Git host unavailable, trying again", extra={"task_id": str(task.id), "error": str(exc)})
+        retry.next_at = at + min(GIT_RETRY_MAX_PAUSE, 10 * 2 ** retry.tries)
+        retry.tries += 1
+        return True
 
     async def _guard(self, task_id: uuid.UUID, step) -> None:
         """One task's error must not stop the others."""
@@ -515,6 +551,8 @@ class Worker:
             await self._refresh_git_token(task)
 
     async def _create_job(self, s: AsyncSession, task: Task) -> None:
+        if self._waits_for_git(task):
+            return
         settings = self.settings
         if task.pipeline == "wavework" and not settings.image_for(task.repo, "wavework"):
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
@@ -545,8 +583,12 @@ class Worker:
         try:
             git_token = await self.git.sandbox_token(task.repo)
         except GitHostError as exc:
+            if await self._retry_git(s, task, exc):
+                return
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
             return
+
+        self._git_retries.pop((task.id, task.attempt), None)
 
         prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
         if task.merge_state == MergeState.FIXING:  # merges the base branch into the PR branch
@@ -857,7 +899,7 @@ class Worker:
     async def open_pull_request(self, task_id: uuid.UUID) -> None:
         async with self.sessions() as s, s.begin():
             task = await s.get(Task, task_id, with_for_update=True)
-            if task is None or task.status != TaskStatus.PUSHING:
+            if task is None or task.status != TaskStatus.PUSHING or self._waits_for_git(task):
                 return
             user = await s.get(User, task.user_id)
             if task.pr_url:
@@ -868,8 +910,13 @@ class Worker:
             try:
                 task.pr_url = await self.git.open_pull_request(spec)
             except GitHostError as exc:
+                if await self._retry_git(s, task, exc):
+                    return
+                # The finished work is on the branch: "Continue" only opens the pull request again.
+                task.continue_branch = task.work_branch
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.PR_FAILED, str(exc))
                 return
+            self._git_retries.pop((task.id, task.attempt), None)
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url}", Redactor())
             await self._finish(s, task, TaskStatus.DONE, None, None)
 
@@ -884,9 +931,12 @@ class Worker:
             await self.git.comment_on_pull_request(task.repo, number, revise.comment_body(task, user, heading),
                                                    revise.comment_marker(task))
         except GitHostError as exc:
+            if await self._retry_git(s, task, exc):
+                return
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.PR_FAILED,
                                f"The commits are on the pull request, but commenting failed: {exc}")
             return
+        self._git_retries.pop((task.id, task.attempt), None)
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"pull request {task.pr_url} updated", Redactor())
         await self._finish(s, task, TaskStatus.DONE, None, None)
 

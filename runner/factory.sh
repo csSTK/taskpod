@@ -6,7 +6,7 @@
 # directory $FACTORY_ROOT/<name>/factory.json in the image. Without a script, the runner works
 # through the manifest's steps (factory_default_run); a script defines `run_factory` and can use
 # the helpers below and the entrypoint's (step, log, run_claude, classify, finish,
-# fail_with_partial, run_setup, push_work).
+# fail_with_partial, run_setup, publish_work).
 #
 # Git modes:
 #   working-tree  (default) the factory works in the clone; its commits and what it leaves
@@ -214,7 +214,7 @@ factory_publish() {
   else
     step push "Commit and push ${TASKPOD_WORK_BRANCH}"
     clear_stale_index_lock
-    git add -A
+    stage_all || fail_with_partial error "Some of the files could not be added to Git (see the log)"
     if ! git diff --cached --quiet; then
       git -c core.hooksPath=/dev/null commit --quiet --no-verify -m "$TASKPOD_TITLE" -m "Task: $TASKPOD_TASK_ID"
     fi
@@ -229,10 +229,8 @@ factory_publish() {
     step push "Push ${TASKPOD_WORK_BRANCH}"
   fi
   log "pushing ${TASKPOD_WORK_BRANCH} (${head})"
-  if ! push_work -C "$gitdir" push --quiet --no-verify "$REMOTE_URL" "${head}:refs/heads/${TASKPOD_WORK_BRANCH}"; then
-    SAVE_ENABLED=""
-    finish push_failed "$head" "$(push_failed_summary)"
-  fi
+  publish_work "$gitdir" "$head"  # finishes with push_failed when GitHub refuses the push
+  head="$PUSHED"
   SAVE_ENABLED=""
   # A script may publish more after the code is safe (wavework pushes its beads here).
   if declare -F factory_after_push > /dev/null; then

@@ -45,11 +45,14 @@ message naming the check and the fix. Cluster checks only run against a live clu
 
 {{- if include "taskpod.live" . -}}
 {{- $ns := .Release.Namespace -}}
-{{- $app := lookup "v1" "Secret" $ns .Values.git.githubApp.privateKeySecretRef -}}
+{{- /* Without a key Secret the App is created on the admin page. A lookup with an empty name would return a list. */ -}}
+{{- with .Values.git.githubApp.privateKeySecretRef -}}
+{{- $app := lookup "v1" "Secret" $ns . -}}
 {{- if not $app -}}
-{{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q does not exist in namespace %q.\n  Fix: kubectl -n %s create secret generic %s --from-file=private-key=<app>.pem\n" .Values.git.githubApp.privateKeySecretRef $ns $ns .Values.git.githubApp.privateKeySecretRef) -}}
-{{- else if not (hasKey $app.data "private-key") -}}
-{{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q has no key \"private-key\".\n" .Values.git.githubApp.privateKeySecretRef) -}}
+{{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q does not exist in namespace %q.\n  Fix: kubectl -n %s create secret generic %s --from-file=private-key=<app>.pem\n" . $ns $ns .) -}}
+{{- else if not (hasKey (default dict $app.data) "private-key") -}}
+{{- fail (printf "\n\nPreflight check failed: GitHub App key\n  The Secret %q has no key \"private-key\".\n" .) -}}
+{{- end -}}
 {{- end -}}
 {{- with .Values.secrets.existingSecret -}}
 {{- $sec := lookup "v1" "Secret" $ns . -}}

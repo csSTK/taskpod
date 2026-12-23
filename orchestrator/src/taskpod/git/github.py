@@ -16,8 +16,8 @@ import httpx
 import jwt
 
 from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, CheckFailure, CheckStatus, Comparison,
-                              Feedback, GitHostError, Issue, LabelEvent, MergeRefused, PullRequestSpec, PullRequestState,
-                              PushRules, Release, valid_ref_name)
+                              Feedback, GitHostError, GitHostUnavailable, Issue, LabelEvent, MergeRefused,
+                              PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
 
 # Only feedback from people with write access to the repository reaches the agent: on a public
 # repository anyone can comment, and the run uses the submitter's Claude seat and push token.
@@ -62,6 +62,13 @@ def _ref(ref: str) -> str:
     return quote(ref, safe="/")
 
 
+def _rate_limited(resp: httpx.Response) -> bool:
+    """GitHub answers both of its rate limits with 429 or 403; a plain 403 is a missing permission."""
+    return resp.status_code == 429 or resp.status_code == 403 and (
+        resp.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in resp.headers
+        or "rate limit" in _message(resp).lower())
+
+
 class GitHubApp:
     def __init__(self, app_id: str, private_key: str, host: str = "github.com",
                  client: httpx.AsyncClient | None = None):
@@ -80,11 +87,14 @@ class GitHubApp:
 
     async def _request(self, method: str, url: str, token: str, **kwargs) -> httpx.Response:
         try:
-            return await self._client.request(
+            resp = await self._client.request(
                 method, url, headers={"Authorization": f"Bearer {token}"}, **kwargs
             )
         except httpx.HTTPError as exc:
-            raise GitHostError(f"{method} {url}: {type(exc).__name__}") from exc
+            raise GitHostUnavailable(f"{method} {url}: {type(exc).__name__}") from exc
+        if resp.status_code >= 500 or _rate_limited(resp):
+            raise GitHostUnavailable(f"{method} {url} (HTTP {resp.status_code}) {_message(resp)}".strip())
+        return resp
 
     async def aclose(self) -> None:
         await self._client.aclose()

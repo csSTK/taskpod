@@ -12,6 +12,10 @@ class GitHostError(Exception):
     pass
 
 
+class GitHostUnavailable(GitHostError):
+    """The Git host did not answer, failed (5xx) or limited the rate: the same call may work later."""
+
+
 class MergeRefused(GitHostError):
     """GitHub refused to merge: not mergeable (405) or the head moved (409)."""
 

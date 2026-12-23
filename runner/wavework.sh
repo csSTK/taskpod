@@ -395,9 +395,8 @@ answer instead of an option."
   #    done, a SIGTERM still saves the work as partial work (SAVE_ENABLED).
   step push "Push ${TASKPOD_WORK_BRANCH}"
   log "pushing ${TASKPOD_WORK_BRANCH} (${new_sha})"
-  if ! push_work -C "$origin" push --quiet "$REMOTE_URL" "${new_sha}:refs/heads/${TASKPOD_WORK_BRANCH}"; then
-    finish push_failed "$new_sha" "$(push_failed_summary)"
-  fi
+  publish_work "$origin" "$new_sha"  # finishes with push_failed when GitHub refuses the push
+  new_sha="$PUSHED"
   # shellcheck disable=SC2034  # read by save_partial in entrypoint.sh
   SAVE_ENABLED=""
   log "pushing beads"

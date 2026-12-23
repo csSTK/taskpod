@@ -170,6 +170,14 @@ async def rerun_task(session: AsyncSession, task: Task, *, keep_branch: bool = F
     await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}{how}", Redactor())
 
 
+async def retry_pull_request(session: AsyncSession, task: Task) -> None:
+    """Back to `pushing` after `pr_failed`: same attempt, the finished work is on the work branch."""
+    task.status = TaskStatus.PUSHING
+    for field in ("failure_reason", "failure_detail", "dismissed_at", "finished_at", "depends_pending"):
+        setattr(task, field, None)
+    await add_event(session, task.id, "orchestrator", "opening the pull request again", Redactor())
+
+
 async def resume_task(session: AsyncSession, task: Task, why: str, trigger: str = "plan_limit_resume") -> None:
     """Queue a task stopped by the plan limit or the time limit again, as its next attempt (BUILD_SPEC 9).
 

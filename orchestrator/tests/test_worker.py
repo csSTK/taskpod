@@ -13,8 +13,9 @@ import pytest
 from sqlalchemy import select
 
 from conftest import CLAUDE_TOKEN, make_settings
+from taskpod import service
 from taskpod.db import repo
-from taskpod.db.models import Task, TaskEvent
+from taskpod.db.models import Task, TaskEvent, User
 from taskpod.git.base import PullRequestSpec
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED
 from taskpod.questions import encode_answers, parse_questions
@@ -308,6 +309,73 @@ async def test_pr_failure(sessions, user, cluster, git):
     await worker.tick()
     task = await load(sessions, task_id)
     assert (task.status, task.failure_reason) == ("failed", "pr_failed")
+
+
+async def test_git_host_outage_does_not_fail_a_finished_task(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    git.down = True
+    await worker.tick()  # no Git token: the task waits in `starting`
+    assert (await load(sessions, task_id)).status == "starting" and cluster.jobs == {}
+    git.down = False
+    await worker.tick()
+    assert cluster.jobs == {}  # still pausing
+    worker._git_retries.clear()
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, ok_message())
+    git.down = True
+    await worker.tick()
+    await worker.tick()
+    assert (await load(sessions, task_id)).status == "pushing"
+    (retry,) = worker._git_retries.values()
+    assert retry.tries == 1 and retry.next_at > retry.since
+    git.down = False
+    retry.next_at = 0
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.attempt) == ("done", 1) and task.pr_url and worker._git_retries == {}
+
+
+async def test_pr_failure_is_retried_without_a_new_run(sessions, user, cluster, git, monkeypatch):
+    settings = make_settings()
+    worker = Worker(settings, sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    before = await load(sessions, task_id)
+    cluster.start_pod(before.job_name)
+    cluster.terminate(before.job_name, ok_message())
+    git.down = True
+    monkeypatch.setattr("taskpod.worker.GIT_RETRY_SECONDS", 0)
+    await worker.tick()
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "pr_failed") and "HTTP 502" in task.failure_detail
+    git.down = False
+    async with sessions() as s, s.begin():
+        await service.rerun_task(s, settings, await s.get(User, user.id), str(task_id))
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.attempt, task.work_branch) == ("done", 1, before.work_branch)
+    assert task.pr_url and task.failure_reason is None and cluster.jobs == {}
+
+
+async def test_fresh_rerun_after_pr_failure_starts_over(sessions, user, cluster, git):
+    git.fail_pr = True
+    settings = make_settings()
+    worker = Worker(settings, sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, ok_message())
+    await worker.tick()
+    await worker.tick()
+    async with sessions() as s, s.begin():
+        await service.rerun_task(s, settings, await s.get(User, user.id), str(task_id), fresh=True)
+    task = await load(sessions, task_id)
+    assert (task.status, task.attempt, task.continue_branch) == ("queued", 2, None)
 
 
 async def test_needs_input_reads_questions_and_frees_the_slot(sessions, user, cluster, git):
