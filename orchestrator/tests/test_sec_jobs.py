@@ -255,6 +255,8 @@ def test_preflight_probe_has_proxy_alias_pull_secrets_and_resolved_direct_url():
                         proxy_url=PROXY, runner_image="runner:1", runtime_class="auto",
                         image_pull_secrets=["regcred"])
     pod = preflight.probe_job(env, "p")["spec"]["template"]["spec"]
+    res = pod["containers"][0]["resources"]
+    assert res["requests"] == res["limits"]  # unequal: the kubelet may stop a gVisor pod at once
     assert pod["hostAliases"][0]["ip"] == "10.43.12.34"
     assert pod["imagePullSecrets"] == [{"name": "regcred"}]
     envs = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
