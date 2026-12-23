@@ -210,7 +210,9 @@ async def test_admins_cannot_disable_themselves_or_each_other_at_once(web):
     assert (await a.post(f"/admin/users/{ids['root']}/disable", headers=csrf(a))).status_code == 409
     rs = await asyncio.gather(a.post(f"/admin/users/{ids['boss']}/disable", headers=csrf(a)),
                               b.post(f"/admin/users/{ids['root']}/disable", headers=csrf(b)))
-    assert [r.status_code for r in rs].count(303) == 1, [r.status_code for r in rs]
+    # The other one is refused, or logged out already when the first was quicker.
+    outcomes = [r.headers.get("location") or r.status_code for r in rs]
+    assert sorted(outcomes, key=str) in (["/admin", "/login"], ["/admin", 403]), outcomes
     left = [n for n in ids if (await get_user(app, n)).disabled_at is None]
     assert len(left) == 1
 
