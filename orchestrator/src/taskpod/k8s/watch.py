@@ -88,9 +88,11 @@ def pod_state_from(obj, container: str) -> PodState:
 
 
 def parse_log(raw: str) -> list[LogLine]:
-    """Parse `kubectl logs --timestamps` style output: `<RFC3339Nano> <text>` per line."""
+    """Parse `kubectl logs --timestamps` style output: `<RFC3339Nano> <text>` per line. Only a newline
+    ends a line: the text may hold U+2028, a carriage return or other characters that splitlines() splits at."""
     lines = []
-    for row in raw.splitlines():
+    for row in raw.split("\n"):
+        row = row.removesuffix("\r")
         stamp, _, text = row.partition(" ")
         try:
             at = _parse_rfc3339(stamp)

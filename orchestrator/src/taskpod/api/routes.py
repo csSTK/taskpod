@@ -610,7 +610,8 @@ async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
 
 @router.get("/api/tasks/{task_id}/events")
 async def task_events(request: Request, task_id: str, after: int = 0):
-    """Server-sent events: `line` per log line, `status` on each status change, `end` when done."""
+    """Server-sent events: `line` per log line, `status` on each status change (the first one after
+    all lines stored so far), `end` when done."""
     async with _db(request) as s:
         user = await _user(request, s)
         task = await service.get_task(s, user, task_id)
@@ -623,6 +624,9 @@ async def task_events(request: Request, task_id: str, after: int = 0):
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
+EVENT_PAGE = 500  # log lines read at a time
+
+
 async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
     last_status = None
     idle = 0
@@ -630,7 +634,7 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
         async with _db(request) as s:
             rows = (await s.execute(
                 select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.id > last_id)
-                .order_by(TaskEvent.id).limit(500))).scalars().all()
+                .order_by(TaskEvent.id).limit(EVENT_PAGE))).scalars().all()
             task = await s.get(Task, task_id)
             waves = None
             if task.pipeline == "wavework" and (task.status != last_status
@@ -642,6 +646,8 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
             yield f"id: {e.id}\nevent: line\ndata: {data}\n\n"
         if waves is not None:  # after the lines, so the page knows the log rows it links to
             yield f"event: waves\ndata: {json.dumps({'html': waves})}\n\n"
+        if len(rows) == EVENT_PAGE:
+            continue  # more lines are stored: send them before the status
         if task.status != last_status:
             last_status = task.status
             yield f"event: status\ndata: {json.dumps(service.task_json(task, with_prompt=False))}\n\n"
