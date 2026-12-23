@@ -505,14 +505,24 @@ async def repo_branches(request: Request, owner: str, name: str):
 
 
 @router.get("/api/tasks")
-async def list_tasks(request: Request, all: int = 0):
+async def list_tasks(request: Request, all: int = 0, status: str | None = None, id_prefix: str | None = None,
+                     limit: int | None = None, offset: int = 0):
+    """Newest first. With `limit` (at most 200) or `offset`: that page, and the `total`. Without: the newest 200 and
+    every older task that is not over yet. `status` and `id_prefix` choose among all tasks."""
+    if status is not None and status not in TaskStatus.ALL:
+        raise ServiceError(422, "invalid_request", f"There is no task status `{status[:50]}`.")
     async with _db(request) as s:
         user = await _user(request, s)
-        tasks = await service.visible_tasks(s, user, all_users=bool(all))
+        chosen = {"all_users": bool(all), "status": status, "id_prefix": id_prefix}
+        paged = limit is not None or offset > 0
+        size = service.LIST_LIMIT if limit is None else min(max(limit, 1), service.LIST_LIMIT)
+        tasks = await service.visible_tasks(s, user, limit=size, offset=min(max(offset, 0), 2**31),
+                                            keep_unsettled=not paged, **chosen)
+        total = {"total": await service.count_visible_tasks(s, user, **chosen)} if paged else {}
         figures = await usage.list_figures(s, [t.id for t in tasks])
         # The list carries the totals only (null before a run); GET /api/tasks/{id} has every attempt.
         return {"tasks": [service.task_json(t, with_prompt=False, usage_data={"totals": figures.get(t.id)})
-                          for t in tasks]}
+                          for t in tasks], **total}
 
 
 @router.get("/api/tasks/{task_id}")

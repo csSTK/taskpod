@@ -60,8 +60,9 @@ async def create_task(
     ticket_key: str | None = None,
     base_branch: str = "main",
     hold: bool = False,
+    task_id: uuid.UUID | None = None,
 ) -> Task:
-    task_id = uuid.uuid4()
+    task_id = task_id or uuid.uuid4()
     task = Task(
         id=task_id,
         user_id=user.id,

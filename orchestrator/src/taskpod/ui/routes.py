@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -24,8 +25,9 @@ from taskpod import service, vault
 from taskpod.api.routes import IdPath, SlotPath, screenshot_response, target_args
 from taskpod.auth import local, mfa, sessions
 from taskpod.db import repo
-from taskpod.db.models import IntakeRecord, MergeState, ScopeStatus, TaskStatus, User
+from taskpod.db.models import IntakeRecord, MergeState, ScopeSession, ScopeStatus, Task, TaskStatus, User
 from taskpod.git import app_setup
+from taskpod.git.base import pr_number
 from taskpod.logs import audit
 from taskpod.notice import USAGE_NOTICE
 from taskpod.questions import answers_from_form, parse_questions
@@ -47,6 +49,7 @@ templates.env.filters["resume_time"] = _resume_time
 templates.env.filters["duration"] = usage.format_duration
 templates.env.filters["tokens"] = usage.format_tokens
 templates.env.filters["cost"] = usage.format_cost
+templates.env.globals["form_key"] = lambda: str(uuid.uuid4())  # one submit of a form, see service.once
 templates.env.globals["TRIGGERS"] = usage.TRIGGERS
 templates.env.globals["limits"] = attachments  # screenshot limits for _shots_input.html
 templates.env.globals["END_REASONS"] = usage.END_REASONS
@@ -244,13 +247,18 @@ def pipeline_steps(settings, pipeline: str) -> list[tuple[str, str]]:
     return [("clone", "Clone repository"), *factory.steps, ("push", push), ("pr", "Open pull request")]
 
 
-def _filtered(tasks, key: str):
-    statuses = dict((k, st) for k, _, st in FILTERS).get(key)
-    as_shown = [(t, service.display_status(t)) for t in tasks]
-    filters = [{"key": k, "label": label, "count": sum(st is None or d in st for _, d in as_shown)}
-               for k, label, st in FILTERS]
-    shown = [t for t, d in as_shown if statuses is None or d in statuses]
-    return shown, filters
+TASKS_PER_PAGE = 100  # below sessions.FORM_MAX_FIELDS: all of a page's tasks can be dismissed at once
+
+
+def _page_of(value: str | None, total: int, size: int) -> dict:
+    """The page a query parameter asks for, kept within the pages there are."""
+    pages = max(1, -(-total // size))
+    try:
+        page = min(max(1, int(value or 1)), pages)
+    except ValueError:
+        page = 1
+    first = (page - 1) * size
+    return {"page": page, "pages": pages, "total": total, "first": first + 1, "last": min(first + size, total)}
 
 
 @router.get("/")
@@ -260,14 +268,15 @@ async def inbox_page(request: Request, status: str | None = None):
         return back(f"/tasks?status={quote(status, safe='')}")
     async with _db(request) as s:
         user = await page_user(request, s)
-        tasks = await service.visible_tasks(s, user)
-        lanes = inbox.build(tasks, repo.now())
+        at = repo.now()
+        lanes = inbox.build(await inbox.load(s, user, at), at)
+        task_count = await service.count_visible_tasks(s, user)
         await s.commit()  # gives the connection back while GitHub may be asked
         repos = await request.app.state.repos.available()
         return render(request, "inbox.html", user, lanes=lanes, headline=inbox.headline(lanes),
                       explain=inbox.explain,
-                      retention_days=request.app.state.settings.branch_retention_days, task_count=len(tasks),
-                      getting_started=_getting_started(request, user, repos, len(tasks)))
+                      retention_days=request.app.state.settings.branch_retention_days, task_count=task_count,
+                      getting_started=_getting_started(request, user, repos, task_count))
 
 
 @router.get("/tasks")
@@ -275,8 +284,15 @@ async def tasks_page(request: Request, status: str = "all"):
     """Every task of the person, with status filters."""
     async with _db(request) as s:
         user = await page_user(request, s)
-        tasks, filters = _filtered(await service.visible_tasks(s, user), status)
-        return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=status,
+        by_status = await service.count_by_shown_status(s, user)
+        filters = [{"key": k, "label": label, "count": sum(n for st, n in by_status.items() if of is None or st in of)}
+                   for k, label, of in FILTERS]
+        current = next((f for f in filters if f["key"] == status), filters[0])
+        pager = _page_of(request.query_params.get("page"), current["count"], TASKS_PER_PAGE)
+        tasks = await service.visible_tasks(s, user, shown=dict((k, of) for k, _, of in FILTERS)[current["key"]],
+                                            limit=TASKS_PER_PAGE, offset=pager["first"] - 1)
+        return render(request, "tasks.html", user, tasks=tasks, filters=filters, current_filter=current["key"],
+                      pager=pager,
                       task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                       pickable={t.id for t in tasks if status == "failed" and service.can_dismiss(t)})
 
@@ -330,17 +346,22 @@ async def tasks_submit(request: Request):
                                                       _base_branch(form))
             async with s.begin():
                 user = await page_user(request, s)
+                made = await service.once(s, user, str(form.get("form_key", "")))
+                if made and (sent := await s.get(Task, made)):
+                    if await _sent_before(s, sent, form):
+                        return back(f"/tasks/{sent.id}")
+                    made = None  # the same page, sent again with another task
                 if also:
                     tasks = await service.create_batch(
                         s, request.app.state.settings, user, targets=targets,
                         title=_title(form), prompt=str(form.get("prompt", "")),
-                        ticket_key=str(form.get("ticket_key", "")), hold="hold" in form)
+                        ticket_key=str(form.get("ticket_key", "")), hold="hold" in form, task_id=made)
                     return back(f"/tasks/{tasks[0].id}")
                 task = await service.create_task(
                     s, request.app.state.settings, user, repo_name=repo_name,
                     title=_title(form), prompt=str(form.get("prompt", "")),
                     ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
-                    hold="hold" in form, **_start_after(form))
+                    hold="hold" in form, task_id=made, **_start_after(form))
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -349,6 +370,15 @@ async def tasks_submit(request: Request):
                 return await _render_new_task(request, s2, await page_user(request, s2), form=_form_after_error(form),
                                               error=exc.message, suggestion=exc.details.get("suggestion"),
                                               status=exc.status)
+
+
+async def _sent_before(s, task: Task, form) -> bool:
+    """`task` is what this form asks for: a second click, not a page that was changed and sent again."""
+    # In lower case: the task has the name as GitHub writes it.
+    repos = {str(r).strip().lower() for r in [form.get("repo", ""), *form.getlist("also_repos")]}
+    made_for = {t.repo.lower() for t in await service.batch_of(s, task)} or {task.repo.lower()}
+    return (task.title == _title(form).strip()[:300] and task.prompt == str(form.get("prompt", "")).strip()
+            and made_for == repos)
 
 
 # Dashboard (BUILD_SPEC 15, "Dashboard")
@@ -399,10 +429,9 @@ async def template_save(request: Request):
         except ServiceError as exc:
             if exc.code == "csrf":
                 raise
-            async with _db(request) as s2:
-                user = await page_user(request, s2)
-                return render(request, "templates.html", user, templates=await service.list_templates(s2, user),
-                              error=exc.message, status=exc.status)
+            async with _db(request) as s2:  # the task form it was sent from, with everything typed there
+                return await _render_new_task(request, s2, await page_user(request, s2), form=_form_after_error(form),
+                                              template_error=exc.message, status=exc.status)
     return back("/templates?saved=1")
 
 
@@ -432,7 +461,13 @@ def _base_branch(form) -> str:
 def _form_after_error(form) -> dict:
     data = dict(form)
     data["base_branch"] = _base_branch(form)
+    data["also_repos"] = [str(r) for r in form.getlist("also_repos")]
     return data
+
+
+def _no_form_for(exc: ServiceError) -> bool:
+    """Errors that no form can be shown again for: the session, the notice, not this user's page."""
+    return exc.code in ("csrf", "notice_not_accepted", "not_found", "not_submitter")
 
 
 def _start_after(form) -> dict:
@@ -443,52 +478,57 @@ def _start_after(form) -> dict:
 
 @router.get("/tasks/{task_id}")
 async def task_page(request: Request, task_id: str):
-    return await _render_task(request, task_id)
-
-
-async def _render_task(request: Request, task_id: str, *, status: int = 200, **extra) -> HTMLResponse:
-    """The task page; `extra`: `merge_error` and `merge_head` when the PR's head is not the commit
-    the admin asked to merge."""
     async with _db(request) as s:
-        user = await page_user(request, s)
-        task = await service.get_task(s, user, task_id)
-        questions = None
-        if task.status == TaskStatus.NEEDS_INPUT:
-            questions = parse_questions(task.questions)
-        dependents = await service.dependents_of(s, task)
-        overlaps = []
-        if task.user_id == user.id and task.status in (TaskStatus.WAITING, TaskStatus.QUEUED) \
-                and not task.depends_pending:
-            waiting_for_this = {t.id for t in dependents}
-            overlaps = [t for t in await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
-                        if t.id not in waiting_for_this]
-        shots, scope_id = [], None
-        if task.user_id == user.id:  # screenshots, like chats, are only the submitter's
-            scope_id, shots = await service.task_screenshots(s, task)
-        return render(request, "task.html", user, status=status, task=task, questions=questions, **extra,
-                      screenshots=shots, scope_id=scope_id,
-                      dependency=await service.dependency_of(s, task), dependents=dependents, overlaps=overlaps,
-                      batch=await service.batch_of(s, task),
-                      start_when=service.START_WHEN,
-                      cancellable=task.status in service.CANCELLABLE,
-                      dismissable=service.can_dismiss(task),
-                      retention_days=request.app.state.settings.branch_retention_days,
-                      startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
-                      rerunnable=task.user_id == user.id and service.can_rerun(task),
-                      revisable=task.user_id == user.id and service.can_revise(task)
-                      and task.merge_state not in MergeState.OPEN and not task.pr_merged,
-                      mergeable=user.is_admin and service.can_merge(task),
-                      merge_open=task.merge_state in MergeState.OPEN,
-                      merge_withdrawable=user.is_admin and task.merge_state in MergeState.POLLED,
-                      revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
-                      pr_retry=partial.can_retry_pull_request(task),
-                      partial_work=partial.links(task, request.app.state.settings.git_host),
-                      usage=await usage.task_usage(s, task, repo.now()),
-                      steps=[{"id": i, "title": t} for i, t in pipeline_steps(
-                          request.app.state.settings,
-                          "merge" if task.merge_state == MergeState.FIXING else task.pipeline)],
-                      waves=await wavework.load(s, task),
-                      live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT)
+        return await _render_task(request, s, await page_user(request, s), task_id)
+
+
+async def _render_task(request: Request, s, user: User, task_id: str, *, status: int = 200, **extra) -> HTMLResponse:
+    """The task page; `extra`: a refused form's `form_error` and what was typed (`revise_text`, `answers`),
+    or `merge_error` and `merge_head` when the PR's head is not the commit the admin asked to merge."""
+    task = await service.get_task(s, user, task_id)
+    questions = None
+    if task.status == TaskStatus.NEEDS_INPUT:
+        questions = parse_questions(task.questions)
+    dependents = await service.dependents_of(s, task)
+    overlaps = []
+    if task.user_id == user.id and task.status in (TaskStatus.WAITING, TaskStatus.QUEUED) \
+            and not task.depends_pending:
+        waiting_for_this = {t.id for t in dependents}
+        overlaps = [t for t in await service.overlapping_tasks(s, user, task.repo, task.base_branch, exclude=task.id)
+                    if t.id not in waiting_for_this]
+    shots, scope_id = [], None
+    if task.user_id == user.id:  # screenshots, like chats, are only the submitter's
+        scope_id, shots = await service.task_screenshots(s, task)
+    figures = await usage.task_usage(s, task, repo.now())
+    pr_closed = task.pr_state == "closed" and not task.pr_merged and pr_number(task.pr_url) is not None \
+        and task.status in TaskStatus.TERMINAL
+    return render(request, "task.html", user, status=status, task=task, questions=questions,
+                  screenshots=shots, scope_id=scope_id,
+                  dependency=await service.dependency_of(s, task), dependents=dependents, overlaps=overlaps,
+                  batch=await service.batch_of(s, task),
+                  start_when=service.START_WHEN,
+                  cancellable=task.status in service.CANCELLABLE,
+                  dismissable=service.can_dismiss(task),
+                  retention_days=request.app.state.settings.branch_retention_days,
+                  startable=task.user_id == user.id and task.status == TaskStatus.WAITING,
+                  rerunnable=task.user_id == user.id and service.can_rerun(task),
+                  pr_closed=pr_closed,
+                  revisable=task.user_id == user.id and service.can_revise(task)
+                  and task.merge_state not in MergeState.OPEN and not task.pr_merged and not pr_closed,
+                  mergeable=user.is_admin and service.can_merge(task) and not pr_closed,
+                  merge_open=task.merge_state in MergeState.OPEN,
+                  merge_withdrawable=user.is_admin and task.merge_state in MergeState.POLLED,
+                  revision=await repo.latest_event(s, task.id, revise.STAGE) if task.continue_branch else None,
+                  pr_retry=partial.can_retry_pull_request(task),
+                  partial_work=partial.links(task, request.app.state.settings.git_host),
+                  usage=figures,
+                  ended={a["attempt"]: {"reason": a["end_reason"], "at": a["ended_at"]}
+                         for a in figures["attempts"] if a["ended_at"]},
+                  steps=[{"id": i, "title": t} for i, t in pipeline_steps(
+                      request.app.state.settings,
+                      "merge" if task.merge_state == MergeState.FIXING else task.pipeline)],
+                  waves=await wavework.load(s, task),
+                  live=task.status not in TaskStatus.TERMINAL and task.status != TaskStatus.NEEDS_INPUT, **extra)
 
 
 @router.get("/tasks/{task_id}/log.txt")
@@ -568,10 +608,27 @@ async def task_rerun(request: Request, task_id: str):
 @router.post("/tasks/{task_id}/revise")
 async def task_revise(request: Request, task_id: str):
     form = await _form(request)
+    text = str(form.get("instructions", ""))
     async with _db(request) as s:
         user = await page_user(request, s)
-    await service.request_revision(request.app.state.sessions, request.app.state.settings, request.app.state.git,
-                                   user, task_id, str(form.get("instructions", "")))
+    try:
+        await service.request_revision(request.app.state.sessions, request.app.state.settings, request.app.state.git,
+                                       user, task_id, text)
+    except ServiceError as exc:
+        if _no_form_for(exc):
+            raise
+        async with _db(request) as s:
+            return await _render_task(request, s, await page_user(request, s), task_id, status=exc.status,
+                                      form_error=exc.message, revise_text=text)
+    return back(f"/tasks/{task_id}")
+
+
+@router.post("/tasks/{task_id}/check-pr")
+async def task_check_pr(request: Request, task_id: str):
+    """Look again at a pull request that was closed: it may have been reopened."""
+    async with _db(request) as s:
+        user = await page_user(request, s)
+    await service.check_reopened(request.app.state.sessions, request.app.state.git, user, task_id)
     return back(f"/tasks/{task_id}")
 
 
@@ -588,8 +645,9 @@ async def task_merge(request: Request, task_id: str):
     except ServiceError as exc:
         if exc.code != "head_moved":
             raise
-        return await _render_task(request, task_id, status=exc.status, merge_error=exc.message,
-                                  merge_head=exc.details["head_sha"])
+        async with _db(request) as s:
+            return await _render_task(request, s, await page_user(request, s), task_id, status=exc.status,
+                                      merge_error=exc.message, merge_head=exc.details["head_sha"])
     return back(f"/tasks/{task_id}")
 
 
@@ -604,14 +662,22 @@ async def task_merge_stop(request: Request, task_id: str):
 @router.post("/tasks/{task_id}/answer")
 async def task_answer(request: Request, task_id: str):
     form = await _form(request)
-    async with _db(request) as s, s.begin():
-        user = await page_user(request, s)
-        if "answers" in form:  # one free-text box (older pages)
-            answers = str(form.get("answers", ""))
-        else:
-            task = await service.get_task(s, user, task_id)
-            answers = answers_from_form(parse_questions(task.questions), form)
-        await service.answer_task(s, user, task_id, answers)
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                if "answers" in form:  # one free-text box (older pages)
+                    answers = str(form.get("answers", ""))
+                else:
+                    task = await service.get_task(s, user, task_id)
+                    answers = answers_from_form(parse_questions(task.questions), form)
+                await service.answer_task(s, user, task_id, answers)
+        except ServiceError as exc:
+            if _no_form_for(exc):
+                raise
+            async with _db(request) as s2:
+                return await _render_task(request, s2, await page_user(request, s2), task_id, status=exc.status,
+                                          form_error=exc.message, answers=dict(form))
     return back(f"/tasks/{task_id}")
 
 
@@ -647,10 +713,16 @@ async def scope_create(request: Request):
                                                    _base_branch(form))
             async with s.begin():
                 user = await page_user(request, s)
+                made = await service.once(s, user, str(form.get("form_key", "")))
+                if made and (sent := await s.get(ScopeSession, made)):
+                    first = (await service.scope_messages(s, sent))[0]
+                    if sent.repo.lower() == str(form.get("repo", "")).strip().lower() and first.text == str(form.get("message", "")).strip():
+                        return back(f"/scope/{sent.id}")  # a second click
+                    made = None
                 sc = await service.create_scope(s, request.app.state.settings, user,
                                                 repo_name=repo_name, message=str(form.get("message", "")),
                                                 base_branch=_base_branch(form),
-                                                screenshots=await _form_screenshots(form))
+                                                screenshots=await _form_screenshots(form), scope_id=made)
             return back(f"/scope/{sc.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -699,10 +771,14 @@ async def scope_message(request: Request, scope_id: str):
                 await service.add_scope_message(s, request.app.state.settings, user, scope_id,
                                                 str(form.get("message", "")), await _form_screenshots(form))
         except ServiceError as exc:
-            if exc.code != "invalid_screenshot":
+            if _no_form_for(exc):
                 raise
             async with _db(request) as s2:  # keep what the user wrote
                 user = await page_user(request, s2)
+                if exc.code == "scope_busy":
+                    said = await service.scope_messages(s2, await service.get_scope(s2, user, scope_id))
+                    if said and said[-1].role == "user" and said[-1].text == str(form.get("message", "")).strip():
+                        return back(f"/scope/{scope_id}")  # a second click
                 return await _render_scope(request, s2, user, scope_id, status=exc.status,
                                            message_error=exc.message, message_text=str(form.get("message", "")))
     return back(f"/scope/{scope_id}")
@@ -743,10 +819,12 @@ async def scope_task(request: Request, scope_id: str):
                     **_start_after(form))
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
-            if exc.status not in (409, 422) or exc.code == "scope_used":
+            if _no_form_for(exc):
                 raise
             async with _db(request) as s2:
                 user = await page_user(request, s2)
+                if exc.code == "scope_used":  # a second click: the task is there
+                    return back(f"/tasks/{(await service.get_scope(s2, user, scope_id)).task_id}")
                 return await _render_scope(request, s2, user, scope_id, status=exc.status, task_error=exc.message,
                                            suggestion=exc.details.get("suggestion"), task_form=dict(form))
 
@@ -1120,16 +1198,10 @@ ADMIN_TASKS_PER_PAGE = 10
 
 async def _render_admin(request: Request, s, user: User, *, refresh: bool = False, status: int = 200,
                         **extra) -> HTMLResponse:
-    total = await service.count_visible_tasks(s, user, all_users=True)
-    pages = max(1, -(-total // ADMIN_TASKS_PER_PAGE))
-    try:
-        page = min(max(1, int(request.query_params.get("tasks_page", "1"))), pages)
-    except ValueError:
-        page = 1
+    task_pages = _page_of(request.query_params.get("tasks_page"),
+                          await service.count_visible_tasks(s, user, all_users=True), ADMIN_TASKS_PER_PAGE)
     tasks = await service.visible_tasks(s, user, all_users=True, limit=ADMIN_TASKS_PER_PAGE,
-                                        offset=(page - 1) * ADMIN_TASKS_PER_PAGE)
-    task_pages = {"page": page, "pages": pages, "total": total, "first": (page - 1) * ADMIN_TASKS_PER_PAGE + 1,
-                  "last": (page - 1) * ADMIN_TASKS_PER_PAGE + len(tasks)}
+                                        offset=task_pages["first"] - 1)
     await s.commit()  # gives the connection back while the cluster and GitHub are asked
     report = await request.app.state.preflight_report()
     repositories = await request.app.state.repos.overview(report, refresh=refresh)

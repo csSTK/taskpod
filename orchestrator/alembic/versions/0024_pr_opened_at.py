@@ -3,14 +3,14 @@
 Existing tasks take the end of the run that most likely opened it: the first that finished, else the
 first that stopped with a draft or added nothing to earlier work, else the task's own end.
 
-Revision ID: 0026
+Revision ID: 0024
 Revises: 0023
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0026"
+revision = "0024"
 down_revision = "0023"
 branch_labels = None
 depends_on = None

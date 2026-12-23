@@ -1371,3 +1371,12 @@ after the result-mapping change: 8 passed in 10 min 5 s.
 - **Unreadable logs hold a result back for at most 5 minutes.** Losing the last log lines is better than losing the slot or the result.
 - **Log times are not clamped.** Lines end at line feeds only, so the time is always the kubelet's; changing it would break the check for lines already stored.
 - **Stored answers of an unexpected shape are plain text**, not an error: older clients may send any string.
+
+## Web pages: lists, forms and pull requests (2026-12-23)
+
+- **Open tasks are never cut off.** `GET /api/tasks` without paging keeps its shape and returns the newest 200 tasks plus every older one that is not over (unfinished, open pull request, failed with saved work). `total` appears only with `limit` or `offset`. The SQL condition (`service.unsettled_sql`) mirrors `inbox.lane`; a test compares the two.
+- **One submit, one task, without a table.** A form's one-time `form_key` and the user id give the new task's id (UUIDv5), under an advisory lock. A second submit finds the task and leads to it. If title, text or repositories differ, it was a page reopened with Back, and a new task is made.
+- **No `blob:` in the CSP.** The page decodes screenshots with `createImageBitmap` and previews them from `data:` URLs.
+- **Closed pull requests** are not watched, so the task page has *Check again* for one that was reopened, instead of offering actions that GitHub's state refuses.
+- **Unsent text** is kept in `sessionStorage` (this tab, this user) only while a form is sent, and filled in again after a login.
+- **Browser tests** run only with `TASKPOD_PLAYWRIGHT` set, so the test setup needs no browser.

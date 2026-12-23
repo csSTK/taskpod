@@ -219,7 +219,8 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
 4. The home page, **Inbox**, sorts your tasks by what you have to do: **Needs you** (questions to
    answer, tasks saved for later, and tasks that failed in the last 7 days, each with why in plain
    words and the button that fixes it, or **Dismiss** to drop it), **Working**, **Ready to review** (open pull requests) and
-   **Done this week**. **All tasks** lists every task with filters; under *Failed* you can pick
+   **Done this week**. A task that needs you, runs, or has an open pull request stays there however old
+   it is. **All tasks** lists every task with filters, 100 per page; under *Failed* you can pick
    several and dismiss them together.
 5. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
    was produced by an automated Claude Code session and needs human review.

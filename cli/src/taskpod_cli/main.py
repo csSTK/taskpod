@@ -157,13 +157,30 @@ class Client:
             return ref
         if len(ref) < 4:
             raise CliError("Give at least the first 4 characters of the task id.", EXIT_USAGE)
-        matches = [t["id"] for t in self.request("GET", "/api/tasks", params={"all": 1})["tasks"]
+        # The server looks among all tasks; one from before `id_prefix` sends its newest ones.
+        found = self.request("GET", "/api/tasks", params={"all": 1, "id_prefix": ref})["tasks"]
+        matches = [t["id"] for t in found
                    if t["id"].replace("-", "").startswith(ref.replace("-", ""))]
         if not matches:
             raise CliError(f"No task {ref}.")
         if len(matches) > 1:
             raise CliError(f"{ref} matches {len(matches)} tasks; give more of the id.")
         return matches[0]
+
+    def tasks(self, *, everyone: bool, status: str | None, count: int) -> list[dict]:
+        """The newest `count` tasks, read page by page."""
+        params = {"all": 1} if everyone else {}
+        if status:
+            params["status"] = status
+        tasks: list[dict] = []
+        while len(tasks) < count:
+            page = self.request("GET", "/api/tasks",
+                                params={**params, "limit": min(count - len(tasks), 200), "offset": len(tasks)})
+            tasks += page["tasks"]
+            # No `total`: a server without pages, which sent all it has to say.
+            if not page["tasks"] or len(tasks) >= page.get("total", 0):
+                break
+        return [t for t in tasks if not status or t["status"] == status][:count]
 
     def events(self, task_id: str, *, reconnect: bool = False):
         """(event, data) pairs of the task's live log until it ends. With `reconnect`, a dropped
@@ -327,10 +344,7 @@ def _wait(c: Client, task_id: str, out, *, quiet=False, interval=5.0) -> int:
 
 
 def cmd_list(c: Client, args, out):
-    tasks = c.request("GET", "/api/tasks", params={"all": 1} if args.all else {})["tasks"]
-    if args.status:
-        tasks = [t for t in tasks if t["status"] == args.status]
-    tasks = tasks[:args.limit]
+    tasks = c.tasks(everyone=args.all, status=args.status, count=max(args.limit, 0))
     if args.json:
         print(json.dumps(tasks, indent=2), file=out)
         return 0

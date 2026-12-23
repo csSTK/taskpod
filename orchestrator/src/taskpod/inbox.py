@@ -5,8 +5,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from taskpod import partial
-from taskpod.db.models import FailureReason, Task, TaskStatus
+from sqlalchemy import func, or_, select
+
+from taskpod import partial, service
+from taskpod.db.models import FailureReason, Task, TaskStatus, User
 
 # How long finished, failed and cancelled tasks stay in the inbox. Older ones are under All tasks. A
 # failed task with saved work stays until its submitter goes on with it or dismisses it.
@@ -21,7 +23,8 @@ LANES = (
 )
 
 # Why a task did not finish, in plain words, and what fixes it: `rerun` runs it again (on its saved
-# work, if any), `token` saves a new Claude token, `open` opens the task page to read more.
+# work, if any), `token` saves a new Claude token, `open` opens the task page to read more. A task
+# with a pull request cannot run again: there `rerun` becomes `revise`.
 FAILURES = {
     FailureReason.NO_TOKEN: ("You had no Claude token saved when it started.", "token"),
     FailureReason.TOKEN_REJECTED: ("Claude rejected your saved token. It may have expired.", "token"),
@@ -45,6 +48,8 @@ UNKNOWN_FAILURE = ("Something went wrong inside Taskpod.", "rerun")
 def explain(task: Task) -> dict:
     """What went wrong with a failed task, and the action that fixes it."""
     text, action = FAILURES.get(task.failure_reason or "", UNKNOWN_FAILURE)
+    if action == "rerun" and task.pr_url:
+        action = "revise"
     return {"text": text, "action": action}
 
 
@@ -70,6 +75,16 @@ def lane(task: Task, now: datetime) -> str | None:
     if status == TaskStatus.DONE and task.pr_url and not task.pr_merged and task.pr_state in (None, "open"):
         return "review"
     return "done" if _recent(task, now) else None
+
+
+async def load(s, user: User, now: datetime) -> list[Task]:
+    """The user's tasks that `lane` may put on the page, newest first: all that are not over yet, and
+    those of the last days."""
+    rows = await s.execute(select(Task).where(
+        Task.user_id == user.id,
+        or_(service.unsettled_sql(), func.coalesce(Task.finished_at, Task.created_at) >= now - RECENT),
+    ).order_by(Task.created_at.desc(), Task.id))
+    return list(rows.scalars())
 
 
 def build(tasks: list[Task], now: datetime) -> list[dict]:
