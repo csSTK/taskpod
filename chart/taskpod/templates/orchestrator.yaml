@@ -57,6 +57,11 @@ spec:
               valueFrom: {secretKeyRef: {name: {{ .Values.git.githubApp.privateKeySecretRef }}, key: private-key}}
             - {name: TASKPOD_GITHUB_APP_ID, value: {{ .Values.git.githubApp.appId | quote }}}
             {{- end }}
+            {{- with .Values.git.mergeApp }}{{- if .appId }}
+            - name: TASKPOD_MERGE_APP_PRIVATE_KEY
+              valueFrom: {secretKeyRef: {name: {{ .privateKeySecretRef }}, key: private-key}}
+            - {name: TASKPOD_MERGE_APP_ID, value: {{ .appId | quote }}}
+            {{- end }}{{- end }}
             - {name: TASKPOD_AUTH_MODE, value: {{ .Values.auth.mode | quote }}}
             {{- if and (eq .Values.auth.mode "oidc") (not .Values.ingress.host) }}
             {{- fail "auth.mode oidc needs ingress.host: the OIDC redirect URI is built only from the public URL" }}
@@ -72,6 +77,7 @@ spec:
             - {name: TASKPOD_FACTORIES, value: {{ toJson (.Values.factories | default dict) | quote }}}
             - {name: TASKPOD_REPO_RELEASES, value: {{ toJson .Values.git.repoReleases | quote }}}
             - {name: TASKPOD_MERGE_WAIT_SECONDS, value: {{ .Values.git.mergeWaitSeconds | quote }}}
+            - {name: TASKPOD_REQUIRE_RULESETS, value: {{ .Values.git.requireRulesets | default false | quote }}}
             - {name: TASKPOD_GIT_PROVIDER, value: {{ .Values.git.provider | quote }}}
             - {name: TASKPOD_GIT_HOST, value: {{ .Values.git.host | quote }}}
             {{- with .Values.git.apiHost }}

@@ -157,6 +157,12 @@ class Task(Base):
     # The PR head the merge was requested for (or Taskpod's own fix commit after it): only this
     # commit is merged. A head pushed by anyone else stops the merge.
     merge_head_sha: Mapped[str | None] = mapped_column(Text)
+    # GitHub's own merge of the base branch and that head, noted when a fix attempt starts: the base
+    # commit and the resulting tree. A fix with the same parents and tree changed nothing else.
+    merge_test_base: Mapped[str | None] = mapped_column(Text)
+    merge_test_tree: Mapped[str | None] = mapped_column(Text)
+    # With merge_state `failed`: the head an admin has to look at before it is merged.
+    merge_review_sha: Mapped[str | None] = mapped_column(Text)
     merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # The last state the submitter was notified of (taskpod.notifications.state_key). NULL: a task
     # from before notifications, which takes its current state without a notification.
@@ -394,10 +400,7 @@ class Release(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
-class GitHubAppRow(Base):
-    """The GitHub App created on the admin page (manifest flow). One row at most; Helm values win."""
-    __tablename__ = "github_app"
-
+class _AppColumns:
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     app_id: Mapped[str] = mapped_column(Text)
     slug: Mapped[str] = mapped_column(Text)
@@ -406,6 +409,16 @@ class GitHubAppRow(Base):
     private_key: Mapped[str] = mapped_column(Text)  # encrypted, see taskpod.git.app_setup
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class GitHubAppRow(_AppColumns, Base):
+    """The GitHub App created on the admin page (manifest flow). One row at most; Helm values win."""
+    __tablename__ = "github_app"
+
+
+class MergeAppRow(_AppColumns, Base):
+    """The optional merge App created on the admin page, like GitHubAppRow."""
+    __tablename__ = "github_merge_app"
 
 
 class ClaudeAccount(Base):

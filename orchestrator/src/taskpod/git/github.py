@@ -17,9 +17,10 @@ from urllib.parse import quote
 import httpx
 import jwt
 
-from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, CheckFailure, CheckStatus, Comparison,
-                              Feedback, GitHostError, GitHostRateLimited, GitHostUnavailable, Issue, LabelEvent,
-                              MergeRefused, PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
+from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, AppNotInstalled, CheckFailure, CheckStatus,
+                              Commit, Comparison, Feedback, GitHostError, GitHostRateLimited, GitHostUnavailable, Issue, LabelEvent,
+                              MergeRefused, PullRequestSpec, PullRequestState, PushRules, Release, RulesetAccess,
+                              valid_ref_name)
 
 log = logging.getLogger("taskpod.github")
 
@@ -157,11 +158,13 @@ class GitHubApp:
         if found is None or found[0] <= time.monotonic():
             resp = await self._request("GET", f"/repos/{repo}/installation", self._app_jwt())
             if resp.status_code == 404:
-                raise GitHostError(f"GitHub App is not installed on {repo}")
+                raise AppNotInstalled(f"GitHub App is not installed on {repo}")
             if resp.status_code != 200:
                 # 401 here usually means the App JWT was rejected, e.g. a clock off by minutes.
                 raise GitHostError(
                     f"GitHub rejected the App for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
+            if resp.json().get("suspended_at"):  # GitHub gives no token for it
+                raise AppNotInstalled(f"the GitHub App's installation on {repo} is suspended")
             found = (time.monotonic() + INSTALLATION_SECONDS, resp.json()["id"], resp.json().get("permissions") or {})
             self._installations[repo.lower()] = found
         return found[1], found[2]
@@ -200,6 +203,20 @@ class GitHubApp:
                 raise GitHostError(
                     f"could not mint installation token for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
             # The App may have been installed again or lost a permission since: once more, uncached.
+
+    async def installed_on(self, repo: str) -> bool:
+        _check_repo(repo)
+        try:
+            await self._installation(repo)
+        except AppNotInstalled:
+            return False
+        return True
+
+    async def merge_app_on(self, repo: str) -> bool:
+        return False  # a single App: see app_setup.AppProvider
+
+    async def merge_app_warning(self, repo: str) -> str | None:
+        return None
 
     async def sandbox_token(self, repo: str) -> str:
         return await self._installation_token(repo, {"contents": "write"}, WORKFLOWS_IF_GRANTED, reuse=False)
@@ -279,7 +296,21 @@ class GitHubApp:
                                 mergeable_state=mergeable_state,
                                 base=str((data.get("base") or {}).get("ref") or ""),
                                 merged_at=_time(data.get("merged_at")), draft=bool(data.get("draft")),
-                                updated_at=_time(data.get("updated_at")))
+                                updated_at=_time(data.get("updated_at")),
+                                merge_commit_sha=str(data.get("merge_commit_sha") or "")
+                                if state == "open" and data.get("mergeable") else "")
+
+    async def pull_request_to_merge(self, repo: str, number: int) -> PullRequestState:
+        return await self.pull_request(repo, number)
+
+    async def commit(self, repo: str, sha: str) -> Commit:
+        token = await self._installation_token(repo, {"contents": "read"})
+        resp = await self._request("GET", f"/repos/{repo}/git/commits/{quote(sha, safe='')}", token)
+        if resp.status_code != 200:
+            raise GitHostError(f"could not read commit {sha[:12]} (HTTP {resp.status_code}) {_message(resp)}".strip())
+        data = resp.json()
+        return Commit(sha=str(data.get("sha") or ""), tree=str((data.get("tree") or {}).get("sha") or ""),
+                      parents=tuple(str(p.get("sha") or "") for p in data.get("parents") or []))
 
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
         token = await self._installation_token(repo, {"pull_requests": "read"})
@@ -419,7 +450,8 @@ class GitHubApp:
         resp = await self._request("DELETE", path, token)
         if resp.status_code == 204:
             return True
-        if resp.status_code in (404, 422):  # already gone
+        # 422 is "Reference does not exist", or a ruleset that blocks the deletion.
+        if resp.status_code == 404 or resp.status_code == 422 and "rule" not in _message(resp).lower():
             return False
         raise GitHostError(f"could not delete {branch} (HTTP {resp.status_code}) {_message(resp)}".strip())
 
@@ -537,8 +569,9 @@ class GitHubApp:
         return "\n".join(_LOG_TIMESTAMP.sub("", line) for line in lines)
 
     async def merge_pull_request(self, repo: str, number: int, sha: str) -> str:
-        token = await self._installation_token(repo, {"pull_requests": "write", "contents": "write"},
-                                               WORKFLOWS_IF_GRANTED)
+        # Contents: write is what GitHub asks for here, so a merge App needs no more.
+        token = await self._installation_token(repo, {"contents": "write"},
+                                               {"pull_requests": "write", **WORKFLOWS_IF_GRANTED})
         resp = await self._request("PUT", f"/repos/{repo}/pulls/{number}/merge", token,
                                    json={"merge_method": "merge", "sha": sha})
         if resp.status_code == 200:
@@ -617,7 +650,8 @@ class GitHubApp:
 
     async def create_release(self, repo: str, tag: str, sha: str) -> str:
         _ref(tag)
-        token = await self._installation_token(repo, {"contents": "write"})
+        # GitHub wants Workflows too when the commit changes a workflow of the default branch.
+        token = await self._installation_token(repo, {"contents": "write"}, WORKFLOWS_IF_GRANTED)
         resp = await self._request("POST", f"/repos/{repo}/releases", token, json={
             "tag_name": tag, "target_commitish": sha, "name": tag, "generate_release_notes": True})
         if resp.status_code != 201:
@@ -630,11 +664,10 @@ class GitHubApp:
         rules = await self._list(f"/repos/{repo}/rules/branches/{_ref(branch)}", token)
         return frozenset(str(r.get("type") or "") for r in rules if isinstance(r, dict))
 
-    async def _tag_rule_types(self, repo: str, token: str) -> frozenset[str]:
-        """Rule types of the active tag rulesets (the repository's and its owner's) that cover
-        every tag. Rulesets limited to some tag patterns are not counted: Taskpod cannot tell
+    async def _tag_rulesets(self, repo: str, token: str) -> list[dict]:
+        """The active tag rulesets (the repository's and its owner's) that cover every tag. Rulesets limited to some tag patterns are not counted: Taskpod cannot tell
         which tags a repository's workflows react to."""
-        found: set[str] = set()
+        found: list[dict] = []
         listed = await self._request("GET", f"/repos/{repo}/rulesets", token,
                                      params={"targets": "tag", "includes_parents": "true", "per_page": 100})
         if listed.status_code != 200:
@@ -643,17 +676,30 @@ class GitHubApp:
         for item in listed.json():
             if not isinstance(item, dict) or item.get("target") != "tag" or item.get("enforcement") != "active":
                 continue
-            resp = await self._request("GET", f"/repos/{repo}/rulesets/{int(item['id'])}", token,
-                                       params={"includes_parents": "true"})
-            if resp.status_code != 200:
-                raise GitHostError(f"could not read ruleset {item.get('name')!r} of {repo} "
-                                   f"(HTTP {resp.status_code}) {_message(resp)}".strip())
-            ruleset = resp.json()
+            ruleset = await self._ruleset(repo, int(item["id"]), token)
             ref_name = (ruleset.get("conditions") or {}).get("ref_name") or {}
             if "~ALL" not in (ref_name.get("include") or []) or ref_name.get("exclude"):
                 continue
-            found |= {str(r.get("type") or "") for r in ruleset.get("rules") or [] if isinstance(r, dict)}
-        return frozenset(found)
+            found.append(ruleset)
+        return found
+
+    async def _ruleset(self, repo: str, ruleset_id: int, token: str) -> dict:
+        resp = await self._request("GET", f"/repos/{repo}/rulesets/{ruleset_id}", token,
+                                   params={"includes_parents": "true"})
+        if resp.status_code != 200:
+            raise GitHostError(f"could not read ruleset {ruleset_id} of {repo} "
+                               f"(HTTP {resp.status_code}) {_message(resp)}".strip())
+        return resp.json()
+
+    async def ruleset_access(self, repo: str, branches: list[str]) -> list[RulesetAccess]:
+        token = await self._installation_token(repo, {"contents": "read", "metadata": "read"})
+        covers: dict[int, set[str]] = {}
+        for branch in dict.fromkeys(branches):
+            for rule in await self._list(f"/repos/{repo}/rules/branches/{_ref(branch)}", token):
+                if isinstance(rule, dict) and rule.get("ruleset_id"):
+                    covers.setdefault(int(rule["ruleset_id"]), set()).add(branch)
+        found = [_ruleset_access(await self._ruleset(repo, rid, token), refs) for rid, refs in covers.items()]
+        return found + [_ruleset_access(r, {"tags"}) for r in await self._tag_rulesets(repo, token)]
 
     async def push_rules(self, repo: str) -> PushRules:
         token = await self._installation_token(repo, {"contents": "read", "metadata": "read"})
@@ -669,7 +715,7 @@ class GitHubApp:
             default_branch_protected=protected,
             other_branch_rules=await self._rule_types(repo, RULES_PROBE_BRANCH, token),
             work_branch_rules=await self._rule_types(repo, RULES_PROBE_WORK_BRANCH, token),
-            tag_rules=await self._tag_rule_types(repo, token),
+            tag_rules=frozenset().union(*map(_rule_types, await self._tag_rulesets(repo, token))),
         )
 
     async def app_info(self) -> AppInfo:
@@ -712,6 +758,16 @@ class GitHubApp:
         repos, _ = await self._all_pages("/installation/repositories", self._tokens[key][1], "repositories",
                                          "the installation's repositories")
         return [str(r["full_name"]) for r in repos if isinstance(r, dict) and r.get("full_name")]
+
+
+def _rule_types(ruleset: dict) -> frozenset[str]:
+    return frozenset(str(r.get("type") or "") for r in ruleset.get("rules") or [] if isinstance(r, dict))
+
+
+def _ruleset_access(ruleset: dict, refs: set[str]) -> RulesetAccess:
+    # bypass_actors is only shown to who may edit rulesets; current_user_can_bypass is about this App.
+    return RulesetAccess(name=str(ruleset.get("name") or "?"), rules=_rule_types(ruleset), refs=frozenset(refs),
+                         bypass=str(ruleset.get("current_user_can_bypass") or ""))
 
 
 def _time(value) -> datetime | None:

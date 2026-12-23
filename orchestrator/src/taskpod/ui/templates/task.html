@@ -108,7 +108,9 @@
   {% if task.merge_state == "merged" %}
   <p class="card" id="merge-status"><strong>Merged</strong>{% if task.merged_at %} on {{ task.merged_at.strftime("%Y-%m-%d %H:%M UTC") }}{% endif %}. {{ task.merge_detail or "" }}</p>
   {% elif task.merge_state == "failed" and not task.pr_merged %}
-  <p class="card error-card" id="merge-status"><strong>Merge stopped.</strong> {{ task.merge_detail }}</p>
+  <p class="card error-card" id="merge-status"><strong>Merge stopped.</strong> {{ task.merge_detail }}
+    {% if task.merge_review_sha %}{% set repo_url = "https://" ~ settings.git_host ~ "/" ~ task.repo %}<br><a id="merge-review" href="{{ repo_url }}/compare/{{ task.merge_head_sha }}...{{ task.merge_review_sha }}">Compare with the approved commit</a> ·
+    <a href="{{ repo_url }}/commit/{{ task.merge_review_sha }}">The new head</a> (for a merge commit GitHub shows only what was resolved by hand){% endif %}</p>
   {% elif merge_open %}
   <section class="card" id="merge-status" data-merge-task="{{ task.id }}" data-merge-state="{{ task.merge_state }}">
     <p><strong>{% if task.merge_state == "fixing" %}Merging {{ task.base_branch }} into the pull request{% else %}Merge requested{% endif %}.</strong>
@@ -130,7 +132,7 @@
   </form>
   {% endif %}
   {% if mergeable %}
-  {% set head = merge_head or task.commit_sha or "" %}
+  {% set head = merge_head or (task.merge_review_sha if task.merge_state == "failed") or task.commit_sha or "" %}
   <section class="card{{ ' warn-card' if merge_error }}" id="merge">
     {% if merge_error %}<p class="error" id="merge-error">{{ merge_error }}{% if task.commit_sha %} <a href="https://{{ settings.git_host }}/{{ task.repo }}/compare/{{ task.commit_sha }}...{{ merge_head }}">Compare with the commit this task pushed</a>.{% endif %}</p>{% endif %}
     <form method="post" action="/tasks/{{ task.id }}/merge">

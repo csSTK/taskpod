@@ -32,6 +32,7 @@ from functools import partial
 from urllib.parse import urlparse
 
 from taskpod.config import pull_secret_names
+from taskpod.git.github import RULES_PROBE_BRANCH
 from taskpod.k8s import jobs
 from taskpod.k8s.cluster import REQUEST_TIMEOUT
 from taskpod.k8s.watch import pod_state_from
@@ -343,6 +344,9 @@ def networkpolicy_status(report: dict | None) -> str | None:
 
 BRANCH_RULES_CHECK = "branch_ruleset"
 GITHUB_APP_CHECK = "github_app"
+MERGE_APP_CHECK = "merge_app"
+MERGE_APP_FIX = ("Install the merge App on the repository, then download its rulesets from the admin page again and "
+                 "replace the ones on GitHub with them (README, \"A separate App for merging\").")
 MAX_RULE_REPOS = 30
 MAX_NAMED_REPOS = 5  # in the banner
 # A new branch outside claude/** must be covered by rules that stop the App creating and updating it.
@@ -369,25 +373,31 @@ def repos_to_check(settings, installed: list[str] | None) -> list[str]:
 
 
 def push_rules_problems(rules, *, tag_release: bool = False) -> list[str]:
-    """What is missing in one repository's `PushRules` (git.base). `tag_release`: the repository
-    has a `tag` release, so tag creation is left to the App."""
+    """What is wrong with one repository's `PushRules` (git.base); see `unrestricted`."""
+    problems = unrestricted(rules, tag_release=tag_release)
+    blocked = sorted(OUTSIDE_RULES & rules.work_branch_rules)
+    if blocked:
+        problems.insert(0, f"claude/** branches are restricted too ({', '.join(blocked)}), so tasks cannot push")
+    return problems
+
+
+def unrestricted(rules, *, tag_release: bool = False) -> list[str]:
+    """Where one repository's `PushRules` leave the sandbox token free. `tag_release`: the repository
+    has a `tag` release that the App makes, so tag creation is left to it."""
     problems = []
     missing = sorted(OUTSIDE_RULES - rules.other_branch_rules)
     if missing:
         problems.append(f"branches outside claude/** are not restricted ({', '.join(missing)})")
     if not (BASE_RULES & rules.default_branch_rules) and not rules.default_branch_protected:
         problems.append(f"the default branch {rules.default_branch} is not protected")
-    blocked = sorted(OUTSIDE_RULES & rules.work_branch_rules)
-    if blocked:
-        problems.append(f"claude/** branches are restricted too ({', '.join(blocked)}), so tasks cannot push")
     missing = sorted((TAG_RELEASE_RULES if tag_release else TAG_RULES) - rules.tag_rules)
     if missing:
         problems.append(f"tags are not restricted ({', '.join(missing)})")
     return problems
 
 
-async def check_branch_rulesets(git, settings) -> Check:
-    """Whether every allowed repository restricts pushes outside claude/**. Never raises."""
+async def _checked_repos(git, settings) -> tuple[list[str], list[str]]:
+    """The repositories a GitHub check looks at, and notes on what it leaves out."""
     installed: list[str] | None = None
     notes: list[str] = []
     if any(any(ch in p for ch in "*?[") for p in settings.allowed_repos):
@@ -396,18 +406,25 @@ async def check_branch_rulesets(git, settings) -> Check:
         except Exception as exc:
             notes.append(f"could not list the App's repositories: {type(exc).__name__}: {exc}")
     repos = repos_to_check(settings, installed)
-    if not repos:
-        return Check(BRANCH_RULES_CHECK, WARN, "; ".join(notes) or "no repository to check", BRANCH_RULES_FIX)
     if len(repos) > MAX_RULE_REPOS:
         notes.append(f"checked the first {MAX_RULE_REPOS} of {len(repos)} repositories")
         repos = repos[:MAX_RULE_REPOS]
+    return repos, notes
+
+
+async def check_branch_rulesets(git, settings) -> Check:
+    """Whether every allowed repository restricts pushes outside claude/**. Never raises."""
+    repos, notes = await _checked_repos(git, settings)
+    if not repos:
+        return Check(BRANCH_RULES_CHECK, WARN, "; ".join(notes) or "no repository to check", BRANCH_RULES_FIX)
     bad: list[str] = []
     per_repo: dict[str, list[str]] = {}
     for name in repos:
         try:
             release = settings.release_for(name)
-            problems = push_rules_problems(await git.push_rules(name),
-                                           tag_release=bool(release and release.type == "tag"))
+            # With a merge App the sandbox's App needs no tag creation for a `tag` release.
+            by_app = bool(release and release.type == "tag") and not await git.merge_app_on(name)
+            problems = push_rules_problems(await git.push_rules(name), tag_release=by_app)
         except Exception as exc:
             problems = [f"could not read its rules: {type(exc).__name__}: {exc}"]
         per_repo[name] = problems
@@ -422,6 +439,58 @@ async def check_branch_rulesets(git, settings) -> Check:
     if notes:
         return Check(BRANCH_RULES_CHECK, WARN, detail + "; " + "; ".join(notes), BRANCH_RULES_FIX, per_repo)
     return Check(BRANCH_RULES_CHECK, PASS, detail, repos=per_repo)
+
+
+def merge_app_problems(main, merge, *, release=None, default_branch: str) -> list[str]:
+    """What keeps a repository from relying on the merge App alone. `main` and `merge` are what each
+    App sees of the rulesets (git.base.RulesetAccess)."""
+    problems = []
+    open_to = sorted({r.name for r in main if r.bypass not in ("", "never")})
+    if open_to:
+        problems.append(f"the App that sandboxes use still bypasses {', '.join(open_to)}")
+
+    def refused(ref: str, rule: str) -> set[str]:
+        """Rulesets with `rule` on `ref` that the merge App does not bypass; "for pull requests only"
+        is enough to merge one, not to write a branch or tag directly."""
+        enough = ("always", "exempt", "") + (("pull_requests_only",) if ref == default_branch else ())
+        return {r.name for r in merge if ref in r.refs and rule in r.rules and r.bypass not in enough}
+
+    closed = refused(default_branch, "update")
+    if release and release.type == "promote":
+        closed |= refused(release.to, "update")
+    elif release and release.type == "tag":
+        closed |= refused("tags", "creation")
+    if closed:
+        problems.append(f"the merge App does not bypass {', '.join(sorted(closed))}")
+    return problems
+
+
+async def check_merge_app(git, settings) -> Check | None:
+    """Per repository, whether the merge App is installed and the rulesets let it, and not the
+    sandbox's App, through. None without a merge App. Never raises."""
+    merge = getattr(git, "merge_app", None)
+    if merge is None or not (merge.configured or await merge.load()):
+        return None
+    repos, notes = await _checked_repos(git, settings)
+    per_repo: dict[str, list[str]] = {}
+    for name in repos:
+        try:
+            if not await merge.installed_on(name):
+                per_repo[name] = ["the merge App is not installed, so the main App still merges and releases here"]
+                continue
+            release = settings.release_for(name)
+            default = await git.default_branch(name)
+            refs = [default, RULES_PROBE_BRANCH] + ([release.to] if release and release.to else [])
+            per_repo[name] = merge_app_problems(await git.ruleset_access(name, refs),
+                                                await merge.ruleset_access(name, refs),
+                                                release=release, default_branch=default)
+        except Exception as exc:
+            per_repo[name] = [f"could not check the merge App: {type(exc).__name__}: {exc}"]
+    bad = [f"{name}: {'; '.join(problems)}" for name, problems in per_repo.items() if problems]
+    if bad or notes:
+        return Check(MERGE_APP_CHECK, WARN, " | ".join(bad + notes), MERGE_APP_FIX, per_repo)
+    return Check(MERGE_APP_CHECK, PASS, f"only the merge App merges and releases in {len(repos)} repositories",
+                 repos=per_repo)
 
 
 def branch_rules_warning(report: dict | None) -> str | None:
@@ -520,9 +589,8 @@ async def run_async(phase: str, env: Env | None = None, *, git=None, settings=No
         if git is None and not settings.github_app_id:
             return report  # the orchestrator's own run checks the App created on the admin page
         if git is None:
-            from taskpod.git.github import GitHubApp
-            git = own_git = GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host,
-                                      api_host=settings.git_api_host)
+            from taskpod.git.app_setup import AppProvider
+            git = own_git = AppProvider(settings)
     except Exception as exc:
         log.warning("skipping the ruleset check", extra={"error": f"{type(exc).__name__}: {exc}"})
         return report
@@ -533,6 +601,8 @@ async def run_async(phase: str, env: Env | None = None, *, git=None, settings=No
         return report
     try:
         report["checks"].append(asdict(await check_branch_rulesets(git, settings)))
+        if (merge_check := await check_merge_app(git, settings)) is not None:
+            report["checks"].append(asdict(merge_check))
     finally:
         if own_git is not None:
             await own_git.aclose()

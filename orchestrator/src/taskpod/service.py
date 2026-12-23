@@ -172,6 +172,7 @@ def task_json(task: Task, *, with_prompt: bool = True, usage_data: dict | None =
         "revised_at": task.revised_at.isoformat() if task.revised_at else None,
         "merge_state": task.merge_state,
         "merge_detail": task.merge_detail,
+        "merge_review_sha": task.merge_review_sha,
         "merged_at": task.merged_at.isoformat() if task.merged_at else None,
         # The work branch holds a failed run's partial work; "Run again" continues on it by default.
         "partial_branch": task.work_branch if partial.has_partial_work(task) else None,
@@ -1036,6 +1037,7 @@ async def _record_merge_request(s: AsyncSession, task: Task, user: User, pr: Pul
     task.merge_requested_by = user.id
     task.merge_requested_at = repo.now()
     task.merge_head_sha = pr.head_sha  # only this commit is merged (merging.decide)
+    task.merge_review_sha = task.merge_test_base = task.merge_test_tree = None
     who = "its submitter" if task.user_id == user.id else f"admin {user.subject}"
     own = is_own_head(task, pr.head_sha)
     if not own:
@@ -1080,6 +1082,7 @@ async def stop_merge(s: AsyncSession, user: User, task_id: str) -> Task:
     task.merge_state = None
     task.merge_detail = None
     task.merge_head_sha = None
+    task.merge_review_sha = task.merge_test_base = task.merge_test_tree = None
     await repo.add_event(s, task.id, "orchestrator", f"merge request withdrawn by {user.subject}", Redactor())
     audit(log, "merge_stopped", user_id=str(user.id), task_id=str(task.id))
     return task

@@ -84,7 +84,7 @@ async def test_rulesets_exclude_work_beads_and_release_branches():
     assert {"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"} in shop["taskpod-release"]["bypass_actors"]
 
     lib = repos.rulesets(settings, "acme/lib", "4242")
-    assert list(lib) == ["taskpod-sandbox", "taskpod-tags"]
+    assert list(lib) == ["taskpod-sandbox", "taskpod-tags", "taskpod-work-branches"]
     assert lib["taskpod-sandbox"]["conditions"]["ref_name"]["exclude"] == ["refs/heads/claude/**"]
 
 

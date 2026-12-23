@@ -185,6 +185,8 @@ warning, and the agent is told not to change LFS files and to name what it could
 | `auth.allowedEmailDomains` | `[]` | With OIDC, only these email domains may log in |
 | `modelAuth` | `subscription` | `subscription`: users save a `claude setup-token` token. `api_key`: users save an Anthropic API key |
 | `git.githubApp` | empty | `appId` and `privateKeySecretRef` of an App you created yourself; empty: create it on the admin page |
+| `git.mergeApp` | empty | A second App, same keys, that merges and releases instead of the first ([why](#a-separate-app-for-merging)); empty: create it on the admin page, or go without |
+| `git.requireRulesets` | `false` | Start no task in a repository without the `claude/**` and tag rulesets |
 | `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for; a wildcard lists the matching repositories the App is installed on |
 | `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework`, or a factory's name |
 | `factories` | `{}` | Installed factories: image, timeout, limit, manifest ([docs/factories.md](docs/factories.md)) |
@@ -440,6 +442,14 @@ pipeline and release, and the rulesets to import. Its *Add a repository* guide w
    promote. Add bots that push branches (Renovate, Dependabot) as bypass actors after the import.
 4. Run the preflight: the repository's ruleset turns `pass` (it checks branches and tags).
 
+`taskpod-work-branches` is an optional extra: it blocks force pushes on `claude/**`, so a task cannot
+rewrite another task's branch (it can still add commits). Taskpod deletes finished work branches
+itself, so the file blocks deletions only where a [merge App](#a-separate-app-for-merging) is
+installed, which then does the cleanup.
+
+With `git.requireRulesets: true` no task starts in a repository without the `claude/**` and tag
+rulesets; it fails with a message that names what is missing. Import them everywhere first.
+
 ### Merging and releases
 
 Admins can finish the work from Taskpod:
@@ -460,6 +470,36 @@ Admins can finish the work from Taskpod:
       your-org/lib: {type: tag, branch: main}            # tag main + GitHub release with notes
   ```
   The push to the release branch or the new tag starts your repository's own release workflow.
+
+After such an extra attempt Taskpod reads the pull request's new head from GitHub. It goes on by
+itself only when that commit is exactly the approved one plus the base branch, with the same content
+as GitHub's own test merge. When conflicts were resolved (or the base moved in between), the merge
+stops with a link to the changes, and one click merges the new head once you have looked at it.
+
+### A separate App for merging
+
+Optional. GitHub cannot tell the App token in a sandbox from the orchestrator's token of the same
+App. So as long as one App does everything, a rule that lets Taskpod merge pull requests also lets
+the code in a sandbox do it, and a `promote` or `tag` release leaves the release branch or tag
+creation open to tasks. With a second App, the *merge App*, the rulesets let only that one through.
+It merges, promotes, releases and deletes finished work branches; its token never leaves the
+orchestrator. In this order:
+
+1. **Create it:** *Admin → Merge App → Create merge App*, for the account that owns the
+   repositories. It gets *Contents: read and write* and *Pull requests: read*; tick *Workflows* if
+   pull requests or releases can change `.github/workflows`. Or create it yourself, store its key
+   like the first App's (`--from-file=private-key=merge-app.pem`) and set
+   `git.mergeApp: {appId: "234567", privateKeySecretRef: taskpod-merge-app}`.
+2. **Install it** on the repositories. Where it is missing, the main App goes on merging, and the
+   admin page, the task log and the Releases page say so.
+3. **Import the rulesets again**, only after step 2: download each repository's files from
+   *Admin → Repositories*, delete the old rulesets of the same names on GitHub and import the new
+   ones. Until then the main App steps in when GitHub refuses the merge App.
+4. **Run the preflight.** The Repositories table names the repositories that lack the merge App or
+   whose rulesets still let the main App through.
+
+Before you remove the merge App or uninstall it from a repository, remember that its rulesets let
+only that App through: import the repository's rulesets once more afterwards.
 
 The same functions are available as a JSON API (`/api/...`, session cookie plus `X-CSRF-Token`
 header). See [BUILD_SPEC.md](BUILD_SPEC.md) §8.

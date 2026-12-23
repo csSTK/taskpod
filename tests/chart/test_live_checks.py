@@ -123,6 +123,13 @@ def test_the_app_key_secret_needs_its_key(api, data):
     assert result.returncode != 0 and 'has no key "private-key"' in result.stderr
 
 
+def test_the_merge_app_key_must_exist_too(api):
+    merge = ("git.mergeApp.appId=2", "git.mergeApp.privateKeySecretRef=merge-app")
+    result = api(*APP, *merge, my_app={"private-key": "eA=="})
+    assert result.returncode != 0 and 'The Secret "merge-app" does not exist' in result.stderr
+    assert api(*APP, *merge, my_app={"private-key": "eA=="}, merge_app={"private-key": "eA=="}).returncode == 0
+
+
 def test_installs_with_an_app_key(api):
     result = api(*APP, my_app={"private-key": "eA=="})
     assert result.returncode == 0, result.stderr

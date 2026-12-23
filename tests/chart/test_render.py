@@ -49,6 +49,23 @@ def test_network_policies_and_api_host_reach_the_orchestrator():
 
 
 @needs_helm
+def test_the_merge_app_and_required_rulesets_are_optional():
+    plain = render()
+    assert "TASKPOD_MERGE_APP" not in plain and '{name: TASKPOD_REQUIRE_RULESETS, value: "false"}' in plain
+    assert "TASKPOD_MERGE_APP" not in render("git.mergeApp=null")  # values kept from an older chart
+    out = render("git.mergeApp.appId=234567", "git.mergeApp.privateKeySecretRef=taskpod-merge-app",
+                 "git.requireRulesets=true")
+    assert '{name: TASKPOD_MERGE_APP_ID, value: "234567"}' in out
+    assert "valueFrom: {secretKeyRef: {name: taskpod-merge-app, key: private-key}}" in out
+    assert '{name: TASKPOD_REQUIRE_RULESETS, value: "true"}' in out
+    for wrong in (["git.mergeApp.appId=2"], ["git.mergeApp.privateKeySecretRef=x"],
+                  ["git.githubApp.appId=2", "git.githubApp.privateKeySecretRef=x", "git.mergeApp.appId=2",
+                   "git.mergeApp.privateKeySecretRef=y"]):
+        with pytest.raises(AssertionError, match="git.mergeApp"):
+            render(*wrong)
+
+
+@needs_helm
 def test_the_labels_and_values_the_e2e_tests_use():
     orchestrator = document(render(), "Deployment", "taskpod")
     assert "app.kubernetes.io/component: orchestrator" in orchestrator.split("  template:\n")[1]

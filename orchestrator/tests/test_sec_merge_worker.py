@@ -15,7 +15,7 @@ from conftest import make_settings
 from taskpod import merging, service
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, User
-from taskpod.git.base import CheckStatus, PullRequestState, pr_number
+from taskpod.git.base import CheckStatus, Commit, PullRequestState, pr_number
 from taskpod.k8s.cluster import LOG_SINCE_MARGIN_SECONDS, Cluster
 from taskpod.k8s.jobs import CONTAINER
 from taskpod.k8s.watch import LogLine, PodState, pod_state_from
@@ -67,35 +67,87 @@ async def test_a_head_pushed_after_the_request_is_not_merged(web, cluster, git):
     assert git.merges == [(number, "f" * 40)]
 
 
-async def test_the_fix_attempt_pins_its_own_commit_only(web, cluster, git):
+APPROVED, BASE, FIX, TREE = f"{1:040d}", "b" * 40, "e" * 40, "7" * 40
+
+
+async def fixed(web, cluster, git, name, *, state="behind", test_merge=True, reported=FIX):
+    """A task whose merge needed a fix attempt, which ended; returns its admin, worker and API URL."""
     client, app, settings = web
-    admin = await client("sec-m2", admin=True, token=True)
+    admin = await client(name, admin=True, token=True)
     worker = Worker(settings, app.state.sessions, cluster, git)
     task = await done_task(admin, worker, cluster)
     url = f"/api/tasks/{task['id']}"
-    number = pr_number(task["pr_url"])
     cluster.jobs.clear()
-    git.mergeable[number] = "dirty"
+    git.mergeable[1] = state
+    if test_merge:
+        git.test_merges[1] = "d" * 40
+        git.commits["d" * 40] = Commit("d" * 40, TREE, (BASE, APPROVED))
     await admin.post(f"{url}/merge", headers=csrf(admin))
     await worker.advance_merges(poll=True)
     await worker.tick()
     job = next(iter(cluster.jobs))
-    git.mergeable[number] = "clean"
+    git.mergeable[1] = "clean"
     cluster.start_pod(job)
-    cluster.terminate(job, json.dumps({"result": "ok", "commit": "c" * 40, "summary": "Merged main."}))
+    cluster.terminate(job, json.dumps({"result": "ok", "commit": reported, "summary": "Merged main."}))
     await worker.tick()
     await worker.tick()
     await worker.advance_merges(poll=False)
     async with app.state.sessions() as s:
         t = await s.get(Task, task["id"])
-        assert (t.merge_state, t.merge_head_sha) == ("fixed", "c" * 40)
-
-    moved_head(git, "e" * 40)  # someone pushed on top of the fix
+        assert (t.merge_state, t.merge_head_sha) == ("fixed", APPROVED)  # not what the pod reported
     await settle(app, task["id"])
+    return admin, worker, url
+
+
+async def test_a_clean_merge_fix_is_merged_without_asking(web, cluster, git):
+    admin, worker, url = await fixed(web, cluster, git, "sec-m2", reported="c" * 40)
+    git.head_shas[1] = FIX
+    await worker.advance_merges(poll=True)  # GitHub does not tell the commit: try again
+    assert (await admin.get(url)).json()["merge_state"] == "fixed" and git.merges == []
+    git.commits[FIX] = Commit(FIX, TREE, (APPROVED, BASE))
+    await worker.advance_merges(poll=True)
+    assert git.merges == [(1, FIX)] and (await admin.get(url)).json()["merge_state"] == "merged"
+
+
+@pytest.mark.parametrize("name, head, extra", [
+    ("extra-changes", Commit(FIX, "8" * 40, (APPROVED, BASE)), {}),
+    ("more-commits", Commit(FIX, TREE, ("a" * 40,)), {}),
+    ("other-branch", Commit(FIX, TREE, ("a" * 40, BASE)), {}),
+    ("base-moved", Commit(FIX, TREE, (APPROVED, "a" * 40)), {}),
+    ("conflicts", Commit(FIX, TREE, (APPROVED, BASE)), {"state": "dirty", "test_merge": False}),
+])
+async def test_any_other_fix_needs_an_admins_look(web, cluster, git, name, head, extra):
+    admin, worker, url = await fixed(web, cluster, git, f"m-{name}", **extra)
+    git.head_shas[1], git.commits[FIX] = FIX, head
     await worker.advance_merges(poll=True)
     t = (await admin.get(url)).json()
-    assert t["merge_state"] == "failed" and t["merge_detail"] == merging.HEAD_MOVED
-    assert git.merges == []
+    assert git.merges == [] and (t["merge_state"], t["merge_review_sha"]) == ("failed", FIX)
+    assert t["merge_detail"].startswith(f"Look at the pull request's new head {FIX[:12]}")
+    page = (await admin.get(f"/tasks/{t['id']}")).text
+    assert f"/compare/{APPROVED}...{FIX}" in page and f"Merge pull request at {FIX[:7]}" in page
+    assert f'name="head_sha" value="{FIX}"' in page
+    await worker.notify()
+    assert "Look at the pull request" in (await admin.get("/notifications")).text
+
+    r = await admin.post(f"/tasks/{t['id']}/merge", data={"csrf_token": admin.csrf, "head_sha": FIX})
+    assert r.status_code == 303
+    await settle(web[1], t["id"])
+    await worker.advance_merges(poll=True)
+    assert git.merges == [(1, FIX)] and (await admin.get(url)).json()["merge_review_sha"] is None
+
+
+async def test_a_push_after_the_accepted_fix_is_not_merged(web, cluster, git):
+    admin, worker, url = await fixed(web, cluster, git, "sec-m4")
+    git.head_shas[1], git.commits[FIX] = FIX, Commit(FIX, TREE, (APPROVED, BASE))
+    git.checks = CheckStatus(pending=("ci",))
+    await worker.advance_merges(poll=True)
+    assert (await admin.get(url)).json()["merge_state"] == "fixed"
+    git.checks = CheckStatus()
+    git.head_shas[1] = "9" * 40
+    git.commits["9" * 40] = Commit("9" * 40, TREE, (FIX, BASE))
+    await worker.advance_merges(poll=True)
+    t = (await admin.get(url)).json()
+    assert (t["merge_state"], t["merge_review_sha"]) == ("failed", "9" * 40) and git.merges == []
 
 
 def test_decide_checks_head_and_base():
