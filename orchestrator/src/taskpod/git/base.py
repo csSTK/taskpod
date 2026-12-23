@@ -171,6 +171,16 @@ class LabelEvent:
     """The latest time the intake label was added to an issue, and who added it."""
     id: int
     actor: str  # GitHub login
+    at: datetime
+
+
+@dataclass(frozen=True)
+class IssueText:
+    """An issue's title and body as they are now, and who edited them since a given time: GitHub
+    logins, "" for an editor GitHub does not name."""
+    title: str
+    body: str
+    editors: frozenset[str] = frozenset()
 
 
 # git check-ref-format: characters that may never appear in a ref name.
@@ -252,6 +262,10 @@ class GitHost(Protocol):
 
     async def labeled_issues(self, repo: str, label: str) -> list[Issue]:
         """Open issues (no pull requests) with `label`, at most MAX_PAGES pages. Needs Issues: read."""
+        ...
+
+    async def issue_text(self, repo: str, number: int, since: datetime) -> IssueText:
+        """The issue's title and body, and who edited them at or after `since`, read together."""
         ...
 
     async def label_event(self, repo: str, number: int, label: str) -> LabelEvent | None:

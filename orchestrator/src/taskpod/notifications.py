@@ -32,7 +32,8 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskpod import usage, vault
-from taskpod.db.models import FailureReason, MergeState, Notification, Task, TaskStatus, User, WebhookState
+from taskpod.db.models import (FailureReason, MergeState, Notification, Task, TaskAttempt, TaskStatus, User,
+                               WebhookState)
 from taskpod.logs import audit
 
 log = logging.getLogger("taskpod.notifications")
@@ -47,6 +48,8 @@ KINDS = {
     "merged": "Pull request merged",
     "merge_failed": "Merge failed",
 }
+# The text of a `pr_updated` whose run made no commits. No kind of its own: receivers know the others.
+UNCHANGED = "Revision finished, nothing to change"
 WEBHOOK_PURPOSE = "webhook"
 # Wait before each retry after a failed delivery; after the last one the notification is `failed`.
 RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
@@ -74,9 +77,10 @@ class State:
     text: str
 
 
-def state(task: Task) -> State | None:
+def state(task: Task, end_reason: str | None = None) -> State | None:
     """The task's notable state, or None while nothing is worth a notification (queued, running,
-    merging). The key changes whenever the same kind happens again (a new attempt, a new merge)."""
+    merging). The key changes whenever the same kind happens again (a new attempt, a new merge).
+    `end_reason`: how the current attempt ended, for the text only."""
     a = task.attempt
     if task.merge_state == MergeState.MERGED:
         return State("merged", "merged", KINDS["merged"])
@@ -89,7 +93,8 @@ def state(task: Task) -> State | None:
         return None  # a merge fix runs as an attempt: its end is not news, the merge's is
     if task.status == TaskStatus.DONE:
         kind = "pr_updated" if task.revised_at is not None else "pr_opened"
-        return State(f"{a}:done", kind, KINDS[kind] + (", but its final checks did not pass" if task.gate_failed else ""))
+        text = UNCHANGED if kind == "pr_updated" and end_reason == "no_changes" else KINDS[kind]
+        return State(f"{a}:done", kind, text + (", but its final checks did not pass" if task.gate_failed else ""))
     if task.status == TaskStatus.FAILED:
         if task.failure_reason in FailureReason.SOFT:
             return State(f"{a}:failed", "stopped", KINDS["stopped"])
@@ -121,9 +126,12 @@ async def scan(s: AsyncSession, at: datetime) -> list[Notification]:
         .execution_options(populate_existing=True))).scalars())
     users = {u.id: u for u in (await s.execute(
         select(User).where(User.id.in_({t.user_id for t in tasks})))).scalars()}
+    ended = dict((await s.execute(select(TaskAttempt.task_id, TaskAttempt.end_reason).join(
+        Task, (Task.id == TaskAttempt.task_id) & (Task.attempt == TaskAttempt.attempt)).where(
+        Task.id.in_([t.id for t in tasks])))).all())
     made = []
     for task in tasks:
-        st = state(task)
+        st = state(task, ended.get(task.id))
         if task.notified_state is None:  # from before notifications: take the state silently
             task.notified_state = st.key if st else ""
             continue

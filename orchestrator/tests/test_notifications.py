@@ -203,6 +203,30 @@ async def test_rerun_notifies_again_and_legacy_tasks_stay_silent(sessions, user,
     assert [n.kind for n in await notes(sessions)] == ["pr_opened", "pr_updated"]
 
 
+async def test_revision_without_changes_says_so(sessions, user, cluster, git):
+    worker = Worker(make_settings(notify_allow_private_hosts=True), sessions, cluster, git)
+    rec = Recorder()
+    worker.notify_transport = rec.transport
+    await set_webhook(sessions, user)
+    task_id = await submit(sessions, user)
+    await finish(worker, cluster, sessions, task_id)
+    async with sessions() as s, s.begin():
+        await repo.revise_task(s, await s.get(Task, task_id), "is this right?", "revise")
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({"result": "no_changes", "summary": "It is."}), exit_code=1)
+    await worker.tick()
+    await worker.tick()
+    await worker.notify()
+    await worker.deliver_webhooks()
+    last = (await notes(sessions))[-1]
+    assert (last.kind, last.text) == ("pr_updated", "Revision finished, nothing to change")
+    body = json.loads(rec.requests[-1].content)
+    assert body["event"] == "task.pr_updated"  # what receivers know
+    assert "Revision finished, nothing to change" in body["text"] and "/pull/1" in body["text"]
+
+
 async def test_webhook_retries_then_fails(sessions, user, cluster, git):
     worker = Worker(make_settings(notify_allow_private_hosts=True), sessions, cluster, git)
     rec = Recorder(status=500)

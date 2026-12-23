@@ -131,6 +131,28 @@ async def test_revise_continues_the_pr_branch_with_review_feedback(web, cluster,
     assert "Now rename the test." in prompt and "Also the CSV export?" not in prompt
 
 
+async def test_revision_without_changes_stays_done(web, cluster, git):
+    client, app, settings = web
+    c = await client("rev-same", token=True)
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    task = await done_task(c, worker, cluster)
+    url = f"/api/tasks/{task['id']}"
+    r = await c.post(f"{url}/revise", json={"instructions": "Is the date format right?"}, headers=csrf(c))
+    assert r.status_code == 200
+    await worker.tick()
+    job = next(iter(cluster.jobs))
+    cluster.start_pod(job)
+    cluster.terminate(job, json.dumps({"result": "no_changes", "commit": "", "summary": "It is right."}), exit_code=1)
+    await worker.tick()
+    await worker.tick()
+    done = (await c.get(url)).json()
+    assert (done["status"], done["failure_reason"], done["attempt"]) == ("done", None, 2)
+    assert (done["pr_url"], done["commit_sha"]) == (task["pr_url"], task["commit_sha"])
+    [(_, body)] = git.comments
+    assert "It made no new commits." in body and "It is right." in body
+    assert "Revise from review" in (await c.get(f"/tasks/{task['id']}")).text  # and it can be revised again
+
+
 @pytest.mark.parametrize("state", ["merged", "closed"])
 async def test_revise_refused_when_the_pr_is_not_open(web, cluster, git, state):
     client, app, settings = web

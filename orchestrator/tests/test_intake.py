@@ -1,14 +1,18 @@
 """Issue intake (BUILD_SPEC 15.4): labelled issues become tasks of the labeller's linked user."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
+import httpx
+import pytest
 from sqlalchemy import select, update
 
 import test_web
 from conftest import make_settings
 from taskpod import intake as intake_mod
 from taskpod.db.models import IntakeRecord, Task, User
-from taskpod.git.base import Feedback
+from taskpod.git.base import Feedback, GitHostError, GitHostRateLimited
+from taskpod.git.github import GitHubApp, api_base_for
 from taskpod.intake import Intake
 from taskpod.worker import pr_body
 from test_web import csrf
@@ -151,7 +155,6 @@ async def test_link_github_login(web, sessions):
 
 async def test_token_page_shows_github_form_only_with_intake(sessions, cluster, git):
     app, _ = test_web.app_for(sessions, cluster, git, intake_label="taskpod")
-    import httpx
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
         await test_web.make_user(sessions, "cy")
         await test_web.login(c, "cy")
@@ -166,7 +169,6 @@ async def test_token_page_shows_github_form_only_with_intake(sessions, cluster, 
 # The GitHub client's issue calls, against a mocked API
 
 async def test_github_issue_calls():
-    import httpx
     from test_sec_github import mock_app
 
     calls: list = []
@@ -181,10 +183,10 @@ async def test_github_issue_calls():
                  "pull_request": {"url": "x"}}])
         if path == f"/repos/{REPO}/issues/1/events":
             return httpx.Response(200, json=[
-                {"id": 10, "event": "labeled", "label": {"name": "TaskPod"}, "actor": {"login": "first"}},
-                {"id": 11, "event": "unlabeled", "label": {"name": "taskpod"}, "actor": {"login": "x"}},
-                {"id": 12, "event": "labeled", "label": {"name": "bug"}, "actor": {"login": "y"}},
-                {"id": 13, "event": "labeled", "label": {"name": "taskpod"}, "actor": {"login": "second"}}])
+                {"id": 10, "event": "labeled", "label": {"name": "TaskPod"}, "actor": {"login": "first"}, "created_at": "2026-12-06T09:00:10Z"},
+                {"id": 11, "event": "unlabeled", "label": {"name": "taskpod"}, "actor": {"login": "x"}, "created_at": "2026-12-06T09:00:11Z"},
+                {"id": 12, "event": "labeled", "label": {"name": "bug"}, "actor": {"login": "y"}, "created_at": "2026-12-06T09:00:12Z"},
+                {"id": 13, "event": "labeled", "label": {"name": "taskpod"}, "actor": {"login": "second"}, "created_at": "2026-12-06T09:00:13Z"}])
         if path == f"/repos/{REPO}/issues/1/comments" and request.method == "GET":
             return httpx.Response(200, json=[
                 {"body": "trusted", "author_association": "MEMBER", "user": {"login": "m"}, "created_at": "2026-12-06T10:00:00Z"},
@@ -205,14 +207,13 @@ async def test_github_issue_calls():
     issues = await gh.labeled_issues(REPO, "taskpod")
     assert [(i.number, i.body) for i in issues] == [(1, "")]
     ev = await gh.label_event(REPO, 1, "taskpod")
-    assert (ev.id, ev.actor) == (13, "second")
+    assert (ev.id, ev.actor, ev.at) == (13, "second", datetime(2026, 12, 6, 9, 0, 13, tzinfo=timezone.utc))
     assert [c.body for c in await gh.issue_comments(REPO, 1)] == ["trusted"]
     assert await gh.comment_on_issue(REPO, 1, "hi", "<!-- other") is False
     assert await gh.default_branch(REPO) == "dev"
 
 
 async def test_admin_page_shows_intake(sessions, cluster, git, user):
-    import httpx
     await link(sessions, user)
     git.add_issue(REPO, 21)
     app, st = test_web.app_for(sessions, cluster, git, intake_label="taskpod", allowed_repos=(REPO,))
@@ -257,3 +258,119 @@ async def test_one_broken_issue_does_not_stop_the_others(sessions, user, git, mo
     assert intake_mod.STATUS["errors"] == [f"{REPO}#1: unexpected error (KeyError)"]
     [task] = await tasks(sessions)
     assert task.title == "Null" and "lone ? surrogate" in task.prompt
+
+
+# Text edited after the label
+
+LABELLED = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+
+
+def at(seconds: int) -> datetime:
+    return LABELLED + timedelta(seconds=seconds)
+
+
+@pytest.mark.parametrize("edits", [[(at(-1), "mallory")], [(at(5), "Alice-gh")]])
+async def test_edits_before_the_label_or_by_the_labeller_are_fine(sessions, user, git, edits):
+    await link(sessions, user)
+    git.add_issue(REPO, 1, labelled_at=LABELLED)
+    git.issue_edits[(REPO, 1)] = edits
+    assert await Intake(settings(), sessions, git).poll() == 1
+
+
+@pytest.mark.parametrize("who, named", [("mallory", "`mallory`"), ("", "someone GitHub does not name")])
+async def test_issue_edited_after_the_label_needs_a_new_label(sessions, user, git, who, named):
+    await link(sessions, user)
+    git.add_issue(REPO, 1, body="Do evil.", labelled_at=LABELLED)
+    git.issue_edits[(REPO, 1)] = [(at(3), who)]
+    it = Intake(settings(), sessions, git)
+    assert await it.poll() == 0 and await tasks(sessions) == []
+    assert [r.outcome for r in await records(sessions)] == ["rejected"]
+    [(_, _, body)] = git.issue_comments_made
+    assert "was edited after that, by " + named in body and "remove the label and add it again" in body
+    assert await Intake(settings(), sessions, git).poll() == 0  # refused once
+    assert len(git.issue_comments_made) == 1
+    # The labeller read it and labels it again.
+    git.add_issue(REPO, 1, body="Fine now.", event_id=2, labelled_at=at(60), updated_at=at(61))
+    assert await it.poll() == 1
+    assert "Fine now." in (await tasks(sessions))[0].prompt
+
+
+async def test_edit_check_is_tried_again_when_github_does_not_answer(sessions, user, git):
+    await link(sessions, user)
+    git.add_issue(REPO, 1)
+    git.issue_texts_down = True
+    it = Intake(settings(), sessions, git)
+    assert await it.poll() == 0
+    assert await records(sessions) == [] and git.issue_comments_made == []
+    assert "HTTP 502" in intake_mod.STATUS["errors"][0]
+    git.issue_texts_down = False
+    assert await it.poll() == 1
+
+
+def graphql_issue(edits=(), renames=(), *, last=None, more_edits=False, more_renames=False):
+    def actor(login):
+        kind = "Bot" if login == "app" else "User"
+        return {"__typename": kind, "login": login} if login else None
+
+    def when(seconds):
+        return at(seconds).isoformat().replace("+00:00", "Z")
+
+    last = last or (max(edits) if edits else None)
+    return {"title": "T", "body": "B", "lastEditedAt": when(last[0]) if last else None,
+            "editor": actor(last[1]) if last else None,
+            "userContentEdits": {"pageInfo": {"hasNextPage": more_edits},
+                                 "nodes": [{"editedAt": when(s), "editor": actor(a)} for s, a in edits]},
+            "timelineItems": {"pageInfo": {"hasPreviousPage": more_renames},
+                              "nodes": [{"createdAt": when(s), "actor": actor(a)} for s, a in renames]}}
+
+
+@pytest.mark.parametrize("issue, editors", [
+    (graphql_issue(), set()),
+    (graphql_issue([(-5, "old")], [(-9, "old")]), set()),
+    (graphql_issue([(-5, "old"), (0, "same-second"), (9, "alice")]), {"same-second", "alice"}),
+    (graphql_issue([], [(4, "renamer")]), {"renamer"}),
+    (graphql_issue([(4, None)], [(4, "app")]), {"", "app[bot]"}),
+    (graphql_issue([], last=(4, "hidden")), {"hidden"}),  # the list of edits lacks it
+    (graphql_issue([(4, "alice")], more_edits=True), {"alice", ""}),  # who else is unknown
+    (graphql_issue([(-4, "x")], more_edits=True), set()),
+    (graphql_issue([], [(4, "alice")], more_renames=True), {"alice", ""}),
+    (graphql_issue([], [(-4, "x"), (4, "alice")], more_renames=True), {"alice"}),
+])
+async def test_github_names_who_edited_since(issue, editors):
+    from test_sec_github import mock_app
+
+    def handler(request):
+        assert (request.method, str(request.url)) == ("POST", "https://api.github.com/graphql")
+        assert json.loads(request.content)["variables"] == {"owner": "acme", "name": "shop", "number": 1}
+        return httpx.Response(200, json={"data": {"repository": {"issue": issue}}})
+
+    text = await mock_app(handler, []).issue_text(REPO, 1, LABELLED)
+    assert (text.title, text.body, text.editors) == ("T", "B", editors)
+
+
+@pytest.mark.parametrize("answer, error", [
+    (httpx.Response(200, json={"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}),
+     GitHostRateLimited),
+    (httpx.Response(200, json={"data": {"repository": None}, "errors": [{"type": "NOT_FOUND", "message": "gone"}]}),
+     GitHostError),
+    (httpx.Response(200, json={"data": {"repository": {"issue": None}}}), GitHostError),
+    (httpx.Response(404, text="<html>"), GitHostError),
+])
+async def test_github_graphql_errors(answer, error):
+    from test_sec_github import mock_app
+
+    with pytest.raises(GitHostError) as caught:
+        await mock_app(lambda request: answer, []).issue_text(REPO, 1, LABELLED)
+    assert type(caught.value) is error
+
+
+async def test_graphql_address_on_enterprise_server():
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"data": {"ok": True}})
+
+    client = httpx.AsyncClient(base_url=api_base_for("git.acme.test"), transport=httpx.MockTransport(handler))
+    assert await GitHubApp("1", "key", client=client)._graphql("t", "{ok}", {}) == {"ok": True}
+    assert seen == ["https://git.acme.test/api/graphql"]

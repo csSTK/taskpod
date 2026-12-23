@@ -200,6 +200,8 @@ class FakeGit:
         self.ruleset_views: dict[str, list] = {}  # repo -> RulesetAccess, as this App sees them
         self.issues: dict = {}
         self.label_events: dict = {}
+        self.issue_edits: dict = {}  # (repo, number) -> [(when, login or "")]
+        self.issue_texts_down = False
         self.issue_comment_list: dict = {}
         self.issue_comments_made: list[tuple[str, int, str]] = []
         self.issues_write = True
@@ -210,7 +212,7 @@ class FakeGit:
 
     # Issue intake: repo -> issues; (repo, number) -> label event; comments made on issues
     def add_issue(self, repo: str, number: int, *, title="Fix the footer", body="The footer is wrong.",
-                  actor: str | None = "alice-gh", event_id: int | None = None, updated_at=None):
+                  actor: str | None = "alice-gh", event_id: int | None = None, updated_at=None, labelled_at=None):
         from taskpod.git.base import Issue, LabelEvent
 
         self.issues.setdefault(repo, [])
@@ -218,7 +220,17 @@ class FakeGit:
         self.issues[repo].append(Issue(repo=repo, number=number, title=title, body=body,
                                        url=f"https://github.com/{repo}/issues/{number}",
                                        updated_at=updated_at or utcnow()))
-        self.label_events[(repo, number)] = LabelEvent(id=event_id or 1000 + number, actor=actor) if actor else None
+        self.label_events[(repo, number)] = (
+            LabelEvent(id=event_id or 1000 + number, actor=actor, at=labelled_at or utcnow()) if actor else None)
+
+    async def issue_text(self, repo: str, number: int, since):
+        from taskpod.git.base import IssueText
+
+        if self.issue_texts_down:
+            raise GitHostUnavailable("POST /graphql (HTTP 502)")
+        [issue] = [i for i in self.issues[repo] if i.number == number]
+        edits = self.issue_edits.get((repo, number), [])
+        return IssueText(title=issue.title, body=issue.body, editors=frozenset(who for at, who in edits if at >= since))
 
     async def labeled_issues(self, repo: str, label: str):
         from taskpod.git.base import GitHostError

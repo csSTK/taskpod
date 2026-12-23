@@ -88,6 +88,23 @@ async def test_a_finished_revision_clears_the_warning_but_a_merge_fix_does_not(s
         assert (await load(sessions, task_id)).gate_failed is expected
 
 
+async def test_a_merge_fix_without_commits_still_fails(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await stop(worker, cluster, sessions, task_id, implemented=True)
+    async with sessions() as s, s.begin():
+        t = await s.get(Task, task_id)
+        t.status, t.merge_state, t.job_name, t.attempt = "queued", MergeState.FIXING, None, 2
+        t.continue_branch = t.work_branch
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    cluster.start_pod(name)
+    cluster.terminate(name, json.dumps({"result": "no_changes"}), exit_code=1)
+    await worker.tick()
+    task = await load(sessions, task_id)
+    assert (task.status, task.failure_reason) == ("failed", "no_changes")
+
+
 async def test_pages_say_that_the_checks_did_not_pass(web, cluster, git):
     client, app, settings = web
     c = await client("draft-a", token=True)

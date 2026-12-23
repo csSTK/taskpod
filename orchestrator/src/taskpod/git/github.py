@@ -18,8 +18,8 @@ import httpx
 import jwt
 
 from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, AppNotInstalled, CheckFailure, CheckStatus,
-                              Commit, Comparison, Feedback, GitHostError, GitHostRateLimited, GitHostUnavailable, Issue, LabelEvent,
-                              MergeRefused, PullRequestSpec, PullRequestState, PushRules, Release, RulesetAccess,
+                              Commit, Comparison, Feedback, GitHostError, GitHostRateLimited, GitHostUnavailable, Issue,
+                              IssueText, LabelEvent, MergeRefused, PullRequestSpec, PullRequestState, PushRules, Release, RulesetAccess,
                               valid_ref_name)
 
 log = logging.getLogger("taskpod.github")
@@ -109,6 +109,44 @@ def _retry_after(resp: httpx.Response) -> float:
     except ValueError:
         pass
     return min(3600.0, max(60.0, seconds))
+
+
+# Everything in one query, so that no edit falls between reading the text and reading its edits. The
+# newest renames: they are listed oldest first.
+_ISSUE_TEXT = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      title body lastEditedAt
+      editor { __typename login }
+      userContentEdits(first: 100) { pageInfo { hasNextPage } nodes { editedAt editor { __typename login } } }
+      timelineItems(last: 100, itemTypes: [RENAMED_TITLE_EVENT]) {
+        pageInfo { hasPreviousPage }
+        nodes { ... on RenamedTitleEvent { createdAt actor { __typename login } } }
+      }
+    }
+  }
+}"""
+
+
+def _editors(issue: dict, since: datetime) -> frozenset[str]:
+    """Who edited the body or title at or after `since`: logins, "" for someone GitHub does not name."""
+    def login(actor: dict | None) -> str:
+        name = str((actor or {}).get("login") or "")
+        # As REST writes it, so that an App is never taken for the user of the same name.
+        return f"{name}[bot]" if name and (actor or {}).get("__typename") == "Bot" else name
+
+    body, titles = issue["userContentEdits"], issue["timelineItems"]
+    edits = [(datetime.fromisoformat(e["editedAt"]), login(e.get("editor"))) for e in body["nodes"] if e]
+    renames = [(datetime.fromisoformat(e["createdAt"]), login(e.get("actor"))) for e in titles["nodes"] if e]
+    if issue.get("lastEditedAt"):
+        last = datetime.fromisoformat(issue["lastEditedAt"])
+        edits.append((last, login(issue.get("editor"))))
+        if body["pageInfo"]["hasNextPage"] or None in body["nodes"]:  # not all of the edits are here
+            edits.append((last, ""))
+    if titles["pageInfo"]["hasPreviousPage"] and (not renames or min(renames)[0] >= since):
+        renames.append((since, ""))
+    return frozenset(who for at, who in edits + renames if at >= since)
 
 
 class GitHubApp:
@@ -413,8 +451,41 @@ class GitHubApp:
         latest = None
         for e in await self._list(f"/repos/{repo}/issues/{number}/events", token):
             if e.get("event") == "labeled" and str((e.get("label") or {}).get("name", "")).lower() == label.lower():
-                latest = LabelEvent(id=int(e["id"]), actor=str((e.get("actor") or {}).get("login") or ""))
+                latest = LabelEvent(id=int(e["id"]), actor=str((e.get("actor") or {}).get("login") or ""),
+                                    at=datetime.fromisoformat(e["created_at"]))
         return latest
+
+    async def _graphql(self, token: str, query: str, variables: dict) -> dict:
+        """The `data` of a GraphQL query. GitHub answers errors, its rate limits too, with HTTP 200."""
+        # Next to the REST API; GitHub Enterprise Server has them at /api/v3 and /api/graphql.
+        url = str(self._client.base_url).rstrip("/").removesuffix("/v3") + "/graphql"
+        resp = await self._request("POST", url, token, json={"query": query, "variables": variables})
+        try:
+            answer = resp.json()
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict):
+            answer = {}
+        errors = answer.get("errors")
+        if resp.status_code == 200 and not errors and answer.get("data"):
+            return answer["data"]
+        first = errors[0] if isinstance(errors, list) and errors and isinstance(errors[0], dict) else {}
+        problem = str(first.get("message") or _message(resp))[:300]
+        problem = f"GitHub's GraphQL API did not answer (HTTP {resp.status_code}) {problem}".strip()
+        if errors and (resp.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in resp.headers
+                       or first.get("type") == "RATE_LIMITED" or "rate limit" in problem.lower()):
+            raise GitHostRateLimited(problem, _retry_after(resp))
+        raise GitHostError(problem)
+
+    async def issue_text(self, repo: str, number: int, since: datetime) -> IssueText:
+        token = await self._installation_token(repo, {"issues": "read"})
+        owner, name = repo.split("/", 1)
+        data = await self._graphql(token, _ISSUE_TEXT, {"owner": owner, "name": name, "number": number})
+        issue = (data.get("repository") or {}).get("issue")
+        if not issue:
+            raise GitHostError(f"could not read issue #{number} of {repo}")
+        return IssueText(title=str(issue["title"] or ""), body=str(issue["body"] or ""),
+                         editors=_editors(issue, since))
 
     async def issue_comments(self, repo: str, number: int) -> list[Feedback]:
         token = await self._installation_token(repo, {"issues": "read"})
