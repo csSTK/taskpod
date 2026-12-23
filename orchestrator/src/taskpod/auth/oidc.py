@@ -1,8 +1,8 @@
 """OIDC login (BUILD_SPEC section 14): authorization code flow with PKCE.
 
 The user record is created on the first login from `sub`, `email` and `name`. The first user to
-log in becomes an admin when there is no admin yet, or when only local accounts exist (they cannot
-log in here): an install that switched from local accounts needs a new admin.
+log in becomes an admin when there is no admin yet. An install that switched from local accounts has
+one, who cannot log in here: `taskpod set-admin` gives the role to an OIDC user then.
 """
 
 from __future__ import annotations
@@ -96,9 +96,7 @@ async def oidc_callback(request: Request):
     async with request.app.state.sessions() as s, s.begin():
         user = (await s.execute(select(User).where(User.subject == subject))).scalar_one_or_none()
         if user is None:
-            admin = (await s.execute(select(User.id).where(User.is_admin.is_(True)).limit(1))).first()
-            oidc_user = (await s.execute(select(User.id).where(User.password_hash.is_(None)).limit(1))).first()
-            first_admin = admin is None or oidc_user is None
+            first_admin = (await s.execute(select(User.id).where(User.is_admin.is_(True)).limit(1))).first() is None
             user = User(id=uuid.uuid4(), subject=subject, email=email,
                         display_name=str(claims.get("name") or email or subject), is_admin=first_admin)
             s.add(user)

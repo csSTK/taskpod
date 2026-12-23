@@ -272,9 +272,10 @@ async def test_turn_the_cluster_refuses_ends_with_an_error(sessions, user, clust
     await worker.tick()
     assert (await _load(sessions, sid))[0].status == "queued"  # may pass: tried again
     status = 403
+    next(iter(worker._kube_retries.values())).next_at = 0
     await worker.tick()
     sc, msgs = await _load(sessions, sid)
-    assert sc.status == "idle" and msgs[-1].role == "error" and "HTTP 403 Forbidden" in msgs[-1].text
+    assert sc.status == "idle" and msgs[-1].role == "error" and "HTTP 403: Forbidden" in msgs[-1].text
 
 
 async def test_busy_chat_can_be_closed(web, cluster, git):

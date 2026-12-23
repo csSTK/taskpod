@@ -269,8 +269,8 @@ the old sessions and API tokens. The password of `admin` comes from the Secret `
 (or your `secrets.existingSecret`): change it there and restart the orchestrator. *Clear* removes a
 GitHub or Jira account that a user linked by mistake.
 
-**Switching from local accounts to OIDC:** the first person who logs in with OIDC becomes admin, so
-do that yourself right after the switch. To make someone else admin, run
+**Switching from local accounts to OIDC:** nobody who logs in with OIDC is admin at first. Log in
+once, then make yourself (or someone else) admin with
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod set-admin <user id>` with
 the user id (`sub`) of your provider; given an email, it prints the user ids that have it.
 

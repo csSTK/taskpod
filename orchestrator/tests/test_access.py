@@ -354,9 +354,10 @@ def oidc_client(app):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver")
 
 
-async def test_first_oidc_login_after_local_accounts_becomes_admin(sessions, cluster, git):
+async def test_oidc_login_after_local_accounts_does_not_become_admin(sessions, cluster, git):
+    """Who logs in first after the switch is chance; the install and its data exist already."""
     await make_user(sessions, "admin", admin=True)
-    for sub, expected in (("first", True), ("second", False)):
+    for sub, expected in (("first", False), ("second", False)):
         app = await oidc_app(sessions, cluster, git, {"sub": sub, "email": f"{sub}@example.com"})
         async with oidc_client(app) as c:
             await c.get("/auth/callback")
