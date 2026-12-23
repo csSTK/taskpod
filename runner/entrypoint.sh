@@ -808,6 +808,7 @@ run_setup() {
   step setup "Run ${SETUP_SCRIPT}"
   log "running ${SETUP_SCRIPT} (at most ${SETUP_TIMEOUT}s)"
   # Into a file, not a pipe: a background process it leaves would keep a pipe open and hang the run.
+  : > "$out"  # tail may start first
   timeout --kill-after=10 "$SETUP_TIMEOUT" bash "$SETUP_SCRIPT" < /dev/null > "$out" 2>&1 &
   BG_PID=$!
   tail -n +1 -f --pid="$BG_PID" "$out" &

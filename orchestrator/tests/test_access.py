@@ -274,7 +274,7 @@ async def test_api_tokens_cannot_manage_users(web):
                  f"/admin/users/{ann.id}/disable", f"/admin/users/{ann.id}/password",
                  f"/admin/users/{ann.id}/links/github/clear", "/admin/github-app"):
         assert (await script.post(path, headers=bearer, data=form)).status_code == 403, path
-    assert (await admin.get("/api/admin/users")).json()["users"][-1]["subject"] == "ann"
+    assert {u["subject"] for u in (await admin.get("/api/admin/users")).json()["users"]} == {"root", "ann"}
 
 
 async def test_an_admin_cannot_reset_their_own_mfa(web):

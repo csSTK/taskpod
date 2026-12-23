@@ -1325,7 +1325,7 @@ after the result-mapping change: 8 passed in 10 min 5 s.
 - **Liveness watches progress, not tick length.** `/healthz` fails after 30 minutes without a finished step. A tick
   over many tasks may take long; one step cannot, because every outside call has a timeout. A database or Git host
   outage does not fail it, since a restart would not help.
-- **A pod never seen running is `pod_error`, not `timeout`.** The time limit still counts from the Job's creation.
+- **A pod never seen running is `pod_error`, not `timeout`.**
 - **No Job without the proxy's address** while NetworkPolicies are on: the pod has no DNS and could only fail. The last
   known address outlives failed lookups, because a Service keeps its ClusterIP.
 - **`unknown` is a preflight status of its own.** A probe that did not report says nothing about NetworkPolicy.
@@ -1430,3 +1430,21 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   otherwise the next poll tries again. For an issue created with the label, any edit by someone other than the creator counts.
 - **"Revision finished, nothing to change" keeps the kind `pr_updated`,** with another text: webhook receivers know the
   existing kinds, and a new one would be dropped by those that filter.
+
+## The time limit starts with the container (2026-12-23)
+
+Replaces the earlier rule that image pull time counts against the limit.
+
+- **The Job's deadline is moved, not replaced.** `activeDeadlineSeconds` counts from the Job's start, so the Job gets
+  time to start + time limit at first, and the loop patches it to the time the pod waited + time limit once the
+  container runs. Kubernetes still enforces the limit, also while the orchestrator is down; at worst (no patch) a hung
+  run lasts longer by what is left of the time to start. The Role needs `patch` on Jobs for this.
+- **The runner counts for itself.** `TASKPOD_TIME_LIMIT_SECONDS` from its own start needs no agreement with the
+  orchestrator's clock. The Job's deadline still compares the node's clock with the control plane's.
+- **`TASKPOD_DEADLINE` stays at Job creation + limit** for runner images that know only that. A later value could lie
+  after the Job's deadline and lose their work. They stop early after a late start until they are rebuilt.
+- **An annotation marks Jobs with the new counting.** Jobs from before the upgrade lack it and keep their deadline; they
+  are not failed after the time to start either.
+- **30 minutes to start, then `pod_error` with the pending reason.** Busy small clusters and autoscaling need more than a
+  few minutes. Where pods queue longer for other tasks, raise `sandbox.startTimeoutSeconds`.
+- **Chat turns get no `TASKPOD_TIME_LIMIT_SECONDS`:** they save nothing, so stopping them early would only cost time.
