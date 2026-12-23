@@ -12,7 +12,8 @@ import re
 import uuid
 from datetime import timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import String, and_, case, cast, func, or_, select
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -311,11 +312,24 @@ async def test_webhook(settings: Settings, user: User, transport=None) -> None:
         raise ServiceError(422, "webhook_failed", str(exc)) from None
 
 
+async def once(s: AsyncSession, user: User, key: str | None) -> uuid.UUID | None:
+    """The id for what one rendering of a form creates, from the form's one-time `key`: the same for a
+    second submit of it. Holds a lock on that id until the transaction ends, so the second submit
+    waits for the first and then finds what it created. None without a usable key."""
+    try:
+        made = uuid.uuid5(user.id, str(uuid.UUID(key or "")))
+    except ValueError:
+        return None
+    await s.execute(sql_text("SELECT pg_advisory_xact_lock(:k)"),
+                    {"k": int.from_bytes(made.bytes[:8], "big", signed=True)})
+    return made
+
+
 async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, title: str,
                       prompt: str, ticket_key: str | None = None, base_branch: str | None = None,
                       hold: bool = False, start_after: str | None = None, start_when: str | None = None,
-                      git=None) -> Task:
-    """`git`: the Git host to check the base branch with (None: no check)."""
+                      git=None, task_id: uuid.UUID | None = None) -> Task:
+    """`git`: the Git host to check the base branch with (None: no check). `task_id`: from `once`."""
     if user.accepted_notice_at is None:
         raise ServiceError(403, "notice_not_accepted", "Accept the usage notice first.")
     if not user.has_token:
@@ -337,7 +351,7 @@ async def create_task(s: AsyncSession, settings: Settings, user: User, *, repo_n
     await check_base_branch(git, repo_name, base_branch)
     task = await repo.create_task(
         s, user=user, repo=repo_name, title=title[:300], prompt=prompt, pipeline=settings.pipeline_for(repo_name),
-        ticket_key=ticket_key, base_branch=base_branch, hold=hold or bool(dependency),
+        ticket_key=ticket_key, base_branch=base_branch, hold=hold or bool(dependency), task_id=task_id,
     )
     if dependency:
         await _wait_for(s, task, dependency, when)
@@ -352,8 +366,8 @@ MAX_BATCH = 20
 
 async def create_batch(s: AsyncSession, settings: Settings, user: User, *, repos: list[str], title: str, prompt: str,
                        ticket_key: str | None = None, base_branch: str | None = None, hold: bool = False,
-                       git=None) -> list[Task]:
-    """The same task for several repositories, all or none. Each repository gets `base_branch` if
+                       git=None, task_id: uuid.UUID | None = None) -> list[Task]:
+    """The same task for several repositories, all or none; `task_id` is the first one's. Each repository gets `base_branch` if
     it has that branch, else its default branch (the Git host is asked; without one, as given)."""
     names = list(dict.fromkeys((r or "").strip() for r in repos if (r or "").strip()))
     if not names:
@@ -378,7 +392,7 @@ async def create_batch(s: AsyncSession, settings: Settings, user: User, *, repos
     tasks = []
     for name in names:
         task = await create_task(s, settings, user, repo_name=name, title=title, prompt=prompt, ticket_key=ticket_key,
-                                 base_branch=bases[name], hold=hold)
+                                 base_branch=bases[name], hold=hold, task_id=None if tasks else task_id)
         task.batch_id = batch_id
         tasks.append(task)
     audit(log, "batch_submitted", user_id=str(user.id), batch_id=str(batch_id), repos=len(tasks))
@@ -594,19 +608,77 @@ def overlap_json(task: Task) -> dict:
     return {"id": str(task.id), "title": task.title, "status": task.status, "base_branch": task.base_branch}
 
 
-async def visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, limit: int = 200,
-                        offset: int = 0) -> list[Task]:
-    query = select(Task).order_by(Task.created_at.desc(), Task.id).limit(limit).offset(offset)
-    if not (all_users and user.is_admin):
-        query = query.where(Task.user_id == user.id)
+LIST_LIMIT = 200  # tasks in one answer of the list
+
+
+def _pr_merged_sql():
+    """Task.pr_merged as SQL; NULL, which counts as false, when nothing says so."""
+    return or_(Task.pr_state == "merged", Task.merge_state == MergeState.MERGED, Task.merged_at.is_not(None))
+
+
+def _shown_status_sql():
+    """display_status as SQL."""
+    failed = Task.status == TaskStatus.FAILED
+    return case((and_(failed, _pr_merged_sql()), "done"),
+                (and_(failed, Task.dismissed_at.is_not(None)), "dismissed"),
+                (and_(failed, Task.failure_reason.in_(FailureReason.SOFT)), "stopped"),
+                else_=Task.status)
+
+
+def unsettled_sql():
+    """Tasks that are not over for their submitter, however old: unfinished, with an open pull request,
+    or failed with saved work. Every task that inbox.lane keeps regardless of its age is among them."""
+    return or_(
+        Task.status.not_in(TaskStatus.TERMINAL),
+        and_(Task.status == TaskStatus.DONE, Task.pr_url.is_not(None), Task.merged_at.is_(None),
+             func.coalesce(Task.merge_state, "") != MergeState.MERGED,
+             func.coalesce(Task.pr_state, "open") == "open"),
+        and_(Task.status == TaskStatus.FAILED, Task.dismissed_at.is_(None), Task.pr_url.is_(None),
+             Task.continue_branch.is_not(None), Task.branch_deleted_at.is_(None)))
+
+
+def _visible(query, user: User, all_users: bool):
+    return query if all_users and user.is_admin else query.where(Task.user_id == user.id)
+
+
+def _filtered(query, status: str | None, shown: tuple[str, ...] | None, id_prefix: str | None):
+    if status is not None:
+        query = query.where(Task.status == status)
+    if shown is not None:
+        query = query.where(_shown_status_sql().in_(shown))
+    if id_prefix is not None:
+        query = query.where(func.replace(cast(Task.id, String), "-", "").startswith(
+            id_prefix.lower().replace("-", ""), autoescape=True))
+    return query
+
+
+async def visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, limit: int = LIST_LIMIT,
+                        offset: int = 0, status: str | None = None, shown: tuple[str, ...] | None = None,
+                        id_prefix: str | None = None, keep_unsettled: bool = False) -> list[Task]:
+    """The user's tasks (an admin's `all_users`: everyone's), newest first. `status` is the stored
+    status, `shown` a choice of display statuses. `keep_unsettled` adds the older tasks that are not
+    over yet, so that a list without pages never hides one."""
+    query = _filtered(_visible(select(Task), user, all_users), status, shown, id_prefix)
+    order = (Task.created_at.desc(), Task.id)
+    if keep_unsettled:
+        newest = query.with_only_columns(Task.id).order_by(*order).limit(limit)
+        query = query.where(or_(Task.id.in_(newest), unsettled_sql())).order_by(*order)
+    else:
+        query = query.order_by(*order).limit(limit).offset(offset)
     return list((await s.execute(query)).scalars())
 
 
-async def count_visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False) -> int:
-    query = select(func.count()).select_from(Task)
-    if not (all_users and user.is_admin):
-        query = query.where(Task.user_id == user.id)
+async def count_visible_tasks(s: AsyncSession, user: User, *, all_users: bool = False, status: str | None = None,
+                              id_prefix: str | None = None) -> int:
+    query = _filtered(_visible(select(func.count()).select_from(Task), user, all_users), status, None, id_prefix)
     return (await s.execute(query)).scalar_one()
+
+
+async def count_by_shown_status(s: AsyncSession, user: User) -> dict[str, int]:
+    """How many of the user's tasks have each display status."""
+    shown = _visible(select(_shown_status_sql().label("shown")), user, False).subquery()
+    rows = await s.execute(select(shown.c.shown, func.count()).group_by(shown.c.shown))
+    return {status: n for status, n in rows.all()}
 
 
 async def get_task(s: AsyncSession, user: User, task_id: str, *, lock: bool = False) -> Task:
@@ -764,6 +836,7 @@ async def revise_task(s: AsyncSession, settings: Settings, git, user: User, task
         feedback = await git.pull_request_feedback(task.repo, number, task.revised_at)
     except GitHostError as exc:
         raise ServiceError(502, "git_host_error", f"Could not read the pull request: {exc}") from None
+    task.pr_state = None  # it is open, also when it was closed for a while
     instructions = (instructions or "").strip()
     if len(instructions) > revise.MAX_INSTRUCTIONS_CHARS:
         raise ServiceError(422, "invalid_revision", "The instructions are too long.")
@@ -816,6 +889,7 @@ async def request_merge(s: AsyncSession, settings: Settings, git, user: User, ta
                            f"Pull request #{number} now targets {pr.base}, not {task.base_branch}.")
     if not pr.head_sha:
         raise ServiceError(502, "git_host_error", f"Could not read the head commit of pull request #{number}.")
+    task.pr_state = None  # it is open, also when it was closed for a while
     task.merge_state = MergeState.REQUESTED
     task.merge_detail = None
     task.merge_requested_by = user.id
@@ -825,6 +899,24 @@ async def request_merge(s: AsyncSession, settings: Settings, git, user: User, ta
     await repo.add_event(s, task.id, "orchestrator",
                          f"merge of pull request #{number} at {pr.head_sha[:12]} requested by {who}", Redactor())
     audit(log, "merge_requested", user_id=str(user.id), task_id=str(task.id), pr=number, head=pr.head_sha)
+    return task
+
+
+async def check_reopened(s: AsyncSession, git, user: User, task_id: str) -> Task:
+    """Reads a closed pull request again: open pull requests can be revised and merged. Closed ones
+    are not watched (taskpod.prwatch), so the person says when to look."""
+    task = await get_task(s, user, task_id, lock=True)
+    number = pr_number(task.pr_url)
+    if number is None or task.pr_state != "closed":
+        return task
+    try:
+        pr = await git.pull_request(task.repo, number)
+    except GitHostError as exc:
+        raise ServiceError(502, "git_host_error", f"Could not read the pull request: {exc}") from None
+    if pr.state == "open":
+        task.pr_state = None
+    elif pr.state == "merged":
+        task.pr_state, task.merged_at = "merged", task.merged_at or pr.merged_at or repo.now()
     return task
 
 
@@ -915,13 +1007,15 @@ async def _add_user_message(s: AsyncSession, sc: ScopeSession, text: str, upload
 
 async def create_scope(s: AsyncSession, settings: Settings, user: User, *, repo_name: str, message: str,
                        base_branch: str | None = None, git=None,
-                       screenshots: list[tuple[str | None, bytes]] | None = None) -> ScopeSession:
-    """`screenshots`: (file name, bytes) of images attached to the first message (BUILD_SPEC 15.2)."""
+                       screenshots: list[tuple[str | None, bytes]] | None = None,
+                       scope_id: uuid.UUID | None = None) -> ScopeSession:
+    """`screenshots`: (file name, bytes) of images attached to the first message (BUILD_SPEC 15.2).
+    `scope_id`: from `once`."""
     repo_name, base_branch = _check_repo_and_branch(settings, user, repo_name, base_branch)
     text = _message_text(message)
     uploads = _screenshots(screenshots)
     await check_base_branch(git, repo_name, base_branch)
-    sc = ScopeSession(id=uuid.uuid4(), user_id=user.id, repo=repo_name, base_branch=base_branch,
+    sc = ScopeSession(id=scope_id or uuid.uuid4(), user_id=user.id, repo=repo_name, base_branch=base_branch,
                       status=ScopeStatus.QUEUED, turn=0)
     s.add(sc)
     await s.flush()
