@@ -21,7 +21,7 @@ from taskpod import (accounts, attachments, dashboard, inbox, intake, jira, noti
 from taskpod import repos as repos_mod
 from taskpod import scope as scope_mod
 from taskpod import service, vault
-from taskpod.api.routes import IdPath, SlotPath, screenshot_response
+from taskpod.api.routes import IdPath, SlotPath, screenshot_response, target_args
 from taskpod.auth import local, mfa, sessions
 from taskpod.db import repo
 from taskpod.db.models import IntakeRecord, MergeState, ScopeStatus, TaskStatus, User
@@ -262,6 +262,7 @@ async def inbox_page(request: Request, status: str | None = None):
         user = await page_user(request, s)
         tasks = await service.visible_tasks(s, user)
         lanes = inbox.build(tasks, repo.now())
+        await s.commit()  # gives the connection back while GitHub may be asked
         repos = await request.app.state.repos.available()
         return render(request, "inbox.html", user, lanes=lanes, headline=inbox.headline(lanes),
                       explain=inbox.explain,
@@ -282,6 +283,7 @@ async def tasks_page(request: Request, status: str = "all"):
 
 async def _render_new_task(request: Request, s, user: User, *, form: dict | None = None, status: int = 200,
                            **extra) -> HTMLResponse:
+    await s.commit()  # gives the connection back while GitHub may be asked
     return render(request, "new_task.html", user, form=form, status=status,
                   repos=await request.app.state.repos.available(),
                   candidates=await service.dependency_candidates(s, user),
@@ -314,24 +316,31 @@ def _getting_started(request: Request, user: User, repos: list[str], task_count:
 async def tasks_submit(request: Request):
     form = await _form(request)
     async with _db(request) as s:
+        user = await page_user(request, s)
+    async with _db(request) as s:
         try:
+            also = [str(r) for r in form.getlist("also_repos") if str(r) != str(form.get("repo", ""))]
+            if also:  # a batch: the same task in every picked repository (BUILD_SPEC 9, "Batch")
+                if _start_after(form)["start_after"]:
+                    raise ServiceError(422, "invalid_task", "Start after works for one repository at a time.")
+                targets = await service.batch_targets(*target_args(request), user, [str(form.get("repo", ""))] + also,
+                                                      _base_branch(form))
+            else:
+                repo_name = await service.task_target(*target_args(request), user, str(form.get("repo", "")),
+                                                      _base_branch(form))
             async with s.begin():
                 user = await page_user(request, s)
-                also = [str(r) for r in form.getlist("also_repos") if str(r) != str(form.get("repo", ""))]
-                if also:  # a batch: the same task in every picked repository (BUILD_SPEC 9, "Batch")
-                    if _start_after(form)["start_after"]:
-                        raise ServiceError(422, "invalid_task", "Start after works for one repository at a time.")
+                if also:
                     tasks = await service.create_batch(
-                        s, request.app.state.settings, user, repos=[str(form.get("repo", ""))] + also,
+                        s, request.app.state.settings, user, targets=targets,
                         title=_title(form), prompt=str(form.get("prompt", "")),
-                        ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
-                        hold="hold" in form, git=request.app.state.git)
+                        ticket_key=str(form.get("ticket_key", "")), hold="hold" in form)
                     return back(f"/tasks/{tasks[0].id}")
                 task = await service.create_task(
-                    s, request.app.state.settings, user, repo_name=str(form.get("repo", "")),
+                    s, request.app.state.settings, user, repo_name=repo_name,
                     title=_title(form), prompt=str(form.get("prompt", "")),
                     ticket_key=str(form.get("ticket_key", "")), base_branch=_base_branch(form),
-                    hold="hold" in form, git=request.app.state.git, **_start_after(form))
+                    hold="hold" in form, **_start_after(form))
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
             if exc.code in ("csrf", "notice_not_accepted"):
@@ -375,13 +384,17 @@ async def template_save(request: Request):
     """Save the task form as a template (the form's own fields, plus `template_name`)."""
     form = await _form(request)
     async with _db(request) as s:
+        await page_user(request, s)
+    repo_name = str(form.get("repo", "")).strip()
+    repo_name = await request.app.state.repos.canonical(repo_name) if repo_name else None
+    async with _db(request) as s:
         try:
             async with s.begin():
                 user = await page_user(request, s)
                 await service.create_template(
                     s, request.app.state.settings, user, name=str(form.get("template_name", "")),
                     title=str(form.get("title", "")), prompt=str(form.get("prompt", "")),
-                    repo_name=str(form.get("repo", "")) or None, base_branch=str(form.get("base_branch", "")) or None,
+                    repo_name=repo_name, base_branch=str(form.get("base_branch", "")) or None,
                     shared=form.get("template_shared") == "on")
         except ServiceError as exc:
             if exc.code == "csrf":
@@ -430,6 +443,12 @@ def _start_after(form) -> dict:
 
 @router.get("/tasks/{task_id}")
 async def task_page(request: Request, task_id: str):
+    return await _render_task(request, task_id)
+
+
+async def _render_task(request: Request, task_id: str, *, status: int = 200, **extra) -> HTMLResponse:
+    """The task page; `extra`: `merge_error` and `merge_head` when the PR's head is not the commit
+    the admin asked to merge."""
     async with _db(request) as s:
         user = await page_user(request, s)
         task = await service.get_task(s, user, task_id)
@@ -446,7 +465,7 @@ async def task_page(request: Request, task_id: str):
         shots, scope_id = [], None
         if task.user_id == user.id:  # screenshots, like chats, are only the submitter's
             scope_id, shots = await service.task_screenshots(s, task)
-        return render(request, "task.html", user, task=task, questions=questions,
+        return render(request, "task.html", user, status=status, task=task, questions=questions, **extra,
                       screenshots=shots, scope_id=scope_id,
                       dependency=await service.dependency_of(s, task), dependents=dependents, overlaps=overlaps,
                       batch=await service.batch_of(s, task),
@@ -549,18 +568,28 @@ async def task_rerun(request: Request, task_id: str):
 @router.post("/tasks/{task_id}/revise")
 async def task_revise(request: Request, task_id: str):
     form = await _form(request)
-    async with _db(request) as s, s.begin():
+    async with _db(request) as s:
         user = await page_user(request, s)
-        await service.revise_task(s, request.app.state.settings, request.app.state.git, user, task_id,
-                                  str(form.get("instructions", "")))
+    await service.request_revision(request.app.state.sessions, request.app.state.settings, request.app.state.git,
+                                   user, task_id, str(form.get("instructions", "")))
     return back(f"/tasks/{task_id}")
 
 
 @router.post("/tasks/{task_id}/merge")
 async def task_merge(request: Request, task_id: str):
-    async with _db(request) as s, s.begin():
+    async with _db(request) as s:
         user = await page_user(request, s)
-        await service.request_merge(s, request.app.state.settings, request.app.state.git, user, task_id)
+    form = await sessions.read_form(request)
+    # The commit the page showed. A page from before it had the field sends none.
+    head = str(form["head_sha"]) if "head_sha" in form else None
+    try:
+        await service.request_merge(request.app.state.sessions, request.app.state.settings, request.app.state.git,
+                                    user, task_id, head)
+    except ServiceError as exc:
+        if exc.code != "head_moved":
+            raise
+        return await _render_task(request, task_id, status=exc.status, merge_error=exc.message,
+                                  merge_head=exc.details["head_sha"])
     return back(f"/tasks/{task_id}")
 
 
@@ -601,7 +630,9 @@ async def _form_screenshots(form) -> list[tuple[str, bytes]]:
 async def scopes_page(request: Request):
     async with _db(request) as s:
         user = await page_user(request, s)
-        return render(request, "scopes.html", user, scopes=await service.list_scopes(s, user),
+        scopes = await service.list_scopes(s, user)
+        await s.commit()  # gives the connection back while GitHub may be asked
+        return render(request, "scopes.html", user, scopes=scopes,
                       repos=await request.app.state.repos.available())
 
 
@@ -609,12 +640,16 @@ async def scopes_page(request: Request):
 async def scope_create(request: Request):
     form = await _form(request)
     async with _db(request) as s:
+        user = await page_user(request, s)
+    async with _db(request) as s:
         try:
+            repo_name = await service.scope_target(*target_args(request), user, str(form.get("repo", "")),
+                                                   _base_branch(form))
             async with s.begin():
                 user = await page_user(request, s)
                 sc = await service.create_scope(s, request.app.state.settings, user,
-                                                repo_name=str(form.get("repo", "")), message=str(form.get("message", "")),
-                                                base_branch=_base_branch(form), git=request.app.state.git,
+                                                repo_name=repo_name, message=str(form.get("message", "")),
+                                                base_branch=_base_branch(form),
                                                 screenshots=await _form_screenshots(form))
             return back(f"/scope/{sc.id}")
         except ServiceError as exc:
@@ -622,7 +657,9 @@ async def scope_create(request: Request):
                 raise
             async with _db(request) as s2:
                 user = await page_user(request, s2)
-                return render(request, "scopes.html", user, scopes=await service.list_scopes(s2, user),
+                scopes = await service.list_scopes(s2, user)
+                await s2.commit()
+                return render(request, "scopes.html", user, scopes=scopes,
                               repos=await request.app.state.repos.available(), error=exc.message,
                               form=_form_after_error(form), suggestion=exc.details.get("suggestion"),
                               status=exc.status)
@@ -644,7 +681,7 @@ async def _render_scope(request: Request, s, user: User, scope_id: str, *, statu
     overlaps, candidates = [], []
     if not sc.task_id:
         overlaps = await service.overlapping_tasks(s, user, sc.repo, sc.base_branch)
-        candidates = [t for t in await service.dependency_candidates(s, user) if t.repo == sc.repo]
+        candidates = [t for t in await service.dependency_candidates(s, user) if t.repo.lower() == sc.repo.lower()]
     return render(request, "scope.html", user, scope=sc, messages=messages, draft=draft,
                   screenshots=await service.scope_screenshots(s, sc),
                   overlaps=overlaps, candidates=candidates,
@@ -690,14 +727,19 @@ async def scope_close(request: Request, scope_id: str):
 async def scope_task(request: Request, scope_id: str):
     form = await _form(request)
     async with _db(request) as s:
+        user = await page_user(request, s)
+    async with _db(request) as s:
         try:
+            repo_name = await service.scope_task_target(
+                request.app.state.sessions, *target_args(request), user, scope_id,
+                str(form.get("base_branch_fix") or "") or None)
             async with s.begin():
                 user = await page_user(request, s)
                 task = await service.task_from_scope(
                     s, request.app.state.settings, user, scope_id,
                     title=str(form["title"]) if "title" in form else None,
                     prompt=str(form["prompt"]) if "prompt" in form else None, hold="hold" in form,
-                    base_branch=str(form.get("base_branch_fix") or "") or None, git=request.app.state.git,
+                    base_branch=str(form.get("base_branch_fix") or "") or None, repo_name=repo_name,
                     **_start_after(form))
             return back(f"/tasks/{task.id}")
         except ServiceError as exc:
@@ -1038,6 +1080,7 @@ async def token_account_delete(request: Request, slot: SlotPath):
 
 async def _render_releases(request: Request, s, user: User, *, status: int = 200, **extra) -> HTMLResponse:
     settings = request.app.state.settings
+    await s.commit()  # gives the connection back while GitHub is asked
     return render(request, "releases.html", user, status=status,
                   overviews=await releases.overviews(settings, request.app.state.git),
                   history=await releases.history(s), **extra)
@@ -1087,12 +1130,14 @@ async def _render_admin(request: Request, s, user: User, *, refresh: bool = Fals
                                         offset=(page - 1) * ADMIN_TASKS_PER_PAGE)
     task_pages = {"page": page, "pages": pages, "total": total, "first": (page - 1) * ADMIN_TASKS_PER_PAGE + 1,
                   "last": (page - 1) * ADMIN_TASKS_PER_PAGE + len(tasks)}
+    await s.commit()  # gives the connection back while the cluster and GitHub are asked
     report = await request.app.state.preflight_report()
+    repositories = await request.app.state.repos.overview(report, refresh=refresh)
     return render(request, "admin.html", user, users=await service.list_users(s), tasks=tasks,
                   task_pages=task_pages, intake_status=intake.STATUS, intake_recent=await _intake_recent(s), jira_status=jira.STATUS,
                   task_usage=await usage.list_figures(s, [t.id for t in tasks]),
                   usage_summary=await usage.summary(s, repo.now(), request.app.state.settings),
-                  preflight=report, repositories=await request.app.state.repos.overview(report, refresh=refresh),
+                  preflight=report, repositories=repositories,
                   git_host=request.app.state.settings.git_host, github_app=_github_app(request),
                   status=status, **extra)
 
@@ -1204,25 +1249,46 @@ async def admin_github_app_start(request: Request):
 @router.get("/admin/github-app/callback")
 async def admin_github_app_callback(request: Request, code: str = "", state: str = ""):
     async with _db(request) as s:
+        user = await page_user(request, s, admin=True)
+    if not app_setup.take_state(request.session, state):
+        raise ServiceError(400, "bad_state", "This link does not belong to a GitHub App you started "
+                                             "creating here. Start again from the admin page.")
+    git = request.app.state.git
+    if getattr(git, "configured", True):
+        raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
+    try:
+        created = await app_setup.convert(request.app.state.settings.git_host, code,
+                                          getattr(request.app.state, "github_http", None),
+                                          api_host=request.app.state.settings.git_api_host)
+    except app_setup.SetupError as exc:
+        raise ServiceError(502, "app_setup_failed", str(exc)) from None
+    async with _db(request) as s:
         async with s.begin():
-            user = await page_user(request, s, admin=True)
-            if not app_setup.take_state(request.session, state):
-                raise ServiceError(400, "bad_state", "This link does not belong to a GitHub App you started "
-                                                     "creating here. Start again from the admin page.")
-            git = request.app.state.git
-            if getattr(git, "configured", True):
-                raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
-            try:
-                created = await app_setup.convert(request.app.state.settings.git_host, code,
-                                                  getattr(request.app.state, "github_http", None),
-                                                  api_host=request.app.state.settings.git_api_host)
-            except app_setup.SetupError as exc:
-                raise ServiceError(502, "app_setup_failed", str(exc)) from None
             await git.save(s, app_id=created["app_id"], slug=created["slug"], html_url=created["html_url"],
                            owner=created["owner"], pem=created["pem"], user_id=user.id)
         audit(log, "github_app_created", user_id=str(user.id), app_id=created["app_id"], slug=created["slug"])
     request.app.state.repos.reset()
     return back("/admin?app_created=1#github-app")
+
+
+@router.post("/admin/github-app/forget")
+async def admin_github_app_forget(request: Request):
+    """Drops the App created on this page, so another one can be created."""
+    form = await _form(request)
+    git = request.app.state.git
+    async with _db(request) as s:
+        user = await page_user(request, s, admin=True)
+        stored = getattr(git, "stored", None)
+        if stored is None or stored.source != "database":
+            raise ServiceError(409, "no_stored_app", "There is no GitHub App created on this page to forget. One from "
+                                                     "the Helm values is changed there (git.githubApp).")
+        if form.get("confirm") != "on":
+            return await _render_admin(request, s, user, status=422,
+                                       app_error="Tick the box to confirm that Taskpod should forget the GitHub App.")
+    await git.forget()
+    request.app.state.repos.reset()
+    audit(log, "github_app_forgotten", user_id=str(user.id), app_id=stored.app_id, slug=stored.slug)
+    return back("/admin#github-app")
 
 
 @router.get("/admin/repositories/{owner}/{name}/{ruleset}.json")

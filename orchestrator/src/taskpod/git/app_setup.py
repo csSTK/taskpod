@@ -22,7 +22,7 @@ import uuid
 from dataclasses import dataclass
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from taskpod import vault
 from taskpod.db.models import GitHubAppRow
@@ -136,6 +136,15 @@ class AppProvider:
             self._use(row, pem)
             if old is not None:
                 await old.aclose()
+
+    async def forget(self) -> None:
+        """Delete the App stored in the database and stop using it. An App from Helm values stays."""
+        if self.from_values or self._sessions is None:
+            return
+        async with self._sessions() as s, s.begin():
+            await s.execute(delete(GitHubAppRow))
+        # Not closed: a request or the reconcile loop may be in the middle of a call.
+        self._app, self.stored = None, None
 
     async def aclose(self) -> None:
         if self._app is not None:

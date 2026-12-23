@@ -193,6 +193,10 @@ async def test_github_issue_calls():
                  "user": {"login": "bot"}, "created_at": "2026-12-06T10:02:00Z"}])
         if path == f"/repos/{REPO}/issues/1/comments" and request.method == "POST":
             return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+        if path == f"/repos/{REPO}/collaborators/m/permission":
+            return httpx.Response(200, json={"permission": "write"})
+        if path == f"/repos/{REPO}/collaborators/o/permission":
+            return httpx.Response(200, json={"permission": "read"})
         if path == f"/repos/{REPO}":
             return httpx.Response(200, json={"default_branch": "dev"})
         raise AssertionError(path)

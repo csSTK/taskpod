@@ -74,7 +74,8 @@ installation uses its own GitHub App; Taskpod can create it for you.
    *Issues: read and write* (issue intake), *Checks: read*, *Commit statuses: read* and
    *Actions: read* (job logs for fixing failing checks). Tick *Workflows: write* only if tasks must change
    `.github/workflows`: a sandbox could then push a workflow that runs with the repository's Actions
-   secrets.
+   secrets. If you created the App on the wrong account, or deleted it on GitHub, *Replace this App* on
+   the same page lets you create another.
 3. **Add repositories:** install the App on them and import their rulesets. The admin page's
    **Repositories** section guides you through it (see [Adding a repository](#adding-a-repository)).
 
@@ -238,10 +239,12 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    so Taskpod checks for that itself only if you turn on *Revise my tasks when a reviewer asks for
    it* on **My token**: then a reviewer's **Request changes**, or a comment starting with
    `/taskpod revise` (plus optional instructions), starts the revision within a minute, at most 3
-   times per task, on your token. *Fix failing checks on my tasks' pull requests* does the same
+   times per task, on your token. If it cannot start (for example without a saved token), the task's
+   log says why. *Fix failing checks on my tasks' pull requests* does the same
    when the checks of a pull request your task pushed fail: Taskpod runs one revision per commit
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
-   job's log (at most 2 per task).
+   job's log (at most 2 per task). If such an automatic run finds nothing to change, it says so on
+   the pull request and the task stays done.
 
 ### Two-factor authentication
 
@@ -365,7 +368,8 @@ Admins can finish the work from Taskpod:
 
 - **Merge pull request** on a done task's page merges its PR with a merge commit once GitHub
   reports it mergeable and its checks passed. Failing checks or required reviews stop the merge
-  with a message. If the PR conflicts with its base branch, or is behind a base branch that must
+  with a message. If someone pushed to the PR after the commit the page shows, nothing is merged
+  until you confirm the new commit. If the PR conflicts with its base branch, or is behind a base branch that must
   be up to date, one more attempt first merges the base branch into the PR branch (no rebase:
   Taskpod never force-pushes). Claude Code resolves the conflicts on the submitter's Claude seat,
   then Taskpod waits for the checks again and merges. The work branch is deleted afterwards.
@@ -441,7 +445,8 @@ For a Java build, the image needs a JDK and Maven or Gradle (a custom image), an
   `egress.extraHosts`, and nothing else. This needs a network plugin that enforces NetworkPolicy;
   preflight checks it.
 - **Git access.** Every task gets a GitHub App installation token that is limited to its one
-  repository and to `contents: write`. It is refreshed while the task runs. Only the orchestrator
+  repository and to `contents: write`. It is refreshed while the task runs and revoked when the
+  sandbox is gone. Only the orchestrator
   holds the right to open pull requests.
 
 ### Known limitation
@@ -458,7 +463,7 @@ them out.
   token stays valid until it is revoked, long after the pod is gone; if a task behaved
   suspiciously, the user should revoke the token and save a new one.
 - **The Git token is narrower:** one repository, `contents: write` only, refreshed only while the
-  task runs, expiring within an hour, and limited by the `claude/**` ruleset.
+  task runs, revoked afterwards (at the latest it expires within an hour), and limited by the `claude/**` ruleset.
 - **Your repository's CI is outside the sandbox.** A push to `claude/**` or its pull request starts
   the repository's own workflows. They run the branch's code (tests, package scripts, Makefiles) on
   GitHub's runners, where the egress allowlist does not apply, with whatever secrets those jobs get. This holds

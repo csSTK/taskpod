@@ -97,6 +97,15 @@
     {% if ga.stored and ga.stored.source == "database" %}
     <p><a href="{{ ga.stored.html_url }}">{{ ga.stored.slug }}</a> (App ID {{ ga.stored.app_id }}{% if ga.stored.owner %}, owned by {{ ga.stored.owner }}{% endif %}), created on this page. Its private key is stored encrypted in the database.
       <a href="{{ ga.stored.html_url }}/installations/new">Install it on more repositories</a>.</p>
+    <details id="forget-app">
+      <summary>Replace this App</summary>
+      <p class="muted">For an App on the wrong account, or one that was deleted on GitHub. Taskpod forgets the App and its key, then you can create another here. Until that one is installed on your repositories, tasks cannot clone, push or open pull requests, running ones included. The App itself stays on GitHub: delete it <a href="{{ ga.stored.html_url }}">there</a>.</p>
+      <form method="post" action="/admin/github-app/forget">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label class="check"><input type="checkbox" name="confirm" required> Forget {{ ga.stored.slug }} and its key</label>
+        <button type="submit" class="secondary">Forget this App</button>
+      </form>
+    </details>
     {% else %}
     <p>{% if repositories.app %}<a href="{{ repositories.app.html_url }}">{{ repositories.app.slug }}</a> (App ID {{ repositories.app.id }}){% else %}App ID {{ ga.stored.app_id if ga.stored else "?" }}{% endif %}, from the Helm values (<code>git.githubApp</code>).</p>
     {% endif %}

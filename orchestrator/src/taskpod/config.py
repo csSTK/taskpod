@@ -516,20 +516,28 @@ class Settings:
             timeout_max_resumes=_int(env, "TASKPOD_TIMEOUT_MAX_RESUMES", 1, minimum=0),
         )
 
+    # Git hosts ignore case in repository names, so every lookup by name does too.
+
+    def allowed_by(self, repo: str) -> str | None:
+        """The git.allowedRepos entry that allows `repo`."""
+        return next((p for p in self.allowed_repos if fnmatch.fnmatchcase(repo.lower(), p.lower())), None)
+
     def repo_allowed(self, repo: str) -> bool:
-        return any(fnmatch.fnmatchcase(repo, pattern) for pattern in self.allowed_repos)
+        return self.allowed_by(repo) is not None
 
     def pipeline_for(self, repo: str) -> str:
-        return self.repo_pipelines.get(repo, self.pipeline_default)
+        return _by_repo(self.repo_pipelines, repo) or self.pipeline_default
+
+    def release_for(self, repo: str) -> ReleaseConfig | None:
+        return _by_repo(self.repo_releases, repo)
 
     def sandbox_env_for(self, repo: str) -> dict[str, str]:
         """Extra env for a task pod: sandbox.env, with sandbox.repoEnv of that repo on top."""
-        return {**self.sandbox_env, **self.sandbox_repo_env.get(repo, {})}
+        return {**self.sandbox_env, **(_by_repo(self.sandbox_repo_env, repo) or {})}
 
     def image_for(self, repo: str, pipeline: str) -> str:
         """The task pod image: sandbox.repoImages of the repository, else the pipeline's image."""
-        found = self.sandbox_repo_images.get(repo) or next(
-            (img for r, img in self.sandbox_repo_images.items() if r.lower() == repo.lower()), None)
+        found = _by_repo(self.sandbox_repo_images, repo)
         if found:
             return found
         if pipeline == "wavework":
@@ -575,6 +583,11 @@ class Settings:
     def max_timeout_seconds(self) -> int:
         return max(self.task_timeout_seconds, self.wavework_timeout_seconds,
                    *(self.timeout_for(name) for name in self.factories))
+
+
+def _by_repo(values: Mapping, repo: str):
+    """The value of a per-repository setting: the exact name, else one that differs only in case."""
+    return values.get(repo) or next((v for r, v in values.items() if r.lower() == repo.lower()), None)
 
 
 def pull_secret_names(value: str) -> list[str]:

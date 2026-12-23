@@ -130,6 +130,11 @@ class ReviseBody(Strict):
     instructions: str = Field(default="", max_length=20_000)
 
 
+class MergeBody(Strict):
+    # The PR head the caller reviewed: 409 `head_moved` when it is another one by now.
+    head_sha: str | None = Field(default=None, max_length=64)
+
+
 class ScreenshotBody(Strict):
     name: str = Field(default="", max_length=200)
     data: str = Field(max_length=(attachments.MAX_BYTES + 2) // 3 * 4)  # base64
@@ -216,6 +221,11 @@ async def _admin_session(request: Request, s) -> User:
 
 def _db(request: Request):
     return request.app.state.sessions()
+
+
+def target_args(request: Request) -> tuple:
+    """What service.task_target and the like need to ask the Git host."""
+    return request.app.state.settings, request.app.state.repos, request.app.state.git
 
 
 # Auth
@@ -403,23 +413,29 @@ async def test_webhook(request: Request):
 
 @router.post("/api/tasks", status_code=201)
 async def create_task(request: Request, body: TaskBody):
+    async with _db(request) as s:
+        user = await _user(request, s)
+    repo_name = await service.task_target(*target_args(request), user, body.repo, body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         task = await service.create_task(
-            s, request.app.state.settings, user, repo_name=body.repo, title=body.title, prompt=body.prompt,
+            s, request.app.state.settings, user, repo_name=repo_name, title=body.title, prompt=body.prompt,
             ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold,
-            start_after=body.start_after, start_when=body.start_when, git=request.app.state.git)
+            start_after=body.start_after, start_when=body.start_when)
         return await _with_overlaps(s, user, task)
 
 
 @router.post("/api/tasks/batch", status_code=201)
 async def create_batch(request: Request, body: BatchBody):
     """The same task for several repositories (BUILD_SPEC 9, "Batch"), all or none."""
+    async with _db(request) as s:
+        user = await _user(request, s)
+    targets = await service.batch_targets(*target_args(request), user, body.repos, body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         tasks = await service.create_batch(
-            s, request.app.state.settings, user, repos=body.repos, title=body.title, prompt=body.prompt,
-            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold, git=request.app.state.git)
+            s, request.app.state.settings, user, targets=targets, title=body.title, prompt=body.prompt,
+            ticket_key=body.ticket_key, hold=body.hold)
         return {"batch_id": str(tasks[0].batch_id), "tasks": [service.task_json(t) for t in tasks]}
 
 
@@ -442,10 +458,13 @@ async def get_templates(request: Request):
 @router.post("/api/templates", status_code=201)
 async def post_template(request: Request, body: TemplateBody):
     """Create a template, or replace the user's template of the same name."""
+    async with _db(request) as s:
+        await _user(request, s)
+    repo_name = await request.app.state.repos.canonical(body.repo.strip()) if body.repo else None
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         t = await service.create_template(s, request.app.state.settings, user, name=body.name, title=body.title,
-                                          prompt=body.prompt, repo_name=body.repo, base_branch=body.base_branch,
+                                          prompt=body.prompt, repo_name=repo_name, base_branch=body.base_branch,
                                           shared=body.shared)
         return service.template_json(t, user)
 
@@ -551,20 +570,21 @@ async def rerun_task(request: Request, task_id: str, fresh: bool = False):
 
 @router.post("/api/tasks/{task_id}/revise")
 async def revise_task(request: Request, task_id: str, body: ReviseBody | None = None):
-    async with _db(request) as s, s.begin():
+    async with _db(request) as s:
         user = await _user(request, s)
-        return service.task_json(await service.revise_task(
-            s, request.app.state.settings, request.app.state.git, user, task_id,
-            body.instructions if body else ""))
+    return service.task_json(await service.request_revision(
+        request.app.state.sessions, request.app.state.settings, request.app.state.git, user, task_id,
+        body.instructions if body else ""))
 
 
 @router.post("/api/tasks/{task_id}/merge")
-async def merge_task(request: Request, task_id: str):
+async def merge_task(request: Request, task_id: str, body: MergeBody | None = None):
     """Admins: merge the task's pull request once mergeable (BUILD_SPEC 9, "Merge")."""
-    async with _db(request) as s, s.begin():
+    async with _db(request) as s:
         user = await _user(request, s)
-        return service.task_json(await service.request_merge(
-            s, request.app.state.settings, request.app.state.git, user, task_id))
+    return service.task_json(await service.request_merge(
+        request.app.state.sessions, request.app.state.settings, request.app.state.git, user, task_id,
+        body.head_sha if body else None))
 
 
 @router.delete("/api/tasks/{task_id}/merge")
@@ -593,11 +613,14 @@ async def list_scopes(request: Request):
 
 @router.post("/api/scopes", status_code=201)
 async def create_scope(request: Request, body: ScopeBody):
+    async with _db(request) as s:
+        user = await _user(request, s)
+    repo_name = await service.scope_target(*target_args(request), user, body.repo, body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        sc = await service.create_scope(s, request.app.state.settings, user, repo_name=body.repo,
+        sc = await service.create_scope(s, request.app.state.settings, user, repo_name=repo_name,
                                         message=body.message, base_branch=body.base_branch,
-                                        git=request.app.state.git, screenshots=_decoded(body.screenshots))
+                                        screenshots=_decoded(body.screenshots))
         return await _scope_out(s, sc)
 
 
@@ -627,12 +650,16 @@ async def scope_message(request: Request, scope_id: str, body: MessageBody):
 
 @router.post("/api/scopes/{scope_id}/task", status_code=201)
 async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
+    async with _db(request) as s:
+        user = await _user(request, s)
+    repo_name = await service.scope_task_target(request.app.state.sessions, *target_args(request), user, scope_id,
+                                                body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         task = await service.task_from_scope(s, request.app.state.settings, user, scope_id,
                                              title=body.title, prompt=body.prompt, hold=body.hold,
                                              start_after=body.start_after, start_when=body.start_when,
-                                             base_branch=body.base_branch, git=request.app.state.git)
+                                             base_branch=body.base_branch, repo_name=repo_name)
         return await _with_overlaps(s, user, task)
 
 
@@ -703,8 +730,9 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
 async def list_releases(request: Request):
     async with _db(request) as s:
         await _user(request, s, admin=True)
-        settings = request.app.state.settings
-        return {"repos": [ov.json() for ov in await releases.overviews(settings, request.app.state.git)],
+    overviews = await releases.overviews(request.app.state.settings, request.app.state.git)
+    async with _db(request) as s:
+        return {"repos": [ov.json() for ov in overviews],
                 "history": [releases.release_json(r) for r in await releases.history(s)]}
 
 

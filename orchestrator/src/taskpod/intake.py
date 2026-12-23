@@ -14,6 +14,7 @@ one, when the App may write issues.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, or_, select
@@ -21,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 
 from taskpod import service
 from taskpod.db.models import IntakeItem, IntakeRecord, User
-from taskpod.git.base import INTAKE_MARKER, Feedback, GitHostError, Issue
+from taskpod.git.base import INTAKE_MARKER, Feedback, GitHostError, GitHostRateLimited, Issue
 from taskpod.logs import audit
 from taskpod.repos import RepoCatalog
 
@@ -83,17 +84,23 @@ class Intake:
         self.git = git
         self.catalog = catalog or RepoCatalog(settings, git)
         self._seen: dict[tuple[str, int], datetime] = {}  # issue -> updated_at already looked at
+        self._paused_until = 0.0  # monotonic; set when GitHub limits the rate
 
     async def poll(self) -> int:
         """One pass over the allowed repositories. Returns the number of tasks created."""
         label = self.settings.intake_label
-        if not label:
+        if not label or time.monotonic() < self._paused_until:
             return 0
         repos = await self.catalog.available()
         errors, created = [], 0
         for repo in repos:
+            if time.monotonic() < self._paused_until:
+                break
             try:
                 issues = await self.git.labeled_issues(repo, label)
+            except GitHostRateLimited as exc:  # leave what is left to the tasks
+                self._pause(exc, errors)
+                break
             except GitHostError as exc:
                 errors.append(f"{repo}: {exc}")
                 continue
@@ -104,6 +111,9 @@ class Intake:
             for issue in issues:
                 try:
                     created += await self._issue(issue, label)
+                except GitHostRateLimited as exc:
+                    self._pause(exc, errors)
+                    break
                 except GitHostError as exc:
                     errors.append(f"{repo}#{issue.number}: {exc}")
                 except Exception as exc:  # nor may one issue
@@ -114,6 +124,10 @@ class Intake:
         if errors:
             log.warning("issue intake had errors", extra={"errors": errors[:5]})
         return created
+
+    def _pause(self, exc: GitHostRateLimited, errors: list[str]) -> None:
+        self._paused_until = time.monotonic() + exc.retry_after
+        errors.append(f"GitHub limits the rate, the next check is in {exc.retry_after / 60:.0f} min: {exc}")
 
     async def _issue(self, issue: Issue, label: str) -> int:
         seen_key = (issue.repo.lower(), issue.number)

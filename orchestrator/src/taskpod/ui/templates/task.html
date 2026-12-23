@@ -122,11 +122,14 @@
   </section>
   {% endif %}
   {% if mergeable %}
-  <section class="card" id="merge">
+  {% set head = merge_head or task.commit_sha or "" %}
+  <section class="card{{ ' warn-card' if merge_error }}" id="merge">
+    {% if merge_error %}<p class="error" id="merge-error">{{ merge_error }}{% if task.commit_sha %} <a href="https://{{ settings.git_host }}/{{ task.repo }}/compare/{{ task.commit_sha }}...{{ merge_head }}">Compare with the commit this task pushed</a>.{% endif %}</p>{% endif %}
     <form method="post" action="/tasks/{{ task.id }}/merge">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="head_sha" value="{{ head }}">
       <p class="muted">Merges the pull request into {{ task.base_branch }} with a merge commit once its checks passed. Conflicts with {{ task.base_branch }} are resolved first in one more attempt.</p>
-      <button type="submit" id="merge-submit">Merge pull request</button>
+      <button type="submit" id="merge-submit">Merge pull request{% if head %} at {{ head[:7] }}{% endif %}</button>
     </form>
   </section>
   {% endif %}

@@ -70,6 +70,10 @@ def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None, checks_
                         ". Fix them (for example with Revise) and request the merge again.")
     if checks.pending:
         return Decision("wait", "Waiting for checks: " + ", ".join(checks.pending))
+    if checks.cancelled and pr.mergeable_state not in ("clean", "has_hooks", "blocked"):
+        # Nobody replaced the cancelled run: only GitHub knows whether it matters.
+        return Decision("fail", "Checks were cancelled: " + ", ".join(checks.cancelled) +
+                        ". Run them again on GitHub and request the merge again.")
     if pr.mergeable_state == "blocked":
         return Decision("fail", "GitHub blocks the merge (required reviews or branch rules). "
                                 "Merge it on GitHub instead.")
