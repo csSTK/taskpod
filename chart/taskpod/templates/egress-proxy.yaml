@@ -24,7 +24,8 @@ http_access deny !tls_port
 http_access deny ip_literal
 http_access allow CONNECT allowed_hosts
 http_access deny all
-shutdown_lifetime 1 seconds
+# On a restart, open tunnels of running tasks get this long to finish; new ones go to the new pod.
+shutdown_lifetime 120 seconds
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
@@ -49,12 +50,13 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "taskpod.labels" . | nindent 8 }}
+        {{- include "taskpod.stablePodLabels" . | nindent 8 }}
         app.kubernetes.io/component: egress-proxy
       annotations:
         checksum/config: {{ print (include "taskpod.allowedHosts" .) (include "taskpod.squidConf" .) | sha256sum | trunc 16 }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 130  # longer than squid's shutdown_lifetime
       {{- with include "taskpod.imagePullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       securityContext:
         runAsNonRoot: true

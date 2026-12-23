@@ -48,6 +48,14 @@ step() { printf '\n==> %s\n' "$*"; }
 
 if grep -qx "$CLUSTER" <<<"$(kind get clusters 2>/dev/null)"; then
   step "Using the existing kind cluster $CLUSTER"
+  # The network plugin is chosen when the cluster is created.
+  if kubectl --context "kind-$CLUSTER" -n kube-system get daemonset calico-node >/dev/null 2>&1; then
+    CALICO=1
+  elif [ -n "$CALICO" ]; then
+    echo "Cluster $CLUSTER runs without Calico, and --calico cannot add it. Delete the cluster first" \
+      "(this removes the trial's data): scripts/quickstart.sh --down --cluster $CLUSTER" >&2
+    exit 1
+  fi
 elif [ -n "$CALICO" ]; then
   step "Creating kind cluster $CLUSTER with Calico"
   kind create cluster --name "$CLUSTER" --config - <<KIND
@@ -90,6 +98,6 @@ Taskpod is running in kind cluster $CLUSTER.
 4. My token: paste a token from \`claude setup-token\` (run it on your own machine).
 5. Tasks -> New task. The checklist on the Tasks page shows what is still missing.
 
-This trial has no TLS$( [ -n "$CALICO" ] || printf ' and does not enforce the sandbox network allowlist (use --calico)').
+This trial has no TLS$( [ -n "$CALICO" ] || printf ' and does not enforce the sandbox network allowlist (delete it and use --calico)').
 Remove it with: scripts/quickstart.sh --down${CLUSTER:+ --cluster $CLUSTER}
 NEXT

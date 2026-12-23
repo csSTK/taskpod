@@ -74,6 +74,9 @@ spec:
             - {name: TASKPOD_MERGE_WAIT_SECONDS, value: {{ .Values.git.mergeWaitSeconds | quote }}}
             - {name: TASKPOD_GIT_PROVIDER, value: {{ .Values.git.provider | quote }}}
             - {name: TASKPOD_GIT_HOST, value: {{ .Values.git.host | quote }}}
+            {{- with .Values.git.apiHost }}
+            - {name: TASKPOD_GIT_API_HOST, value: {{ . | quote }}}
+            {{- end }}
             - {name: TASKPOD_GIT_AUTHOR_NAME, value: {{ .Values.git.authorName | quote }}}
             - {name: TASKPOD_GIT_AUTHOR_EMAIL, value: {{ .Values.git.authorEmail | quote }}}
             - {name: TASKPOD_ALLOWED_REPOS, value: {{ join "," .Values.git.allowedRepos | quote }}}
@@ -128,6 +131,7 @@ spec:
             - {name: TASKPOD_SANDBOX_REPO_ENV, value: {{ toJson . | quote }}}
             {{- end }}
             - {name: TASKPOD_EGRESS_PROXY_URL, value: {{ include "taskpod.proxyUrl" . | quote }}}
+            - {name: TASKPOD_NETWORK_POLICIES, value: {{ .Values.egress.networkPolicies | quote }}}
             - {name: TASKPOD_EGRESS_PROXY_HOSTS, value: {{ include "taskpod.allowedHosts" . | replace "\n" "," | quote }}}
             - {name: TASKPOD_PUBLIC_URL, value: {{ if .Values.ingress.host }}{{ printf "%s://%s" (ternary "https" "http" (or (not (empty .Values.ingress.tls)) .Values.ingress.externalTls)) .Values.ingress.host | quote }}{{ else }}""{{ end }}}
           securityContext: &sc
