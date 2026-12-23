@@ -620,7 +620,8 @@ async def get_screenshot(request: Request, scope_id: str, attachment_id: IdPath)
 async def scope_message(request: Request, scope_id: str, body: MessageBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        sc = await service.add_scope_message(s, user, scope_id, body.message, _decoded(body.screenshots))
+        sc = await service.add_scope_message(s, request.app.state.settings, user, scope_id, body.message,
+                                             _decoded(body.screenshots))
         return await _scope_out(s, sc)
 
 

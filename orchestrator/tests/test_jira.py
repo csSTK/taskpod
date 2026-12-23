@@ -30,6 +30,7 @@ class FakeJira:
 
     def __init__(self):
         self.issues = {}  # key -> fields
+        self.ids = {}  # key -> numeric issue id
         self.changelogs = {}  # key -> values
         self.comments = {}  # key -> comments
         self.posted = []  # (key, ADF body)
@@ -37,9 +38,11 @@ class FakeJira:
         self.search_status = 200
 
     def add(self, key, *, summary="Fix invoice date", description="The date is wrong.", updated="2026-12-06T10:00:00.000+0000",
-            labeller="acc-alice", email=None, event_id="100", reporter="acc-rep"):
+            labeller="acc-alice", email=None, event_id=None, reporter="acc-rep"):
+        event_id = event_id or "100" + key.split("-")[1]
         self.issues[key] = {"summary": summary, "description": adf(description), "project": {"key": key.split("-")[0]},
                             "updated": updated, "reporter": {"accountId": reporter}}
+        self.ids.setdefault(key, str(10_000 + len(self.ids)))
         self.changelogs[key] = [] if labeller is None else [
             {"id": "1", "author": {"accountId": "x"}, "items": [{"field": "status", "fromString": "A", "toString": "B"}]},
             {"id": event_id, "author": {"accountId": labeller, "emailAddress": email, "displayName": "Alice"},
@@ -52,14 +55,16 @@ class FakeJira:
         if path == "/rest/api/3/search/jql":
             if self.search_status != 200:
                 return httpx.Response(self.search_status, json={"errorMessages": ["The value 'X' does not exist."]})
-            return httpx.Response(200, json={"isLast": True, "issues": [
-                {"key": k, "fields": f} for k, f in self.issues.items()]})
+            return httpx.Response(200, content=json.dumps({"isLast": True, "issues": [
+                {"id": self.ids[k], "key": k, "fields": f} for k, f in self.issues.items()]}))
         if path.endswith("/changelog"):
             key = path.split("/")[5]
             return httpx.Response(200, json={"isLast": True, "startAt": 0, "values": self.changelogs[key]})
         if path.endswith("/comment") and request.method == "GET":
             key = path.split("/")[5]
-            return httpx.Response(200, json={"comments": self.comments.get(key, [])})
+            found = sorted(self.comments.get(key, []), key=lambda c: c["created"],
+                           reverse=request.url.params["orderBy"].startswith("-"))
+            return httpx.Response(200, json={"comments": found[:int(request.url.params["maxResults"])]})
         if path.endswith("/comment") and request.method == "POST":
             self.posted.append((path.split("/")[5], json.loads(request.content)["body"]))
             return httpx.Response(201, json={})
@@ -128,7 +133,7 @@ async def test_label_from_creation_uses_the_reporter(sessions, user, git):
     assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
     async with sessions() as s:
         [r] = (await s.execute(select(IntakeRecord))).scalars().all()
-    assert r.key == "SHOP-1@created"
+    assert r.key == "jira:10000@created"
 
 
 async def test_email_match_and_unlinked(sessions, user, git):
@@ -213,3 +218,87 @@ async def test_pages_with_jira_on(sessions, cluster, git):
         assert "Jira account" in token.text and "GitHub account" not in token.text
         r = await c.post("/token/jira", data={"account": "712020:zz-yy", "csrf_token": c.csrf})
         assert r.status_code == 303 and "712020:zz-yy" in (await c.get("/token")).text
+
+
+# Whose label it was, and once per label event
+
+def history(id_, field, before, after, *, author="acc-alice", created="2026-12-06T10:00:00.000+0000"):
+    return {"id": id_, "created": created, "author": {"accountId": author},
+            "items": [{"field": field, "fromString": before, "toString": after}]}
+
+
+@pytest.mark.parametrize("log, expected", [
+    ([history("5", "labels", "backend", "backend TaskPod")], "acc-alice"),  # JQL finds it in any case
+    ([history("5", "labels", "taskpod", "taskpod backend")], "acc-rep"),  # created with it, changed later
+    ([history("5", "labels", "", "backend")], None),  # the label is there, but nothing says since when
+])
+async def test_label_actor(log, expected):
+    fj = FakeJira()
+    fj.add("SHOP-1", labeller=None)
+    fj.changelogs["SHOP-1"] = log
+    client = fj.client()
+    [issue] = await client.search(["SHOP"], "taskpod")
+    actor = await client.label_actor(issue, "taskpod")
+    assert (actor and actor.account_id) == expected
+
+
+async def add_record(sessions, key, at=None):
+    async with sessions() as s, s.begin():
+        s.add(IntakeRecord(source="jira_issue", key=key, ref=key.split("@")[0], actor="a", outcome="created",
+                           at=at or datetime.now(timezone.utc)))
+
+
+async def test_moved_issue_is_not_started_again(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-1", event_id="77")
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
+    moved = FakeJira()
+    moved.ids = {"WEB-9": fj.ids["SHOP-1"]}
+    moved.add("WEB-9", event_id="77")
+    st = settings(jira_projects={"WEB": REPO})
+    assert await JiraIntake(st, sessions, git, moved.client()).poll() == 0
+    assert len(await tasks(sessions)) == 1
+
+
+async def test_records_of_earlier_versions_count(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("WEB-1", event_id="77")
+    await add_record(sessions, "SHOP-1@77")  # handled before it moved
+    fj.add("WEB-2", labeller=None, reporter="acc-alice")
+    fj.changelogs["WEB-2"] = [history("80", "Key", "SHOP-2", "WEB-2")]
+    await add_record(sessions, "SHOP-2@created")
+    fj.add("WEB-3")  # its label in another case was recorded as `created`
+    fj.changelogs["WEB-3"] = [history("90", "labels", "", "Taskpod")]
+    await add_record(sessions, "WEB-3@created")
+    it = JiraIntake(settings(jira_projects={"WEB": REPO}), sessions, git, fj.client())
+    assert await it.poll() == 0 and await tasks(sessions) == []
+    # Labelled again since: a new request.
+    fj.changelogs["WEB-3"].append(history("91", "labels", "", "taskpod", created="2099-01-01T10:00:00.000+0000"))
+    fj.issues["WEB-3"]["updated"] = "2099-01-01T10:00:00.000+0000"
+    assert await it.poll() == 1
+
+
+async def test_long_threads_keep_the_newest_comments(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-5")
+    fj.comments["SHOP-5"] = [{"author": {"displayName": "Bob"}, "body": adf(f"comment-{i:03d}"),
+                              "created": f"2026-12-01T{i // 60:02d}:{i % 60:02d}:00.000+0000"} for i in range(140)]
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
+    [task] = await tasks(sessions)
+    assert "comment-109" not in task.prompt
+    assert task.prompt.index("comment-110") < task.prompt.index("comment-139")
+    assert "Anyone who may comment" in task.prompt
+
+
+async def test_one_broken_issue_does_not_stop_the_others(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-1")
+    fj.changelogs["SHOP-1"] = ["not an object"]
+    fj.add("SHOP-2", summary="Null \x00 and \ud800")
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
+    assert jira.STATUS["errors"] == ["SHOP-1: unexpected error (AttributeError)"]
+    assert (await tasks(sessions))[0].title == "Null  and ?"

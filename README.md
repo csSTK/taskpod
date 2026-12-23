@@ -323,6 +323,8 @@ intake:
     projects: {SHOP: acme/shop}
 ```
 
+The task gets the last 30 comments, whoever wrote them.
+
 Users link their Jira account on **My token** (paste their Jira profile URL). The task carries the
 issue key as its ticket key, and the PR links the Jira issue.
 
@@ -473,7 +475,9 @@ there.
 ## Operations
 
 - **Metrics:** `/metrics` (Prometheus) serves tasks by status, queue length, failures by reason, and
-  task duration.
+  task duration. Scrape the Service inside the cluster (`http://taskpod.<namespace>:8080/metrics`);
+  there it needs no login. Through the Ingress it needs an API token
+  (`Authorization: Bearer tp_...`).
 - **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
   submissions, tokens saved or deleted, cancels, user creation, failed logins, disabled users, password
   resets and two-factor changes (turned on or off, recovery codes used or renewed, lockouts).

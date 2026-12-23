@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -235,11 +237,25 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
         return JSONResponse({"code": "invalid_request", "message": f"Invalid fields: {', '.join(fields)}"},
                             status_code=422)
 
+    public_host = urlsplit(settings.public_url).hostname
+
+    def from_outside(request: Request) -> bool:
+        """Whether the request came through the Ingress (or another proxy): it names the public
+        host, or a proxy added the client's address."""
+        host = re.sub(r":\d*$", "", request.headers.get("host", "")).rstrip(".").lower()
+        return "x-forwarded-for" in request.headers or (bool(public_host) and host == public_host)
+
     @app.get("/metrics")
-    async def prometheus_metrics():
+    async def prometheus_metrics(request: Request):
+        # In the cluster (the Service) without login, for Prometheus; from outside only for users.
         from fastapi import Response
 
         from taskpod import metrics
+        if from_outside(request):
+            async with sessionmaker() as s:
+                if await sessions.current_user(request, s) is None:
+                    return JSONResponse({"code": "not_logged_in", "message": "Log in, or send an API token."},
+                                        status_code=401)
         body, content_type = await metrics.render(sessionmaker)
         return Response(body, media_type=content_type)
 

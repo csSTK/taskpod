@@ -226,6 +226,8 @@ class Worker:
         # Its own loop (issue intake, watching PRs): a slow Git host or Jira must not delay task steps.
         self._intake_task = asyncio.create_task(self.run_intake_forever())
         self._housekeeping_task = asyncio.create_task(self.run_housekeeping_forever())
+        # Nor must a user's webhook endpoint.
+        self._webhook_task = asyncio.create_task(self.run_webhooks_forever())
         try:
             while not self.stopping.is_set():
                 try:
@@ -238,6 +240,7 @@ class Worker:
         finally:
             self._intake_task.cancel()
             self._housekeeping_task.cancel()
+            self._webhook_task.cancel()
 
     def _progress(self) -> None:
         """Called after every step of a tick, so a long tick that still gets on never looks stuck."""
@@ -270,6 +273,14 @@ class Worker:
         while True:
             await self.housekeeping()
             await asyncio.sleep(self.settings.housekeeping_interval_seconds)
+
+    async def run_webhooks_forever(self) -> None:
+        while True:
+            try:
+                await self.deliver_webhooks()
+            except Exception:
+                log.exception("webhook delivery failed")
+            await asyncio.sleep(self.settings.reconcile_interval_seconds)
 
     async def tick(self) -> None:
         await self.release_dependents()
@@ -1100,6 +1111,7 @@ class Worker:
                                    base=task.base_branch, head=task.work_branch, draft=task.gate_failed)
             try:
                 task.pr_url = await self.git.open_pull_request(spec)
+                task.pr_opened_at = now()
             except GitHostError as exc:
                 if await self._retry_git(s, task, exc):
                     return
@@ -1276,6 +1288,10 @@ class Worker:
                            tools=json.dumps([redact(t) for t in tools]) if tools else None))
         if turn.draft is not None:
             sc.draft = redact(json.dumps(turn.draft, ensure_ascii=False))
+        if turn.cut:
+            s.add(ScopeMessage(session_id=sc.id, role="error", text=(
+                f"The agent's draft was too long and was cut: {', '.join(turn.cut)}. Check it before you create "
+                "the task, or ask the agent to shorten it.")))
         await self._end_scope_turn(s, sc)
 
     async def _scope_restarts(self, s: AsyncSession, sc: ScopeSession) -> list[datetime]:
@@ -1375,18 +1391,20 @@ class Worker:
             except Exception:
                 log.exception("housekeeping failed", extra={"step": step.__name__})
 
-    # Notifications (BUILD_SPEC 15.3): after every step that changes tasks, so they go out in the
-    # same tick.
+    # Notifications (BUILD_SPEC 15.3): recorded after every step that changes tasks, in the same
+    # tick; webhooks are sent from their own loop.
 
     async def notify(self) -> None:
         try:
             async with self.sessions() as s, s.begin():
                 await notifications.scan(s, now())
-            await notifications.deliver_due(self.sessions, self.notify_transport, self.master_key,
-                                            self.settings.public_url, now(),
-                                            allow_private=self.settings.notify_allow_private_hosts)
         except Exception:
             log.exception("notifications failed")
+
+    async def deliver_webhooks(self) -> int:
+        return await notifications.deliver_due(self.sessions, self.notify_transport, self.master_key,
+                                               self.settings.public_url, now(),
+                                               allow_private=self.settings.notify_allow_private_hosts)
 
     async def delete_old_notifications(self) -> int:
         days = self.settings.event_retention_days or 30

@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from taskpod import service
@@ -45,6 +45,11 @@ def build_prompt(issue: Issue, actor: str, comments: list[Feedback]) -> str:
             parts += ["", f"**@{c.author}** ({c.at:%Y-%m-%d}):", c.body]
     prompt = "\n".join(parts)
     return prompt if len(prompt) <= MAX_PROMPT else prompt[:MAX_PROMPT] + "\n\n[cut: the issue is longer]"
+
+
+def clean(text: str) -> str:
+    """Without what Postgres cannot store: NUL characters and lone surrogates (json.loads lets both in)."""
+    return text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
 
 
 def closes_line(task) -> str | None:
@@ -92,11 +97,18 @@ class Intake:
             except GitHostError as exc:
                 errors.append(f"{repo}: {exc}")
                 continue
+            except Exception as exc:  # one repository's answer must not stop the others
+                log.exception("listing labelled issues failed", extra={"repo": repo})
+                errors.append(f"{repo}: unexpected error ({type(exc).__name__})")
+                continue
             for issue in issues:
                 try:
                     created += await self._issue(issue, label)
                 except GitHostError as exc:
                     errors.append(f"{repo}#{issue.number}: {exc}")
+                except Exception as exc:  # nor may one issue
+                    log.exception("issue intake failed", extra={"ref": f"{repo}#{issue.number}"})
+                    errors.append(f"{repo}#{issue.number}: unexpected error ({type(exc).__name__})")
         STATUS.update(label=label, at=datetime.now(timezone.utc), repos=len(repos), errors=errors[:20],
                       created=STATUS.get("created", 0) + created)
         if errors:
@@ -112,8 +124,9 @@ class Intake:
             self._seen[seen_key] = issue.updated_at
             return 0
         ref = f"{issue.repo}#{issue.number}"
-        key = f"{ref}@{event.id}"
-        if await handled(self.sessions, key):
+        # The event's ID alone: the repository may be renamed, which must not start its issues again.
+        key = f"github:{event.id}"
+        if await handled(self.sessions, SOURCE, key, IntakeRecord.key.endswith(f"@{event.id}", autoescape=True)):
             self._seen[seen_key] = issue.updated_at
             return 0
 
@@ -166,9 +179,12 @@ def readiness(user: User, page: str) -> str | None:
     return None
 
 
-async def handled(sessions, key: str) -> bool:
+async def handled(sessions, source: str, key: str, older) -> bool:
+    """Whether the event was handled. `older`: the condition that finds it among the keys of earlier
+    versions, which began with the issue's name (`owner/name#12@<event id>`, `SHOP-1@<history id>`)."""
     async with sessions() as s:
-        return (await s.execute(select(IntakeRecord.id).where(IntakeRecord.key == key))).first() is not None
+        return (await s.execute(select(IntakeRecord.id).where(
+            or_(IntakeRecord.key == key, and_(IntakeRecord.source == source, older))).limit(1))).first() is not None
 
 
 async def record(sessions, *, source: str, key: str, ref: str, actor: str, outcome: str) -> None:
@@ -185,7 +201,8 @@ async def create_task(sessions, settings, user_id, *, source: str, key: str, ref
         try:
             async with s.begin():
                 user = await s.get(User, user_id)
-                task = await service.create_task(s, settings, user, repo_name=repo, title=title, prompt=prompt,
+                task = await service.create_task(s, settings, user, repo_name=repo, title=clean(title),
+                                                 prompt=clean(prompt),
                                                  base_branch=base_branch, ticket_key=ticket_key)
                 task.source, task.source_ref, task.source_url = source, ref, url
                 s.add(IntakeRecord(source=source, key=key, ref=ref, actor=actor, outcome=IntakeItem.CREATED,
