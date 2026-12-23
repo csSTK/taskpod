@@ -278,6 +278,80 @@ once, then make yourself (or someone else) admin with
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod set-admin <user id>` with
 the user id (`sub`) of your provider; given an email, it prints the user ids that have it.
 
+### Limiting login attempts per address
+
+Taskpod slows down wrong passwords per user name, but sets no limit per client address: behind an
+ingress it may see one address for everybody. If Taskpod is reachable from the internet, add a limit
+at the ingress for `/login` and `/auth` (password, code and OIDC logins). `ingress.annotations` is
+the wrong place for it: those annotations cover every page, and the live pages send many requests.
+Create a second Ingress for the same host next to the chart's, in Taskpod's namespace. Both examples
+allow 30 requests per minute and address; use your own host, class and TLS Secret.
+
+With [ingress-nginx](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/annotations/#rate-limiting)
+(each controller replica counts on its own; refused requests get a 503 unless the controller's
+`limit-req-status-code` says otherwise):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rpm: "30"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1"
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [taskpod.example.com], secretName: taskpod-tls}]
+  rules:
+    - host: taskpod.example.com
+      http:
+        paths:
+          - {path: /login, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+          - {path: /auth, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+```
+
+With [Traefik](https://doc.traefik.io/traefik/middlewares/http/ratelimit/) (refused requests get a
+429), a Middleware and an Ingress that names it as `<namespace>-<name>@kubernetescrd`:
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+spec:
+  rateLimit:
+    average: 30
+    period: 1m
+    burst: 30
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: taskpod-system-taskpod-login@kubernetescrd
+spec:
+  ingressClassName: traefik
+  tls: [{hosts: [taskpod.example.com], secretName: taskpod-tls}]
+  rules:
+    - host: taskpod.example.com
+      http:
+        paths:
+          - {path: /login, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+          - {path: /auth, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+```
+
+If the chart's Ingress has other annotations that your controller needs (for example Traefik's
+`router.entrypoints` or `router.tls`), repeat them here. Check first that the controller sees the
+real client addresses (its access log shows them). Behind a load balancer or a NodePort that hides
+them, all users share one limit: set `externalTrafficPolicy: Local` on the controller's Service or
+use the PROXY protocol, or, when a proxy in front sets `X-Forwarded-For`, let the controller read the
+address from there (ingress-nginx: `use-forwarded-headers`; Traefik: `sourceCriterion.ipStrategy.depth`
+in the Middleware).
+
 ### Command line
 
 The `taskpod` command submits and follows tasks from a terminal or a script. Install it with
