@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -22,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from taskpod import (accounts, attachments, early_death, intake, jira, merging, metrics, notifications, partial,
-                     prwatch, revise, scope, usage, vault)
+                     preflight, prwatch, revise, scope, usage, vault)
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
@@ -52,6 +53,7 @@ RESULT_FAILURES = {
 IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 QUESTIONS_MARKER = "TASKPOD_QUESTIONS "
 ISOLATION_TTL_SECONDS = 600
+RULESETS_SECONDS = 300  # how long git.requireRulesets trusts a complete set of rulesets
 MERGE_POLL_SECONDS = 60  # how often "start after ... is merged" asks the Git host (no webhooks)
 MERGE_ADVANCE_SECONDS = 30  # how often a requested merge reads its pull request and checks
 # Resume this long after the reset time the runner reported, against clock skew.
@@ -217,6 +219,7 @@ class Worker:
         self._branch_rechecks: dict[tuple[uuid.UUID, int, bool], float] = {}
         self._proxy_waits: set[tuple[uuid.UUID, int]] = set()  # tasks told that the egress proxy does not resolve
         self._progress_at = time.monotonic()
+        self._rulesets_ok: dict[str, float] = {}  # repository -> until when its rulesets count as complete
         self.stopping = asyncio.Event()  # set on shutdown: the step under way is the last one
         # Git tokens handed to sandboxes, by Job name, to revoke once the sandbox is gone. In memory:
         # after a restart they just expire (within an hour).
@@ -472,9 +475,7 @@ class Worker:
 
     async def _after_fix(self, s: AsyncSession, task: Task) -> None:
         if task.status == TaskStatus.DONE:
-            task.merge_state = MergeState.FIXED
-            if task.commit_sha:  # Taskpod's own commit: the new head to merge, and nothing else
-                task.merge_head_sha = task.commit_sha
+            task.merge_state = MergeState.FIXED  # merge_head_sha stays the approved head: _check_fix
             await self._merge_event(s, task, f"{task.base_branch} merged into {task.work_branch}; "
                                              "waiting for the checks of the new head")
         elif task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
@@ -490,6 +491,35 @@ class Worker:
         task.merge_detail = Redactor()(detail)[:2000]
         await self._merge_event(s, task, f"merge stopped: {detail}")
         audit(log, "merge_failed", task_id=str(task.id), detail=detail[:300])
+
+    async def _check_fix(self, s: AsyncSession, task: Task, pr) -> bool:
+        """After a fix attempt: whether the pull request's new head may be merged. The attempt ran
+        code from the repository, so the head and what it holds are read from GitHub."""
+        try:
+            head = await self.git.commit(task.repo, pr.head_sha)
+        except GitHostError as exc:
+            task.merge_detail = Redactor()(f"Could not read the new head: {exc}")[:2000]
+            return False
+        why = merging.unapproved(task, head)
+        if why is None:
+            await self._merge_event(s, task, f"the new head {pr.head_sha[:12]} only merges {task.base_branch} "
+                                             f"({task.merge_test_base[:12]}) into the approved commit")
+            task.merge_head_sha = pr.head_sha
+        else:
+            await self._merge_failed(s, task, f"Look at the pull request's new head {pr.head_sha[:12]}, then merge it "
+                                              f"again at that commit: {why}.")
+            task.merge_review_sha = pr.head_sha
+        task.merge_test_base = task.merge_test_tree = None  # for this one head only
+        return why is None
+
+    async def _note_test_merge(self, task: Task, pr=None) -> None:
+        """Best effort: without GitHub's test merge, the fix needs an admin's look."""
+        try:
+            pr = pr or await self.git.pull_request(task.repo, pr_number(task.pr_url))
+            if pr.merge_commit_sha:
+                merging.note_test_merge(task, pr, await self.git.commit(task.repo, pr.merge_commit_sha))
+        except GitHostError as exc:
+            log.warning("reading a test merge failed", extra={"task_id": str(task.id), "error": str(exc)})
 
     async def _advance_merge(self, task_id: uuid.UUID) -> None:
         async with self.sessions() as s, s.begin():
@@ -513,11 +543,14 @@ class Worker:
                 await self._merge_failed(s, task, f"{task.pr_url} is not a pull request URL")
                 return
             try:
-                pr = await self.git.pull_request(task.repo, number)
+                pr = await self.git.pull_request_to_merge(task.repo, number)
             except GitHostError as exc:
                 # Usually passing: keep the message, try again later.
                 task.merge_detail = Redactor()(f"Could not read the pull request: {exc}")[:2000]
                 log.warning("reading a pull request to merge failed", extra={"task_id": str(task.id), "error": str(exc)})
+                return
+            if task.merge_state == MergeState.FIXED and pr.state == "open" and pr.head == task.work_branch \
+                    and pr.head_sha and pr.head_sha != task.merge_head_sha and not await self._check_fix(s, task, pr):
                 return
             checks, checks_error = None, None
             if pr.state == "open" and pr.mergeable_state not in merging.NEEDS_FIX and pr.head_sha:
@@ -540,6 +573,8 @@ class Worker:
                     return
                 task.merge_state = MergeState.FIXING
                 task.merge_detail = decision.detail
+                task.merge_test_base = task.merge_test_tree = None
+                await self._note_test_merge(task, pr)
                 await self._merge_event(s, task, decision.detail)
                 await repo.queue_merge_fix(s, task, decision.detail)
             elif decision.action == "merge":
@@ -556,6 +591,8 @@ class Worker:
                     await self._merge_failed(s, task, str(exc))
                     return
                 await self._merged(s, task, f"Merged pull request #{number} ({merge_sha[:12] or 'merge commit'}).")
+                if warning := await self.git.merge_app_warning(task.repo):
+                    await self._merge_event(s, task, f"warning: {warning}")
                 await self._delete_merged_branch(s, task)
 
     async def _merged(self, s: AsyncSession, task: Task, detail: str) -> None:
@@ -660,8 +697,8 @@ class Worker:
                 timeout = self.settings.timeout_for(task.pipeline)
                 if task.status == TaskStatus.STARTING and not saved:  # never seen running
                     await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
-                                       f"The sandbox pod was not seen running within the time limit of {timeout} seconds."
-                                       f"{await self._last_pending_note(s, task)}")
+                                       "The sandbox pod was not seen running before its Job's deadline."
+                                       f"{await self._last_pending_note(s, task, job)}")
                     return
                 await self._time_limit(s, task, saved, f"The task ran longer than {timeout} seconds")
                 return
@@ -680,8 +717,47 @@ class Worker:
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                    f"The runner image could not be pulled: {pod.waiting_reason}")
                 return
+            if task.status == TaskStatus.STARTING and (why := self._not_started(job, pod)):
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR, why)
+                return
 
+            await self._set_deadline(job, pod)
             await self._refresh_git_token(task)
+
+    # The time limit counts from the start of the runner container; before it the pod has
+    # start_timeout_seconds for scheduling and the image pull. A Job of an older release (no
+    # time_limit_seconds) keeps the deadline it was created with, which its runner knows too.
+
+    def _not_started(self, job, pod) -> str | None:
+        """Why the sandbox failed when its pod has used up its time to start, else None."""
+        allowed = self.settings.start_timeout_seconds
+        if (job.time_limit_seconds is None or job.started_at is None or job.succeeded
+                or pod is not None and (pod.started or pod.terminated)
+                or now() < job.started_at + timedelta(seconds=allowed)):
+            return None
+        if pod is None:
+            state = "Kubernetes created no pod"
+        else:
+            state = pod.waiting_reason or pod.phase
+            if pod.pending_message:
+                state += f": {pod.pending_message[:300]}"
+        return f"The sandbox pod did not start within {allowed} seconds. Last state: {state}"
+
+    async def _set_deadline(self, job, pod) -> None:
+        """Moves the Job's deadline to the container's start plus the time limit. Until that works,
+        the Job keeps its first deadline (time to start plus time limit)."""
+        if (job.time_limit_seconds is None or job.started_at is None or job.succeeded or job.failed_reason
+                or pod is None or pod.terminated or pod.started_at is None):
+            return
+        waited = max(math.ceil((pod.started_at - job.started_at).total_seconds()), 0)
+        seconds = waited + job.time_limit_seconds
+        if seconds == job.deadline_seconds:
+            return
+        try:
+            await self.cluster.set_job_deadline(job.name, seconds)
+        except Exception as exc:  # the next tick tries again
+            log.warning("setting a Job's deadline failed",
+                        extra={"job": job.name, "error": f"{type(exc).__name__}: {exc}"[:500]})
 
     async def _note_pending(self, s: AsyncSession, task: Task, pod) -> None:
         """Says in the task's log why its pod does not start; again only when the reason changes."""
@@ -699,8 +775,8 @@ class Worker:
             TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR, TaskEvent.at >= since,
             TaskEvent.line.startswith(PENDING_EVENT)).order_by(TaskEvent.id.desc()).limit(1))
 
-    async def _last_pending_note(self, s: AsyncSession, task: Task) -> str:
-        since = now() - timedelta(seconds=self.settings.timeout_for(task.pipeline))  # this attempt's Job
+    async def _last_pending_note(self, s: AsyncSession, task: Task, job) -> str:
+        since = job.started_at or now() - timedelta(seconds=self.settings.timeout_for(task.pipeline))
         line = await self._last_pending(s, task, since)
         return f" Last state:{line.removeprefix(PENDING_EVENT)}" if line else ""
 
@@ -747,6 +823,13 @@ class Worker:
         account, claude_token = chosen
         task.claude_slot = account.slot
         try:
+            if missing := await self._missing_rulesets(task.repo):
+                self._git_retries.pop(key, None)
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, (
+                    f"{task.repo} lacks the rulesets that keep tasks on claude/** branches: {'; '.join(missing)}. "
+                    "git.requireRulesets is on, so no task starts there. An admin can download the rulesets on the "
+                    "admin page (Repositories) and import them on GitHub; then run the task again."))
+                return
             git_token = await self.git.sandbox_token(task.repo)
         except GitHostError as exc:
             if await self._retry_git(s, task, exc):
@@ -759,6 +842,7 @@ class Worker:
 
         prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
         if task.merge_state == MergeState.FIXING:  # merges the base branch into the PR branch
+            await self._note_test_merge(task)  # again: the base may have moved while the attempt waited
             prompt = merging.fix_prompt(task, prompt, task.merge_detail or "The pull request cannot be merged")
         elif partial.has_partial_work(task):  # continues on the partial work of an earlier run
             prompt += partial.continue_note(task)
@@ -797,6 +881,19 @@ class Worker:
                              f"job {task.job_name} created, isolation {isolation.mode}{on}", Redactor())
         audit(log, "job_created", task_id=str(task.id), user_id=str(task.user_id),
               repo=task.repo, isolation=isolation.mode)
+
+    async def _missing_rulesets(self, repo_name: str) -> list[str]:
+        """What git.requireRulesets misses in a repository; [] when it is off. A complete answer is
+        reused for RULESETS_SECONDS, a missing ruleset is looked up again for the next task."""
+        if not self.settings.require_rulesets or time.monotonic() < self._rulesets_ok.get(repo_name.lower(), 0):
+            return []
+        release = self.settings.release_for(repo_name)
+        # Tag creation may be open for a `tag` release, also before the merge App's rulesets are imported.
+        missing = preflight.unrestricted(await self.git.push_rules(repo_name),
+                                         tag_release=bool(release and release.type == "tag"))
+        if not missing:
+            self._rulesets_ok[repo_name.lower()] = time.monotonic() + RULESETS_SECONDS
+        return missing
 
     async def _isolation(self) -> Isolation:
         cached = self._isolation_cache
@@ -889,9 +986,9 @@ class Worker:
                 f"commits that are not on {task.base_branch} (head {head}): opening a pull request for them",
                 Redactor())
             await self._to_pushing(s, task)
-        elif result.result == "no_changes" and await self._automatic_revision(s, task):
-            # Nobody waits for this run and the pull request is as good as before: say so there, and
-            # keep watching it. After the Revise button, no_changes is a failure the submitter sees.
+        elif result.result == "no_changes" and task.pr_url and task.merge_state != MergeState.FIXING:
+            # A revision that found nothing to change: the pull request is as good as before. Say so
+            # there, and keep watching it.
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"{NO_NEW_COMMITS}: the pull request stays as it is", Redactor())
             await self._to_pushing(s, task)
@@ -948,20 +1045,13 @@ class Worker:
             return None
         return cmp.head_sha if cmp.ahead_by > 0 and cmp.head_sha else None
 
-    async def _automatic_revision(self, s: AsyncSession, task: Task) -> bool:
-        """Whether this attempt is a revision that taskpod.prwatch started: it says so in an event
-        right after the revision request."""
-        if not task.pr_url or task.merge_state == MergeState.FIXING:
-            return False
-        return await self._noted(s, task, *(kind + " " for kind in prwatch.AUTOMATIC))
-
-    async def _noted(self, s: AsyncSession, task: Task, *starts: str) -> bool:
+    async def _noted(self, s: AsyncSession, task: Task, start: str) -> bool:
         """Whether an orchestrator event since the last revision request starts like this."""
         request = select(func.max(TaskEvent.id)).where(TaskEvent.task_id == task.id, TaskEvent.stage == revise.STAGE)
         return await s.scalar(select(func.count()).select_from(TaskEvent).where(
             TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR,
             TaskEvent.id > request.scalar_subquery(),
-            or_(*(TaskEvent.line.startswith(start) for start in starts)))) > 0
+            TaskEvent.line.startswith(start))) > 0
 
     # Early sandbox death (BUILD_SPEC 9): a pod killed right after it started, before the agent
     # did anything, gets a new pod for the same attempt. The restart count is the job name's
@@ -1214,6 +1304,10 @@ class Worker:
                 await self._end_scope_turn(s, sc, error=f"The agent's sandbox failed: {job.failed_reason}")
             elif pod is not None and pod.waiting_reason in IMAGE_ERRORS:
                 await self._end_scope_turn(s, sc, error=f"The runner image could not be pulled: {pod.waiting_reason}")
+            elif why := self._not_started(job, pod):
+                await self._end_scope_turn(s, sc, error=why)
+            else:
+                await self._set_deadline(job, pod)
 
     async def _start_scope_turn(self, s: AsyncSession, sc: ScopeSession) -> None:
         if not self.settings.repo_allowed(sc.repo):

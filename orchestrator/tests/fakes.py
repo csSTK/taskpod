@@ -7,10 +7,10 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import (CheckStatus, Comparison, Feedback, GitHostUnavailable, PullRequestSpec, PullRequestState,
+from taskpod.git.base import (CheckStatus, Commit, Comparison, Feedback, GitHostUnavailable, PullRequestSpec, PullRequestState,
                               PushRules, Release)
 from taskpod.k8s.cluster import SecretInfo
-from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
+from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, ANNOTATION_TIME_LIMIT, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
 
 
@@ -42,6 +42,7 @@ class FakeCluster:
         self.user_secrets: dict[str, str] = {}
         self._runtime_classes = runtime_classes or []
         self.deleted_jobs: list[str] = []
+        self.deadlines_set: list[tuple[str, int]] = []
 
     # API used by the worker
 
@@ -54,7 +55,15 @@ class FakeCluster:
 
     async def create_job(self, manifest: dict) -> None:
         name = manifest["metadata"]["name"]
-        self.jobs.setdefault(name, FakeJob(manifest=manifest, state=JobState(name=name, uid=str(uuid.uuid4()))))
+        limit = manifest["metadata"].get("annotations", {}).get(ANNOTATION_TIME_LIMIT)
+        self.jobs.setdefault(name, FakeJob(manifest=manifest, state=JobState(
+            name=name, uid=str(uuid.uuid4()), started_at=utcnow(),
+            deadline_seconds=manifest.get("spec", {}).get("activeDeadlineSeconds"),
+            time_limit_seconds=int(limit) if limit else None)))
+
+    async def set_job_deadline(self, name: str, seconds: int) -> None:
+        self.deadlines_set.append((name, seconds))
+        self.jobs[name].state = replace(self.jobs[name].state, deadline_seconds=seconds)
 
     async def set_secret_owner(self, secret_name: str, job: JobState) -> None:
         self.secrets[secret_name].owner = job.uid
@@ -195,8 +204,13 @@ class FakeGit:
         self.check_failures: list = []  # what failed_checks reports
         self.failed_check_reads: list[str] = []
         self.head_shas: dict[int, str] = {}  # number -> PR head sha (default f"{number:040d}")
+        self.commits: dict[str, Commit] = {}
+        self.test_merges: dict[int, str] = {}  # number -> GitHub's test merge commit
+        self.ruleset_views: dict[str, list] = {}  # repo -> RulesetAccess, as this App sees them
         self.issues: dict = {}
         self.label_events: dict = {}
+        self.issue_edits: dict = {}  # (repo, number) -> [(when, login or "")]
+        self.issue_texts_down = False
         self.issue_comment_list: dict = {}
         self.issue_comments_made: list[tuple[str, int, str]] = []
         self.issues_write = True
@@ -207,7 +221,7 @@ class FakeGit:
 
     # Issue intake: repo -> issues; (repo, number) -> label event; comments made on issues
     def add_issue(self, repo: str, number: int, *, title="Fix the footer", body="The footer is wrong.",
-                  actor: str | None = "alice-gh", event_id: int | None = None, updated_at=None):
+                  actor: str | None = "alice-gh", event_id: int | None = None, updated_at=None, labelled_at=None):
         from taskpod.git.base import Issue, LabelEvent
 
         self.issues.setdefault(repo, [])
@@ -215,7 +229,17 @@ class FakeGit:
         self.issues[repo].append(Issue(repo=repo, number=number, title=title, body=body,
                                        url=f"https://github.com/{repo}/issues/{number}",
                                        updated_at=updated_at or utcnow()))
-        self.label_events[(repo, number)] = LabelEvent(id=event_id or 1000 + number, actor=actor) if actor else None
+        self.label_events[(repo, number)] = (
+            LabelEvent(id=event_id or 1000 + number, actor=actor, at=labelled_at or utcnow()) if actor else None)
+
+    async def issue_text(self, repo: str, number: int, since):
+        from taskpod.git.base import IssueText
+
+        if self.issue_texts_down:
+            raise GitHostUnavailable("POST /graphql (HTTP 502)")
+        [issue] = [i for i in self.issues[repo] if i.number == number]
+        edits = self.issue_edits.get((repo, number), [])
+        return IssueText(title=issue.title, body=issue.body, editors=frozenset(who for at, who in edits if at >= since))
 
     async def labeled_issues(self, repo: str, label: str):
         from taskpod.git.base import GitHostError
@@ -291,7 +315,30 @@ class FakeGit:
                                 url=f"https://github.com/{repo}/pull/{number}",
                                 head_sha=self.head_shas.get(number, f"{number:040d}"),
                                 mergeable_state=self.mergeable.get(number, "clean"), base=spec.base,
+                                merge_commit_sha=self.test_merges.get(number, ""),
                                 updated_at=self.updated_ats.get(number))
+
+    async def pull_request_to_merge(self, repo: str, number: int) -> PullRequestState:
+        return await self.pull_request(repo, number)
+
+    async def commit(self, repo: str, sha: str) -> Commit:
+        from taskpod.git.base import GitHostError
+
+        if sha not in self.commits:
+            raise GitHostError(f"could not read commit {sha[:12]} (HTTP 404)")
+        return self.commits[sha]
+
+    async def merge_app_on(self, repo: str) -> bool:
+        return False
+
+    async def merge_app_warning(self, repo: str) -> str | None:
+        return None
+
+    async def installed_on(self, repo: str) -> bool:
+        return repo in self.installed
+
+    async def ruleset_access(self, repo: str, branches: list[str]):
+        return list(self.ruleset_views.get(repo, []))
 
     async def failed_checks(self, repo: str, sha: str):
         self.failed_check_reads.append(sha)

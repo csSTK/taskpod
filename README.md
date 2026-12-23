@@ -185,12 +185,15 @@ warning, and the agent is told not to change LFS files and to name what it could
 | `auth.allowedEmailDomains` | `[]` | With OIDC, only these email domains may log in |
 | `modelAuth` | `subscription` | `subscription`: users save a `claude setup-token` token. `api_key`: users save an Anthropic API key |
 | `git.githubApp` | empty | `appId` and `privateKeySecretRef` of an App you created yourself; empty: create it on the admin page |
+| `git.mergeApp` | empty | A second App, same keys, that merges and releases instead of the first ([why](#a-separate-app-for-merging)); empty: create it on the admin page, or go without |
+| `git.requireRulesets` | `false` | Start no task in a repository without the `claude/**` and tag rulesets |
 | `git.allowedRepos` | required | `owner/name` patterns (`*` allowed) users may submit tasks for; a wildcard lists the matching repositories the App is installed on |
 | `git.repoPipelines` | `{}` | Per repository: `"owner/name": wavework`, or a factory's name |
 | `factories` | `{}` | Installed factories: image, timeout, limit, manifest ([docs/factories.md](docs/factories.md)) |
 | `git.repoReleases` | `{}` | Per repository: how admins release it (`promote` or `tag`), see [Merging and releases](#merging-and-releases) |
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
-| `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
+| `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework), counted from the start of its container |
+| `sandbox.startTimeoutSeconds` | `1800` | How long a pod may take to start (scheduling, image pull) before its task fails with the reason. Raise it when tasks queue for a busy cluster. Custom runner images built from an older release count the time limit from the Job's creation until they are rebuilt |
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
 | `sandbox.repoImages` | `{}` | Per `"owner/name"`: the image its tasks run in, e.g. a toolchain image |
 | `sandbox.env`, `sandbox.repoEnv` | `{}` | Extra environment variables for task pods, for all repositories or per `"owner/name"` (wins over `env`). Not secret. Taskpod's own names (`TASKPOD_*`, `ANTHROPIC_*`, `CLAUDE_CODE_*`, proxy variables, `HOME`, `PATH`) are rejected. See [Tests with a database](#tests-with-a-database) |
@@ -244,8 +247,8 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    log says why. *Fix failing checks on my tasks' pull requests* does the same
    when the checks of a pull request your task pushed fail: Taskpod runs one revision per commit
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
-   job's log (at most 2 per task). If such an automatic run finds nothing to change, it says so on
-   the pull request and the task stays done.
+   job's log (at most 2 per task). If a revision finds nothing to change, however it was
+   started, it says so on the pull request and the task stays done.
 
 ### Two-factor authentication
 
@@ -257,7 +260,7 @@ second step for 15 minutes. The JSON login (`POST /auth/local/login`) takes the 
 API tokens are not affected. With `auth.mode: oidc`, your identity provider handles MFA.
 
 A user who lost both their phone and their recovery codes: another admin clicks **Reset** in the
-*Two-factor* column on **Admin**. A locked-out admin runs
+*Two-factor* column on **Admin** and types their own password. A locked-out admin runs
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod reset-mfa admin`.
 
 ### Users who leave, and leaked passwords
@@ -266,7 +269,10 @@ On **Admin**, *Disable* ends a user's sessions, deletes their API tokens, blocks
 keeps their queued tasks from starting; a task that runs at that moment goes on until you cancel it.
 With OIDC, do this too when you remove someone from the identity provider: Taskpod asks it only at
 login, and an API token works without one. *New password* (local accounts) sets a password and ends
-the old sessions and API tokens. The password of `admin` comes from the Secret `taskpod-generated`
+the old sessions and API tokens; the admin types their own password to confirm. Users with a local
+account change their own password under **My token** (current password, new password, and a code if
+two-factor authentication is on). That too ends their other sessions and deletes their API tokens. The
+password of `admin` comes from the Secret `taskpod-generated`
 (or your `secrets.existingSecret`): change it there and restart the orchestrator. *Clear* removes a
 GitHub or Jira account that a user linked by mistake.
 
@@ -274,6 +280,80 @@ GitHub or Jira account that a user linked by mistake.
 once, then make yourself (or someone else) admin with
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod set-admin <user id>` with
 the user id (`sub`) of your provider; given an email, it prints the user ids that have it.
+
+### Limiting login attempts per address
+
+Taskpod slows down wrong passwords per user name, but sets no limit per client address: behind an
+ingress it may see one address for everybody. If Taskpod is reachable from the internet, add a limit
+at the ingress for `/login` and `/auth` (password, code and OIDC logins). `ingress.annotations` is
+the wrong place for it: those annotations cover every page, and the live pages send many requests.
+Create a second Ingress for the same host next to the chart's, in Taskpod's namespace. Both examples
+allow 30 requests per minute and address; use your own host, class and TLS Secret.
+
+With [ingress-nginx](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/annotations/#rate-limiting)
+(each controller replica counts on its own; refused requests get a 503 unless the controller's
+`limit-req-status-code` says otherwise):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rpm: "30"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1"
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [taskpod.example.com], secretName: taskpod-tls}]
+  rules:
+    - host: taskpod.example.com
+      http:
+        paths:
+          - {path: /login, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+          - {path: /auth, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+```
+
+With [Traefik](https://doc.traefik.io/traefik/middlewares/http/ratelimit/) (refused requests get a
+429), a Middleware and an Ingress that names it as `<namespace>-<name>@kubernetescrd`:
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+spec:
+  rateLimit:
+    average: 30
+    period: 1m
+    burst: 30
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: taskpod-system-taskpod-login@kubernetescrd
+spec:
+  ingressClassName: traefik
+  tls: [{hosts: [taskpod.example.com], secretName: taskpod-tls}]
+  rules:
+    - host: taskpod.example.com
+      http:
+        paths:
+          - {path: /login, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+          - {path: /auth, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+```
+
+If the chart's Ingress has other annotations that your controller needs (for example Traefik's
+`router.entrypoints` or `router.tls`), repeat them here. Check first that the controller sees the
+real client addresses (its access log shows them). Behind a load balancer or a NodePort that hides
+them, all users share one limit: set `externalTrafficPolicy: Local` on the controller's Service or
+use the PROXY protocol, or, when a proxy in front sets `X-Forwarded-For`, let the controller read the
+address from there (ingress-nginx: `use-forwarded-headers`; Traefik: `sourceCriterion.ipStrategy.depth`
+in the Middleware).
 
 ### Command line
 
@@ -311,7 +391,9 @@ and within a minute Taskpod starts a task for it: as the Taskpod user who linked
 account on **My token**, with your Claude token. The task gets the issue's title, text and the
 comments of people with write access; its pull request says `Closes #<n>`. Taskpod comments on the
 issue with the task link, or with what is missing (no linked account, no saved token). To run it
-again, remove the label and add it again. The App needs *Issues: read and write*; an App created
+again, remove the label and add it again. If someone else edits the title or description after you
+added the label, Taskpod starts nothing and asks you on the issue to read it and label it again.
+The App needs *Issues: read and write*; an App created
 before Taskpod 0.2.8 needs it added on GitHub (*Settings → Developer settings → GitHub Apps →
 Permissions*) and accepted on each installation.
 
@@ -327,7 +409,10 @@ intake:
     projects: {SHOP: acme/shop}
 ```
 
-The task gets the last 30 comments, whoever wrote them.
+The task gets the last 30 comments by the person who added the label and by people who linked their
+Jira account in Taskpod, and says how many others were left out. An issue created with the label
+belongs to its creator, not to its reporter. As on GitHub, an edit of the summary or description by
+someone else after that needs a new label.
 
 Users link their Jira account on **My token** (paste their Jira profile URL). The task carries the
 issue key as its ticket key, and the PR links the Jira issue.
@@ -363,6 +448,14 @@ pipeline and release, and the rulesets to import. Its *Add a repository* guide w
    promote. Add bots that push branches (Renovate, Dependabot) as bypass actors after the import.
 4. Run the preflight: the repository's ruleset turns `pass` (it checks branches and tags).
 
+`taskpod-work-branches` is an optional extra: it blocks force pushes on `claude/**`, so a task cannot
+rewrite another task's branch (it can still add commits). Taskpod deletes finished work branches
+itself, so the file blocks deletions only where a [merge App](#a-separate-app-for-merging) is
+installed, which then does the cleanup.
+
+With `git.requireRulesets: true` no task starts in a repository without the `claude/**` and tag
+rulesets; it fails with a message that names what is missing. Import them everywhere first.
+
 ### Merging and releases
 
 Admins can finish the work from Taskpod:
@@ -383,6 +476,36 @@ Admins can finish the work from Taskpod:
       your-org/lib: {type: tag, branch: main}            # tag main + GitHub release with notes
   ```
   The push to the release branch or the new tag starts your repository's own release workflow.
+
+After such an extra attempt Taskpod reads the pull request's new head from GitHub. It goes on by
+itself only when that commit is exactly the approved one plus the base branch, with the same content
+as GitHub's own test merge. When conflicts were resolved (or the base moved in between), the merge
+stops with a link to the changes, and one click merges the new head once you have looked at it.
+
+### A separate App for merging
+
+Optional. GitHub cannot tell the App token in a sandbox from the orchestrator's token of the same
+App. So as long as one App does everything, a rule that lets Taskpod merge pull requests also lets
+the code in a sandbox do it, and a `promote` or `tag` release leaves the release branch or tag
+creation open to tasks. With a second App, the *merge App*, the rulesets let only that one through.
+It merges, promotes, releases and deletes finished work branches; its token never leaves the
+orchestrator. In this order:
+
+1. **Create it:** *Admin → Merge App → Create merge App*, for the account that owns the
+   repositories. It gets *Contents: read and write* and *Pull requests: read*; tick *Workflows* if
+   pull requests or releases can change `.github/workflows`. Or create it yourself, store its key
+   like the first App's (`--from-file=private-key=merge-app.pem`) and set
+   `git.mergeApp: {appId: "234567", privateKeySecretRef: taskpod-merge-app}`.
+2. **Install it** on the repositories. Where it is missing, the main App goes on merging, and the
+   admin page, the task log and the Releases page say so.
+3. **Import the rulesets again**, only after step 2: download each repository's files from
+   *Admin → Repositories*, delete the old rulesets of the same names on GitHub and import the new
+   ones. Until then the main App steps in when GitHub refuses the merge App.
+4. **Run the preflight.** The Repositories table names the repositories that lack the merge App or
+   whose rulesets still let the main App through.
+
+Before you remove the merge App or uninstall it from a repository, remember that its rulesets let
+only that App through: import the repository's rulesets once more afterwards.
 
 The same functions are available as a JSON API (`/api/...`, session cookie plus `X-CSRF-Token`
 header). See [BUILD_SPEC.md](BUILD_SPEC.md) §8.
@@ -486,7 +609,7 @@ there.
   (`Authorization: Bearer tp_...`).
 - **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
   submissions, tokens saved or deleted, cancels, user creation, failed logins, disabled users, password
-  resets and two-factor changes (turned on or off, recovery codes used or renewed, lockouts).
+  changes and resets, and two-factor changes (turned on or off, recovery codes used or renewed, lockouts).
 - **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
   cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
   branches of cancelled, dismissed or failed tasks without a PR after `sandbox.branchRetentionDays`,
@@ -518,6 +641,9 @@ there.
 ```bash
 uv venv -p 3.12 .venv && uv pip install --python .venv -e "orchestrator[dev]"
 
+# To test with the exact packages of the image, install them first:
+# uv pip install --python .venv --require-hashes -r orchestrator/requirements.txt
+
 # Orchestrator: needs a throwaway Postgres
 docker run -d --rm --name taskpod-test-pg -e POSTGRES_USER=taskpod -e POSTGRES_PASSWORD=taskpod \
   -e POSTGRES_DB=taskpod -p 55432:5432 postgres:16
@@ -529,6 +655,12 @@ docker build -t taskpod-runner:dev runner
 docker build -t taskpod-runner-wavework:dev -f runner/Dockerfile.wavework runner
 (cd runner && ../.venv/bin/pytest)
 ```
+
+`orchestrator/requirements.txt` locks the Python packages of the orchestrator image, with hashes; CI
+tests with the same ones. After changing the dependencies in `orchestrator/pyproject.toml`, run the
+`uv pip compile` command at the top of that file in `orchestrator/` (add `--upgrade` to renew all
+versions). Renovate renews it every week. The build backend, hatchling, is pinned in both `pyproject.toml`
+files and locked with the rest.
 
 ### End-to-end on kind
 

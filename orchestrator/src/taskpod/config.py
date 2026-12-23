@@ -325,6 +325,10 @@ class Settings:
     github_app_private_key: str
     allowed_repos: tuple[str, ...]
     runner_image: str
+    # Optional second App that merges, promotes and releases (git.mergeApp); never used for a sandbox.
+    merge_app_id: str = ""
+    merge_app_private_key: str = ""
+    require_rulesets: bool = False  # git.requireRulesets: no task without the claude/** and tag rulesets
     git_api_host: str = ""  # the API's host where it differs from git_host ("": see git.github.api_base_for)
     model_auth: str = "subscription"
     git_provider: str = "github"
@@ -335,6 +339,8 @@ class Settings:
     task_timeout_seconds: int = 3600
     wavework_timeout_seconds: int = 3600
     scope_timeout_seconds: int = 900
+    # How long a pod may take to start (scheduling, image pull) before its time limit begins.
+    start_timeout_seconds: int = 1800
     scope_max_turns: int = 40
     scope_max_parallel_per_user: int = 1
     max_turns: int = 80
@@ -405,6 +411,12 @@ class Settings:
         github_app_key = env.get("TASKPOD_GITHUB_APP_PRIVATE_KEY", "")
         if bool(github_app_id) != bool(github_app_key):
             raise ConfigError("TASKPOD_GITHUB_APP_ID and TASKPOD_GITHUB_APP_PRIVATE_KEY go together: set both or neither")
+        merge_app_id = env.get("TASKPOD_MERGE_APP_ID", "").strip()
+        merge_app_key = env.get("TASKPOD_MERGE_APP_PRIVATE_KEY", "")
+        if bool(merge_app_id) != bool(merge_app_key):
+            raise ConfigError("TASKPOD_MERGE_APP_ID and TASKPOD_MERGE_APP_PRIVATE_KEY go together: set both or neither")
+        if merge_app_id and merge_app_id == github_app_id:
+            raise ConfigError("TASKPOD_MERGE_APP_ID must be another GitHub App than TASKPOD_GITHUB_APP_ID")
 
         model_auth = env.get("TASKPOD_MODEL_AUTH", "subscription")
         if model_auth not in MODEL_AUTH_VALUES:
@@ -451,6 +463,9 @@ class Settings:
             git_api_host=env.get("TASKPOD_GIT_API_HOST", "").strip(),
             github_app_id=github_app_id,
             github_app_private_key=github_app_key,
+            merge_app_id=merge_app_id,
+            merge_app_private_key=merge_app_key,
+            require_rulesets=_bool(env, "TASKPOD_REQUIRE_RULESETS", False),
             allowed_repos=allowed_repos,
             runner_image=_required(env, "TASKPOD_RUNNER_IMAGE"),
             model_auth=model_auth,
@@ -462,6 +477,7 @@ class Settings:
             task_timeout_seconds=_int(env, "TASKPOD_TASK_TIMEOUT_SECONDS", 3600),
             wavework_timeout_seconds=_int(env, "TASKPOD_WAVEWORK_TIMEOUT_SECONDS", 3600),
             scope_timeout_seconds=_int(env, "TASKPOD_SCOPE_TIMEOUT_SECONDS", 900),
+            start_timeout_seconds=_int(env, "TASKPOD_START_TIMEOUT_SECONDS", 1800),
             scope_max_turns=_int(env, "TASKPOD_SCOPE_MAX_TURNS", 40),
             max_turns=_int(env, "TASKPOD_MAX_TURNS", 80),
             max_parallel_per_user=_int(env, "TASKPOD_MAX_PARALLEL_PER_USER", 2),

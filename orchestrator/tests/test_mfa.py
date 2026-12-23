@@ -251,7 +251,12 @@ async def test_admin_resets_mfa(web):
         ann = (await s.execute(select(User).where(User.subject == "ann"))).scalar_one()
     assert f"/admin/users/{ann.id}/mfa/reset" in page
     assert (await c.post(f"/admin/users/{ann.id}/mfa/reset", headers=csrf(c))).status_code == 403
-    assert (await admin.post(f"/admin/users/{ann.id}/mfa/reset", headers=csrf(admin))).status_code == 303
+    url = f"/admin/users/{ann.id}/mfa/reset"
+    for data in ({}, {"own_password": "wrong password!"}):
+        r = await admin.post(url, data=data, headers=csrf(admin))
+        assert r.status_code == 422 and "Your own password is wrong" in r.text
+    assert (await c.get("/api/me")).json()["mfa"] is True
+    assert (await admin.post(url, data={"own_password": PASSWORD}, headers=csrf(admin))).status_code == 303
     b = await client()
     r = await b.post("/auth/local/login", json={"username": "ann", "password": PASSWORD})
     assert r.status_code == 200

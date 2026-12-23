@@ -7,7 +7,8 @@ person who asked for the work. The task runs as the Taskpod user who linked that
 their own Claude token; there is no way to make it run as anyone else.
 
 Each label event is handled once (`intake_items`): removing the label and adding it again asks
-for a new task. Taskpod comments on the issue with the task's link, or with why it did not start
+for a new task. The labeller vouches for the text they saw, so an issue whose title or body someone
+else edited after the label starts nothing until it is labelled again. Taskpod comments on the issue with the task's link, or with why it did not start
 one, when the App may write issues.
 """
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, or_, select
@@ -22,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 
 from taskpod import service
 from taskpod.db.models import IntakeItem, IntakeRecord, User
-from taskpod.git.base import INTAKE_MARKER, Feedback, GitHostError, GitHostRateLimited, Issue
+from taskpod.git.base import INTAKE_MARKER, Feedback, GitHostError, GitHostRateLimited, Issue, LabelEvent
 from taskpod.logs import audit
 from taskpod.repos import RepoCatalog
 
@@ -146,7 +148,7 @@ class Intake:
 
         actor = event.actor
         try:
-            outcome, detail, task_id = await self._create(issue, actor, ref, key)
+            outcome, detail, task_id = await self._create(issue, event, ref, key)
             if outcome != IntakeItem.CREATED:
                 await record(self.sessions, source=SOURCE, key=key, ref=ref, actor=actor, outcome=outcome)
         except IntegrityError:
@@ -165,7 +167,8 @@ class Intake:
         self._seen[seen_key] = issue.updated_at
         return 1 if outcome == IntakeItem.CREATED else 0
 
-    async def _create(self, issue: Issue, actor: str, ref: str, key: str):
+    async def _create(self, issue: Issue, event: LabelEvent, ref: str, key: str):
+        actor = event.actor
         async with self.sessions() as s:
             user = (await s.execute(select(User).where(User.github_login == actor.lower()))).scalar_one_or_none()
         if user is None:
@@ -173,6 +176,13 @@ class Intake:
         not_ready = readiness(user, "**My token**")
         if not_ready:
             return IntakeItem.NOT_READY, not_ready, None
+        text = await self.git.issue_text(issue.repo, issue.number, event.at)
+        others = sorted(who for who in text.editors if who.lower() != actor.lower())
+        if others:
+            names = ", ".join(f"`{who}`" if who else "someone GitHub does not name" for who in others)
+            return IntakeItem.REJECTED, (f"the title or description was edited after that, by {names}. "
+                                         "Read the issue again, then remove the label and add it again."), None
+        issue = replace(issue, title=text.title, body=text.body)
         base = await self.git.default_branch(issue.repo)
         comments = await self.git.issue_comments(issue.repo, issue.number)
         return await create_task(self.sessions, self.settings, user.id, source=SOURCE, key=key, ref=ref, actor=actor,

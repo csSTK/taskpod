@@ -17,8 +17,11 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Clear</button></form></div>
         {% endfor %}</td>
       {% if auth_mode == "local" %}<td>{% if u.mfa_enabled_at %}on
-        {% if u.id != user.id %}<form method="post" action="/admin/users/{{ u.id }}/mfa/reset" class="inline" data-confirm="Turn off two-factor authentication for {{ u.subject }}? They can then log in with their password alone.">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Reset</button></form>{% endif %}
+        {% if u.id != user.id %}<details><summary>Reset</summary>
+        <form method="post" action="/admin/users/{{ u.id }}/mfa/reset" data-confirm="Turn off two-factor authentication for {{ u.subject }}? They can then log in with their password alone.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          {% if user.password_hash %}<label>Your own password <input name="own_password" type="password" autocomplete="current-password" required></label>{% endif %}
+          <button type="submit" class="danger">Turn off two-factor</button></form></details>{% endif %}
         {% elif u.password_hash %}off{% endif %}</td>{% endif %}
       <td>{% if u.disabled_at %}disabled
         <form method="post" action="/admin/users/{{ u.id }}/enable" class="inline">
@@ -32,6 +35,7 @@
         <form method="post" action="/admin/users/{{ u.id }}/password" data-confirm="Set a new password for {{ u.subject }}? Their sessions end and their API tokens are deleted.">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <label>New password <input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
+          {% if user.password_hash %}<label>Your own password <input name="own_password" type="password" autocomplete="current-password" required></label>{% endif %}
           <button type="submit">Set password</button></form></details>
         {% endif %}</td></tr>
     {% endfor %}
@@ -124,6 +128,51 @@
   {% endif %}
 </section>
 {% set r = repositories %}
+{% set ma = ga.merge %}
+{% if ma and ga.configured %}
+<section class="card" id="merge-app">
+  <h2>Merge App <small class="muted">(optional)</small></h2>
+  <p class="muted">A second GitHub App that only merges pull requests, promotes branches, creates releases and deletes finished work branches. Sandboxes never get its token. GitHub cannot tell the main App's token in a sandbox from Taskpod's own, so only with a second App can the rulesets keep tasks from merging.</p>
+  {% if request.query_params.get("merge_app_created") %}<p class="notice">The merge App was created. Next: steps 2 to 4 below.</p>{% endif %}
+  {% if merge_app_error %}<p class="error">{{ merge_app_error }}</p>{% endif %}
+  {% if r.merge_error %}<p class="error">{{ r.merge_error }}</p>{% endif %}
+  {% if ma.configured %}
+    {% if ma.stored and ma.stored.source == "database" %}
+    <p><a href="{{ ma.stored.html_url }}">{{ ma.stored.slug }}</a> (App ID {{ ma.stored.app_id }}{% if ma.stored.owner %}, owned by {{ ma.stored.owner }}{% endif %}), created on this page. Its private key is stored encrypted in the database.</p>
+    <details id="forget-merge-app">
+      <summary>Replace or remove this App</summary>
+      <p class="muted">Taskpod forgets the App and its key, and the main App merges and releases again. Where the rulesets let only this App through, that fails until you import the repository's rulesets again. The App itself stays on GitHub: delete it <a href="{{ ma.stored.html_url }}">there</a>.</p>
+      <form method="post" action="/admin/merge-app/forget">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label class="check"><input type="checkbox" name="confirm" required> Forget {{ ma.stored.slug }} and its key</label>
+        <button type="submit" class="secondary">Forget this App</button>
+      </form>
+    </details>
+    {% else %}
+    <p>{% if r.merge_app %}<a href="{{ r.merge_app.html_url }}">{{ r.merge_app.slug }}</a> (App ID {{ r.merge_app.id }}){% else %}App ID {{ ma.stored.app_id if ma.stored else "?" }}{% endif %}, from the Helm values (<code>git.mergeApp</code>).</p>
+    {% endif %}
+  {% endif %}
+  {% set merge_page = r.merge_app.html_url if r.merge_app else (ma.stored.html_url if ma.stored else "") %}
+  <ol>
+    <li>{% if ma.configured %}<span class="status s-pass">done</span> {% endif %}<strong>Create the App</strong>{% if not ma.configured %} with the form below{% endif %}.</li>
+    <li><strong>Install it</strong> on the repositories Taskpod works on{% if merge_page %}: <a href="{{ merge_page }}/installations/new">installation page</a>{% endif %}. Where it is not installed, the main App keeps merging.</li>
+    <li><strong>Import the rulesets again.</strong> Only after step 2, download each repository's files from the table below. On GitHub, delete the old rulesets of the same names and import the new ones: they let the merge App through instead of the main one, and close tag creation and the release branch to tasks.</li>
+    <li><strong>Check it:</strong> run the preflight. The table then says which repositories still let the main App through.</li>
+  </ol>
+  {% if not ma.configured %}
+  <form method="post" action="/admin/merge-app" class="grid">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Owner <input name="owner" placeholder="your personal account" autocomplete="off">
+      <small class="muted">The owner of the repositories: an organization name, or empty for your own account.</small></label>
+    <label>Name <input name="name" placeholder="{{ ma.default_name }}" maxlength="34">
+      <small class="muted">Must be unique on GitHub.</small></label>
+    <label class="check wide"><input type="checkbox" name="workflows"> Merge and release changes of <code>.github/workflows</code> too (Workflows: write)</label>
+    <p class="muted small wide">Needed if pull requests or releases can contain workflow changes, for example when the main App has this permission.</p>
+    <div class="wide"><button type="submit" class="secondary">Create merge App</button></div>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
 <section class="card" id="repositories">
   <h2>Repositories</h2>
   {% if not ga.configured %}<p class="muted">Create the GitHub App above first.</p>{% elif r.error %}<p class="error">{{ r.error }}</p>{% endif %}
@@ -135,11 +184,11 @@
     {% for row in r.rows %}
     <tr>
       <td><a href="https://{{ git_host }}/{{ row.name }}">{{ row.name }}</a>{% if row.covered_by and row.covered_by != row.name %} <small class="muted">via {{ row.covered_by }}</small>{% endif %}</td>
-      <td>{% if row.installed is none %}<span class="muted">unknown</span>{% elif row.installed %}<span class="status s-pass">installed</span>{% else %}<span class="status s-fail">not installed</span>{% endif %}</td>
-      <td>{% if row.ruleset is none %}<span class="muted">not checked yet</span>{% elif not row.ruleset %}<span class="status s-pass">pass</span>{% else %}<span class="status s-warn">missing</span><br><small>{{ row.ruleset|join("; ") }}</small>{% endif %}</td>
+      <td>{% if row.installed is none %}<span class="muted">unknown</span>{% elif row.installed %}<span class="status s-pass">installed</span>{% else %}<span class="status s-fail">not installed</span>{% endif %}{% if ma and ma.configured %}<br><small>merge App: {% if row.merge_installed is none %}unknown{% elif row.merge_installed %}installed{% else %}<span class="status s-warn">not installed</span>, the main App merges here{% endif %}</small>{% endif %}</td>
+      <td>{% if row.ruleset is none %}<span class="muted">not checked yet</span>{% elif not row.ruleset %}<span class="status s-pass">pass</span>{% else %}<span class="status s-warn">missing</span><br><small>{{ row.ruleset|join("; ") }}</small>{% endif %}{% if ma and ma.configured and row.merge_problems %}<br><small><span class="status s-warn">merge App</span> {{ row.merge_problems|join("; ") }}</small>{% endif %}</td>
       <td>{{ row.pipeline }}</td>
       <td>{% if row.release %}{{ row.release.type }} <small class="muted">{{ row.release.source }}{% if row.release.to %} → {{ row.release.to }}{% endif %}</small>{% else %}<span class="muted">–</span>{% endif %}</td>
-      <td>{% if r.app %}<a href="/admin/repositories/{{ row.name }}/taskpod-sandbox.json">taskpod-sandbox</a> · <a href="/admin/repositories/{{ row.name }}/taskpod-tags.json">taskpod-tags</a>{% if row.release and row.release.type == "promote" %} · <a href="/admin/repositories/{{ row.name }}/taskpod-release.json">taskpod-release</a>{% endif %}
+      <td>{% if r.app %}<a href="/admin/repositories/{{ row.name }}/taskpod-sandbox.json">taskpod-sandbox</a> · <a href="/admin/repositories/{{ row.name }}/taskpod-tags.json">taskpod-tags</a>{% if row.release and row.release.type == "promote" %} · <a href="/admin/repositories/{{ row.name }}/taskpod-release.json">taskpod-release</a>{% endif %} · <a href="/admin/repositories/{{ row.name }}/taskpod-work-branches.json">taskpod-work-branches</a> <small class="muted">(optional)</small>
         · <a href="https://{{ git_host }}/{{ row.name }}/settings/rules">rules on GitHub</a>{% endif %}</td>
     </tr>
     {% endfor %}
@@ -163,9 +212,10 @@
         Otherwise, add it to <code>git.allowedRepos</code> in your Helm values and run <code>helm upgrade</code>.
         {% else %}<code>git.allowedRepos</code> lists exact repositories, so add it there and run <code>helm upgrade</code>. To skip this step next time, use an owner wildcard such as <code>{{ (r.owners[0] if r.owners else "your-org") }}/*</code>: then installing the App is enough.{% endif %}</li>
       <li><strong>Keep the sandbox on <code>claude/**</code> branches.</strong> Download the repository's <em>taskpod-sandbox</em> and <em>taskpod-tags</em> rulesets from the table, then on GitHub open the repository's <em>Settings → Rules → Rulesets → New ruleset → Import a ruleset</em> and upload each.
-        <em>taskpod-sandbox</em> restricts every branch outside <code>claude/**</code>; repository admins can always bypass it, the Taskpod App only to merge pull requests.
-        <em>taskpod-tags</em> stops tasks from creating, moving or deleting tags, which could start a release workflow; only repository admins bypass it. With a <code>tag</code> release it leaves tag creation open, since the App creates the release tag.
+        <em>taskpod-sandbox</em> restricts every branch outside <code>claude/**</code>; repository admins can always bypass it, the Taskpod App (or the merge App, once installed) only to merge pull requests.
+        <em>taskpod-tags</em> stops tasks from creating, moving or deleting tags, which could start a release workflow; only repository admins bypass it. With a <code>tag</code> release and no merge App it leaves tag creation open, since the App creates the release tag.
         Repositories with a promote release get a second file, <em>taskpod-release</em>, that lets the App fast-forward the release branch.
+        <em>taskpod-work-branches</em> is optional: it blocks force pushes on <code>claude/**</code>, so a task cannot rewrite another task's branch{% if ma and ma.configured %}, and, with the merge App installed, deletions{% endif %}.
         If bots such as Renovate or Dependabot push branches there, add them as bypass actors after the import.</li>
       <li><strong>Optional settings</strong> in your Helm values: the pipeline (<code>git.repoPipelines</code>), one-click releases (<code>git.repoReleases</code>), and, if tasks may change <code>.github/workflows</code>, the App's <em>Workflows: read and write</em> permission.</li>
       <li><strong>Check it.</strong> Run the preflight below: the repository's ruleset turns <span class="status s-pass">pass</span>.</li>

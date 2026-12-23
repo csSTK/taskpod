@@ -66,6 +66,26 @@
 </section>
 {% endif %}
 {% if mfa %}
+<section class="card narrow" id="password">
+  <h2>Password</h2>
+  {% if password_error %}<p class="error">{{ password_error }}</p>{% endif %}
+  {% if password_changed %}<p class="notice" id="password-changed">Your password is changed. Your other sessions ended and your API tokens are deleted.</p>{% endif %}
+  {% if user.subject == "admin" %}
+  <p class="muted">The password of <code>admin</code> comes from the Secret Taskpod was installed with. Change it there and restart Taskpod.</p>
+  {% else %}
+  <p>Changing it logs you out everywhere else and deletes all your API tokens: make new ones for the command line tool and scripts.</p>
+  <details{% if password_error %} open{% endif %}>
+    <summary>Change password</summary>
+    <form method="post" action="/token/password">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+      <label>New password (at least 12 characters) <input name="new_password" type="password" minlength="12" autocomplete="new-password" required></label>
+      {% if mfa.enabled %}<label>Code from your app or a recovery code <input name="code" autocomplete="one-time-code" maxlength="20" required></label>{% endif %}
+      <button type="submit">Change password</button>
+    </form>
+  </details>
+  {% endif %}
+</section>
 <section class="card narrow" id="mfa">
   <h2>Two-factor authentication</h2>
   {% if mfa_error %}<p class="error">{{ mfa_error }}</p>{% endif %}

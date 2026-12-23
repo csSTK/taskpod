@@ -22,8 +22,13 @@ PIPELINE="${TASKPOD_PIPELINE:-plain}"
 MAX_TURNS="${TASKPOD_MAX_TURNS:-80}"
 CLAUDE_EXIT_GRACE="${TASKPOD_CLAUDE_EXIT_GRACE:-60}"  # seconds of quiet after the result event
 MAX_MESSAGE_BYTES=4000  # Kubernetes keeps at most 4096 bytes
-# Partial work (BUILD_SPEC 10.3): stop the agent this many seconds before TASKPOD_DEADLINE (the end
-# of the Job's activeDeadlineSeconds, as a Unix time), so its work can still be committed and pushed.
+# The time limit counts from here: TASKPOD_DEADLINE is its end as a Unix time. An older orchestrator
+# sends only TASKPOD_DEADLINE, counted from the Job's creation.
+if [[ "${TASKPOD_TIME_LIMIT_SECONDS:-}" =~ ^[0-9]+$ ]]; then
+  TASKPOD_DEADLINE=$(($(date +%s) + TASKPOD_TIME_LIMIT_SECONDS))
+fi
+# Partial work (BUILD_SPEC 10.3): stop the agent this many seconds before TASKPOD_DEADLINE, after
+# which the Job's deadline kills the pod, so its work can still be committed and pushed.
 SAVE_RESERVE="${TASKPOD_SAVE_RESERVE_SECONDS:-120}"
 SOFT_DEADLINE=""
 if [[ "${TASKPOD_DEADLINE:-}" =~ ^[0-9]+$ ]]; then SOFT_DEADLINE=$((TASKPOD_DEADLINE - SAVE_RESERVE)); fi
@@ -803,6 +808,7 @@ run_setup() {
   step setup "Run ${SETUP_SCRIPT}"
   log "running ${SETUP_SCRIPT} (at most ${SETUP_TIMEOUT}s)"
   # Into a file, not a pipe: a background process it leaves would keep a pipe open and hang the run.
+  : > "$out"  # tail may start first
   timeout --kill-after=10 "$SETUP_TIMEOUT" bash "$SETUP_SCRIPT" < /dev/null > "$out" 2>&1 &
   BG_PID=$!
   tail -n +1 -f --pid="$BG_PID" "$out" &

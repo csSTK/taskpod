@@ -68,6 +68,14 @@ git:
   githubApp:
     appId: ""
     privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
+  # Optional second App that merges, promotes and releases; sandboxes never get its token (README,
+  # "A separate App for merging"). Empty: create it on the admin page, or go without.
+  mergeApp:
+    appId: ""
+    privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
+  # Start no task in a repository that lacks the rulesets keeping tasks on claude/** branches and off
+  # tags. Import them everywhere first: the preflight names the repositories without them.
+  requireRulesets: false
   repoPipelines: {}      # "owner/name": wavework, or the name of one of the factories below
   # Releases admins can make on the Releases page, per repository. Needs the GitHub App to update
   # the release branch, or to create tags and releases (see README, "Merging and releases").
@@ -85,7 +93,8 @@ git:
 sandbox:
   namespace: taskpod-sandbox
   runtimeClass: auto     # auto | <RuntimeClass name> | none
-  timeoutSeconds: 3600
+  timeoutSeconds: 3600       # per task, from the start of its container
+  startTimeoutSeconds: 1800  # how long a pod may take to start (scheduling, image pull) before the task fails
   maxTurns: 80
   maxParallelPerUser: 2
   waveworkTimeoutSeconds: 3600
@@ -173,6 +182,8 @@ ingress:
   # With neither tls nor externalTls the install fails: the task page, sign-in and OIDC redirects
   # would use plain http://. Set allowInsecure: true only for test setups (with auth.cookieSecure: false).
   allowInsecure: false
+  # Annotations for the whole site. A rate limit for logins belongs on a second Ingress for /login and
+  # /auth only: README, "Limiting login attempts per address", has examples for ingress-nginx and Traefik.
   annotations: {}
   # Proxies whose X-Forwarded-* headers are trusted (TASKPOD_FORWARDED_ALLOW_IPS): IPs or CIDRs,
   # e.g. the ingress controller's pod CIDR. Empty: only 127.0.0.1; logs then show the ingress's IP.

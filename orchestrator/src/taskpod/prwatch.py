@@ -42,8 +42,8 @@ log = logging.getLogger("taskpod.prwatch")
 MAX_AUTO_REVISIONS = 3
 MAX_CI_FIXES = 2
 MAX_CI_CHARS = 18_000
-# How the task events of a revision started here begin (the worker recognizes those runs by it).
-AUTO_REVISION, CI_FIX = AUTOMATIC = ("automatic revision", "fix of failing checks")
+# How the task events of a revision started here begin.
+AUTO_REVISION, CI_FIX = ("automatic revision", "fix of failing checks")
 REREAD = timedelta(minutes=10)
 WINDOW = timedelta(days=14)  # done tasks older than this are no longer watched
 STATE_WINDOW = timedelta(days=60)  # PRs whose merge or close the dashboard still waits for

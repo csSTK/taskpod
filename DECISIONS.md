@@ -1325,7 +1325,7 @@ after the result-mapping change: 8 passed in 10 min 5 s.
 - **Liveness watches progress, not tick length.** `/healthz` fails after 30 minutes without a finished step. A tick
   over many tasks may take long; one step cannot, because every outside call has a timeout. A database or Git host
   outage does not fail it, since a restart would not help.
-- **A pod never seen running is `pod_error`, not `timeout`.** The time limit still counts from the Job's creation.
+- **A pod never seen running is `pod_error`, not `timeout`.**
 - **No Job without the proxy's address** while NetworkPolicies are on: the pod has no DNS and could only fail. The last
   known address outlives failed lookups, because a Service keeps its ClusterIP.
 - **`unknown` is a preflight status of its own.** A probe that did not report says nothing about NetworkPolicy.
@@ -1380,3 +1380,71 @@ after the result-mapping change: 8 passed in 10 min 5 s.
 - **Closed pull requests** are not watched, so the task page has *Check again* for one that was reopened, instead of offering actions that GitHub's state refuses.
 - **Unsent text** is kept in `sessionStorage` (this tab, this user) only while a form is sent, and filled in again after a login.
 - **Browser tests** run only with `TASKPOD_PLAYWRIGHT` set, so the test setup needs no browser.
+
+## Access: own password, confirming admin actions, login limits, locked packages (2026-12-23)
+
+- **Changing one's own password keeps this session only.** Every other session ends and all API tokens are
+  deleted, as after a reset by an admin: whoever knew the old password may have made tokens. The form says so.
+  `admin` is refused, since the Secret would set its password back at the next restart.
+- **A reset by an admin wins over a change under way.** After the old password was checked, the user's row is
+  locked and the session epoch compared, so someone with a leaked password cannot overwrite the new one.
+- **Admins confirm resets with their own password**, not with a code: it is meant for an unattended or stolen
+  browser session. Wrong ones count as at login, per browser. OIDC admins have no password here and
+  are not asked.
+- **No limit per client address in Taskpod.** It often sees only the ingress address. The README shows a second
+  Ingress for `/login` and `/auth` (ingress-nginx, Traefik), because annotations on the chart's own Ingress
+  would also limit the live pages.
+- **`orchestrator/requirements.txt` locks the image's packages with hashes**, wheels only, since building a
+  package from source would fetch unlocked build tools. hatchling is locked in the same file (extra `build`) and
+  the project is built without build isolation; it stays in the image, which is small and simpler than a second
+  lock. The file is named `requirements.txt` because that is the only name Renovate documents for refreshing with pip-compile.
+- **Renovate renews the lock as a whole once a week** instead of one pull request per package; the lower bounds in
+  `pyproject.toml` stay. CI installs the lock before the test tools, which are not locked.
+
+## Merging with a separate App, and confirming merge fixes (2026-12-23)
+
+- **Merge App.** A second, optional GitHub App does what writes to protected refs. It has its own table (`github_merge_app`) instead of a second row in `github_app`, so an older image still starts on the new schema. Needed permissions per GitHub's docs: Contents: write for all four calls, Pull requests: read for the PR's state.
+- The main App stands in where the merge App is not installed or GitHub refuses it. This cannot weaken anything: once the new rulesets are imported, GitHub refuses the main App. It is not tried after a lost answer (5xx, timeout).
+- Rulesets are generated with the merge App only for repositories it is installed on; if GitHub cannot say, the download fails instead of giving the wrong file.
+- The PR's state is read with the merge App: "blocked" may depend on who asks. If it says blocked, the main App's view counts too (old rulesets).
+- **Merge fixes.** "Clean" is proven by comparing the commit's tree with GitHub's test merge of the same two parents. The alternative, a merge on a temporary branch, would start the repository's CI. No proof (conflicts, base moved) means an admin confirms.
+- **git.requireRulesets** is off by default and tolerates open tag creation for `tag` releases, so installing the merge App before importing the rulesets stops no task.
+- **taskpod-work-branches** blocks deletions only with the merge App, since Taskpod deletes finished work branches itself.
+
+## Intake: whose words start a task (2026-12-23)
+
+- **The labeller vouches for the text they saw.** An issue whose title or body anyone else edited at or after the label
+  event starts nothing; Taskpod asks for a new label. Times have whole seconds, so an edit in the same second counts as
+  later. People with write access are no exception, and an editor GitHub does not name counts as someone else.
+- **One GraphQL query for text and edits.** REST does not say who edited a body. Reading both together leaves no
+  gap between check and use, so the prompt takes title and body from that query, not from the issue list. It runs once
+  per new label event, and only when a task would start. No answer: nothing is recorded, the next poll tries again.
+- **Jira: creator, not reporter,** for issues created with the label, because the reporter is an editable field. Issues a
+  bot or service desk creates get the "not linked" comment until a person labels them.
+- **Jira comments only from the labeller and linked, enabled Taskpod users,** matched as the labeller is (account ID,
+  or an email Jira shows). The prompt says how many others were left out, so a gap is visible.
+- **A revision without changes is done, whoever started it.** The pull request is as good as before; its comment
+  carries the answer. A merge fix without commits still fails, because the merge still cannot happen.
+- **The same edit rule for Jira,** from the changelog. The issue is read first and its history after it, so an edit in
+  between is found; the search's text is not used, as its index can lag behind. Only a complete history counts,
+  otherwise the next poll tries again. For an issue created with the label, any edit by someone other than the creator counts.
+- **"Revision finished, nothing to change" keeps the kind `pr_updated`,** with another text: webhook receivers know the
+  existing kinds, and a new one would be dropped by those that filter.
+
+## The time limit starts with the container (2026-12-23)
+
+Replaces the earlier rule that image pull time counts against the limit.
+
+- **The Job's deadline is moved, not replaced.** `activeDeadlineSeconds` counts from the Job's start, so the Job gets
+  time to start + time limit at first, and the loop patches it to the time the pod waited + time limit once the
+  container runs. Kubernetes still enforces the limit, also while the orchestrator is down; at worst (no patch) a hung
+  run lasts longer by what is left of the time to start. The Role needs `patch` on Jobs for this.
+- **The runner counts for itself.** `TASKPOD_TIME_LIMIT_SECONDS` from its own start needs no agreement with the
+  orchestrator's clock. The Job's deadline still compares the node's clock with the control plane's.
+- **`TASKPOD_DEADLINE` stays at Job creation + limit** for runner images that know only that. A later value could lie
+  after the Job's deadline and lose their work. They stop early after a late start until they are rebuilt.
+- **An annotation marks Jobs with the new counting.** Jobs from before the upgrade lack it and keep their deadline; they
+  are not failed after the time to start either.
+- **30 minutes to start, then `pod_error` with the pending reason.** Busy small clusters and autoscaling need more than a
+  few minutes. Where pods queue longer for other tasks, raise `sandbox.startTimeoutSeconds`.
+- **Chat turns get no `TASKPOD_TIME_LIMIT_SECONDS`:** they save nothing, so stopping them early would only cost time.

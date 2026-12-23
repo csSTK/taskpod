@@ -13,6 +13,7 @@
     Latest release: {% if ov.latest_tag %}<a href="{{ ov.latest_url }}">{{ ov.latest_tag }}</a>{% else %}none{% endif %}.{% endif %}
   </p>
   {% if error and error_repo == ov.repo %}<p class="error">{{ error }}</p>{% endif %}
+  {% if ov.warning %}<p class="muted" id="merge-app-warning">Note: {{ ov.warning }}</p>{% endif %}
   {% if ov.problem %}
   <p class="error">{{ ov.problem }}</p>
   {% elif ov.pending == 0 %}

@@ -115,7 +115,7 @@ async def test_timeout(sessions, user, cluster, git):
     task_id = await submit(sessions, user)
     await worker.tick()
     name = (await load(sessions, task_id)).job_name
-    assert cluster.jobs[name].manifest["spec"]["activeDeadlineSeconds"] == 30
+    assert cluster.jobs[name].manifest["spec"]["activeDeadlineSeconds"] == 1800 + 30
     cluster.start_pod(name)
     await worker.tick()
     cluster.deadline(name)
@@ -131,7 +131,7 @@ async def test_wavework_uses_its_own_timeout(sessions, user, cluster, git):
     await worker.tick()
     name = (await load(sessions, task_id)).job_name
     spec = cluster.jobs[name].manifest["spec"]
-    assert spec["activeDeadlineSeconds"] == 7200
+    assert spec["activeDeadlineSeconds"] == 1800 + 7200
     assert spec["template"]["spec"]["containers"][0]["image"] == "taskpod-runner-wavework:test"
 
 

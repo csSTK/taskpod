@@ -351,7 +351,7 @@ async def test_github_merge_checks_and_release_calls():
     assert rel[2]["generate_release_notes"] is True and rel[2]["target_commitish"] == "h" * 40
     tokens = [c[2]["permissions"] for c in calls if c[1].endswith("/access_tokens")]
     assert {"checks": "read", "statuses": "read"} in tokens
-    assert {"pull_requests": "write", "contents": "write"} in tokens
+    assert {"contents": "write"} in tokens
 
 
 def _key() -> str:

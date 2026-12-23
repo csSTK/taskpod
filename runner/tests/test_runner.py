@@ -438,6 +438,17 @@ def test_time_limit_stops_the_agent_and_saves_its_work(sandbox):
 
 
 @needs_image
+def test_time_limit_counts_from_the_runners_start(sandbox):
+    # The pod started late: TASKPOD_DEADLINE, counted from the Job's creation, has passed already.
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, "slow", extra_env={"TASKPOD_DEADLINE": str(int(time.time()) - 60),
+                                                              "TASKPOD_TIME_LIMIT_SECONDS": "140"})
+    assert 15 < time.monotonic() - started < 60, proc.stdout
+    assert result["result"] == "timeout", proc.stdout + proc.stderr
+    assert result.get("partial_branch") == WORK, proc.stdout
+
+
+@needs_image
 def test_sigterm_saves_partial_work_within_the_grace_period(sandbox):
     proc, result = run_entrypoint(sandbox, "slow", stop_when_started=True)
     assert proc.returncode == 1, proc.stdout + proc.stderr  # finished itself, not killed (137)
