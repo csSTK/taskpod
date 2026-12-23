@@ -20,7 +20,9 @@ def now() -> datetime:
 
 
 def make_engine(database_url: str) -> AsyncEngine:
-    return create_async_engine(database_url, pool_pre_ping=True)
+    # Up to 30 connections; Postgres allows 100 by default. Requests give theirs back before they
+    # wait for the Git host: the reconcile loop, /readyz and every page share this pool.
+    return create_async_engine(database_url, pool_pre_ping=True, pool_size=10, max_overflow=20)
 
 
 def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
@@ -203,16 +205,18 @@ async def lock_due_resumes(session: AsyncSession, at: datetime) -> list[Task]:
     return list(rows.scalars())
 
 
-async def revise_task(session: AsyncSession, task: Task, section: str, stage: str) -> None:
+async def revise_task(session: AsyncSession, task: Task, section: str, stage: str, at: datetime | None = None) -> None:
     """Requeue a task with a PR as its next attempt, continuing the PR branch (BUILD_SPEC 9).
 
-    `section` is the revision part of the prompt; it is stored as an event of `stage`.
+    `section` is the revision part of the prompt; it is stored as an event of `stage`. `at`: when
+    the review feedback was read; later feedback is for the next revision. `commit_sha` stays: it
+    is the PR's head until the attempt pushes.
     """
     task.attempt += 1
     task.continue_branch = task.work_branch
-    task.revised_at = now()
+    task.revised_at = at or now()
     task.status = TaskStatus.QUEUED
-    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "started_at",
                   "finished_at", "dismissed_at"):
         setattr(task, field, None)
     await usage.open_attempt(session, task, "revise", now())
@@ -226,7 +230,7 @@ async def queue_merge_fix(session: AsyncSession, task: Task, reason: str) -> Non
     task.attempt += 1
     task.continue_branch = task.work_branch
     task.status = TaskStatus.QUEUED
-    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "started_at",
                   "finished_at", "resume_at", "dismissed_at"):
         setattr(task, field, None)
     task.plan_limit_resumes = 0

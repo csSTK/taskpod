@@ -23,12 +23,11 @@ def fb(kind="review", state="changes_requested", body="Rename the helper.", auth
 
 
 def test_trigger():
-    assert trigger([]) == (None, "")
-    assert trigger([fb(state="approved"), fb(kind="comment", state=None, body="looks good")]) == (None, "")
-    assert trigger([fb()])[0] == "@rev requested changes"
-    why, instr = trigger([fb(kind="comment", state=None, body="/taskpod revise use snake_case\nand add a test"),
-                          fb(kind="comment", state=None, body="/TaskPod revise")])
-    assert why == "@rev commented /taskpod revise" and instr == "use snake_case\nand add a test"
+    assert trigger([]) is None
+    assert trigger([fb(state="approved"), fb(kind="comment", state=None, body="looks good")]) is None
+    assert trigger([fb()]) == "@rev requested changes"
+    assert trigger([fb(kind="comment", state=None, body="/TaskPod revise use snake_case")]) == \
+        "@rev commented /taskpod revise"
 
 
 async def done_task(sessions, user, cluster, git, *, opt_in=True):
@@ -105,7 +104,7 @@ async def test_automation_setting(web):
 # Fixing failing checks
 
 from taskpod.git.base import CheckFailure, CheckStatus  # noqa: E402
-from taskpod.prwatch import MAX_CI_FIXES, ci_instructions  # noqa: E402
+from taskpod.prwatch import MAX_CI_FIXES, ci_section  # noqa: E402
 
 
 async def ci_task(sessions, user, cluster, git):
@@ -120,8 +119,8 @@ async def ci_task(sessions, user, cluster, git):
     return task_id
 
 
-def test_ci_instructions():
-    text = ci_instructions("abc123def4567", [CheckFailure(name="lint", conclusion="failure", output="x" * 30_000)])
+def test_ci_section():
+    text = ci_section("abc123def4567", [CheckFailure(name="lint", conclusion="failure", output="x" * 30_000)])
     assert "`abc123def456`" in text and "### lint (failure)" in text and text.endswith("[cut: more output than fits]")
     assert len(text) < 18_100
 

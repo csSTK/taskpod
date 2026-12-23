@@ -167,6 +167,9 @@ class GitRetry:
     next_at: float = 0.0
 
 
+NO_NEW_COMMITS = "runner finished without new commits"  # how that task event begins
+
+
 class Worker:
     def __init__(self, settings: Settings, sessions: async_sessionmaker[AsyncSession], cluster, git: GitHost):
         self.settings = settings
@@ -179,6 +182,9 @@ class Worker:
         self._last_merge_poll = 0.0
         self._last_merge_advance = 0.0
         self._git_retries: dict[tuple[uuid.UUID, int], GitRetry] = {}  # by task and attempt; in memory: a restart tries at once
+        # Git tokens handed to sandboxes, by Job name, to revoke once the sandbox is gone. In memory:
+        # after a restart they just expire (within an hour).
+        self._sandbox_tokens: dict[str, list[str]] = {}
         self.notify_transport = None  # httpx transport for webhooks; tests replace it
 
     # Loop
@@ -587,6 +593,7 @@ class Worker:
                 return
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, str(exc))
             return
+        self._sandbox_tokens.setdefault(task.job_name, []).append(git_token)
 
         self._git_retries.pop((task.id, task.attempt), None)
 
@@ -665,7 +672,8 @@ class Worker:
         if not timed_out and await self._restart_early_death(s, task, pod, result):
             return
         task.summary = result.summary
-        task.commit_sha = result.commit
+        # Without new commits the pull request's head is still the commit of the attempt before.
+        task.commit_sha = result.commit or (task.commit_sha if task.pr_url else None)
         await usage.end_attempt(s, task, "timeout" if timed_out and result.result != "ok" else result.result,
                                 pod.finished_at or now(), result.usage, pod_started_at=pod.started_at)
         saved = result.result != "ok" and partial.accept_partial_branch(task, result.partial_branch)
@@ -690,6 +698,12 @@ class Worker:
                 f"runner finished without new commits, but {task.work_branch} holds earlier attempts' "
                 f"commits that are not on {task.base_branch} (head {head}): opening a pull request for them",
                 Redactor())
+            await self._to_pushing(s, task)
+        elif result.result == "no_changes" and await self._automatic_revision(s, task):
+            # Nobody waits for this run and the pull request is as good as before: say so there, and
+            # keep watching it. After the Revise button, no_changes is a failure the submitter sees.
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                 f"{NO_NEW_COMMITS}: the pull request stays as it is", Redactor())
             await self._to_pushing(s, task)
         elif result.result == "stopped" and result.implemented and partial.has_partial_work(task):
             # Everything is committed and only the final checks are open: a person can judge that on
@@ -744,6 +758,21 @@ class Worker:
                         extra={"task_id": str(task.id), "error": str(exc)})
             return None
         return cmp.head_sha if cmp.ahead_by > 0 and cmp.head_sha else None
+
+    async def _automatic_revision(self, s: AsyncSession, task: Task) -> bool:
+        """Whether this attempt is a revision that taskpod.prwatch started: it says so in an event
+        right after the revision request."""
+        if not task.pr_url or task.merge_state == MergeState.FIXING:
+            return False
+        return await self._noted(s, task, *(kind + " " for kind in prwatch.AUTOMATIC))
+
+    async def _noted(self, s: AsyncSession, task: Task, *starts: str) -> bool:
+        """Whether an orchestrator event since the last revision request starts like this."""
+        request = select(func.max(TaskEvent.id)).where(TaskEvent.task_id == task.id, TaskEvent.stage == revise.STAGE)
+        return await s.scalar(select(func.count()).select_from(TaskEvent).where(
+            TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR,
+            TaskEvent.id > request.scalar_subquery(),
+            or_(*(TaskEvent.line.startswith(start) for start in starts)))) > 0
 
     # Early sandbox death (BUILD_SPEC 9): a pod killed right after it started, before the agent
     # did anything, gets a new pod for the same attempt. The restart count is the job name's
@@ -891,6 +920,8 @@ class Worker:
         if age is not None and age < self.settings.git_token_refresh_seconds:
             return
         token = await self.git.sandbox_token(task.repo)
+        # The token before it stays valid until the sandbox is gone: a git call may be using it.
+        self._sandbox_tokens.setdefault(task.job_name, []).append(token)
         await self.cluster.update_git_token(task.job_name, token, now().isoformat())
         log.info("git token refreshed", extra={"task_id": str(task.id)})
 
@@ -928,7 +959,9 @@ class Worker:
                 raise GitHostError(f"{task.pr_url} is not a pull request URL")
             heading = (f"**Taskpod merged `{task.base_branch}` into this branch**"
                        if task.merge_state == MergeState.FIXING else None)
-            await self.git.comment_on_pull_request(task.repo, number, revise.comment_body(task, user, heading),
+            unchanged = await self._noted(s, task, NO_NEW_COMMITS)
+            await self.git.comment_on_pull_request(task.repo, number,
+                                                   revise.comment_body(task, user, heading, unchanged=unchanged),
                                                    revise.comment_marker(task))
         except GitHostError as exc:
             if await self._retry_git(s, task, exc):
@@ -1014,8 +1047,9 @@ class Worker:
         secret = jobs.task_secret(run, self.settings, claude_token=claude_token, git_token=git_token,
                                   prompt=prompt, minted_at=now().isoformat(), attachments=shots)
         manifest = jobs.job_manifest(run, self.settings, runtime_class=isolation.runtime_class, attachments=shots)
-        del claude_token, git_token
         sc.job_name = jobs.job_name(run)
+        self._sandbox_tokens.setdefault(sc.job_name, []).append(git_token)
+        del claude_token, git_token
         await self.cluster.create_secret(secret)
         await self.cluster.create_job(manifest)
         job = await self.cluster.get_job(sc.job_name)
@@ -1157,7 +1191,19 @@ class Worker:
         for secret in await self.cluster.list_task_secrets():
             if secret.name not in live:
                 await self.cluster.delete_secret(secret.name)
+        for name in [n for n in self._sandbox_tokens if n not in live]:
+            await self._revoke_tokens(name)
 
+    async def _revoke_tokens(self, job_name: str) -> None:
+        """Ends the Git tokens of a sandbox once its pod is gone: a stopping runner still pushes its
+        partial work. Best effort, one try: a token that stays expires within the hour."""
+        try:
+            if await self.cluster.get_pod(job_name) is not None:
+                return
+            for token in self._sandbox_tokens.pop(job_name):
+                await self.git.revoke_token(token)
+        except Exception as exc:
+            log.warning("revoking a sandbox's Git tokens failed", extra={"job": job_name, "error": str(exc)})
 
     # Housekeeping (BUILD_SPEC 9): expire unanswered questions, delete stale work branches and
     # old log lines.
