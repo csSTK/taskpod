@@ -17,7 +17,7 @@
       {% if rerunnable %}
       <form method="post" action="/tasks/{{ task.id }}/rerun">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" id="rerun"{% if partial_work %} title="Continue on the partial work on {{ partial_work.branch }}"{% endif %}>{% if partial_work %}Continue{% else %}Run again{% endif %}</button>
+        <button type="submit" id="rerun"{% if pr_retry %} title="Open the pull request for the finished work on {{ partial_work.branch }}"{% elif partial_work %} title="Continue on the partial work on {{ partial_work.branch }}"{% endif %}>{% if pr_retry %}Open pull request{% elif partial_work %}Continue{% else %}Run again{% endif %}</button>
       </form>
       {% if partial_work %}
       <form method="post" action="/tasks/{{ task.id }}/rerun">
@@ -51,6 +51,7 @@
   </div>
 </div>
 <main class="run">
+  {% if form_error %}<p class="card error-card" role="alert" id="form-error">{{ form_error }}</p>{% endif %}
   {% if task.isolation == "plain" %}<p class="banner warn">{{ plain_banner }}</p>{% endif %}
   {% if task.dismissed %}
   <form method="post" action="/tasks/{{ task.id }}/restore" class="card" id="dismissed-note">
@@ -62,11 +63,11 @@
   {% elif task.failure_reason == "stopped" %}<p class="card warn-card" id="stopped-note">The agent stopped on purpose before finishing and saved its work on <code>{{ task.work_branch }}</code>.{% if task.failure_detail and task.failure_detail != task.summary %} <strong>{{ task.failure_detail }}</strong>{% endif %} Read why in the summary below, then continue the task.</p>
   {% elif task.failure_detail %}<p class="card error-card">{{ task.failure_detail }}</p>{% endif %}
   {% if task.gate_failed and task.status == "done" and not task.pr_merged %}<p class="card warn-card" id="gate-failed">All of the work is on the <a href="{{ task.pr_url }}">pull request</a>, but the agent stopped at its final checks. Read why in the summary below and look at the pull request's own checks before you merge it.</p>{% endif %}
-  {% if partial_work %}<p class="card" id="partial-work">The unfinished work of this run is saved on
+  {% if partial_work %}<p class="card" id="partial-work">The {% if pr_retry %}finished{% else %}unfinished{% endif %} work of this run is saved on
     <a href="{{ partial_work.tree }}"><code>{{ partial_work.branch }}</code></a>
     (<a href="{{ partial_work.compare }}">compare with {{ task.base_branch }}</a>). No pull request was opened.
     {% if task.status == "waiting" %}When the task resumes, it continues from there.{% endif %}
-    {% if rerunnable %}<strong>Continue</strong> runs again on this branch and picks up from there; <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}
+    {% if rerunnable %}{% if pr_retry %}<strong>Open pull request</strong> tries that again without a new run;{% else %}<strong>Continue</strong> runs again on this branch and picks up from there;{% endif %} <strong>Start fresh</strong> uses a new branch from {{ task.base_branch }}.{% endif %}
     {% if task.status == "cancelled" %}The branch is deleted {{ retention_days }} days after the task was cancelled.{% elif dismissable %}The branch is kept until you dismiss the task, then deleted after {{ retention_days }} days.{% endif %}</p>{% endif %}
   {% if batch|length > 1 %}
   <p class="card" id="batch">Submitted together for {{ batch|length }} repositories:
@@ -76,7 +77,7 @@
   {% if task.status == "waiting" and task.depends_pending %}
   {% if dependency|display_status == "stopped" %}
   <p class="card warn-card" id="dependency">Waits for {{ dep_link }}, which stopped and needs you. Continue that task: this one starts by itself once {{ start_when[task.depends_pending] }}. Or start it now without waiting.</p>
-  {% elif dependency.status in ("failed", "cancelled") %}
+  {% elif dependency.status in ("failed", "cancelled") and (not dependency.pr_url or dependency.pr_state == "closed") %}
   <p class="card error-card" id="dependency">This task waits for {{ dep_link }}, which {{ dependency.status }}. It will not start by itself: start it now, cancel it, or run {{ dependency.title }} again.</p>
   {% else %}
   <p class="card" id="dependency">Waits for {{ dep_link }} ({{ m.STATUS_TEXT.get(dependency.status, dependency.status) }}{% if dependency.pr_url %}, <a href="{{ dependency.pr_url }}">PR {{ '#' ~ dependency.pr_url.rsplit('/', 1)[1] }}</a>{% endif %}). It starts by itself once {{ start_when[task.depends_pending] }}.</p>
@@ -109,9 +110,9 @@
   {% elif task.merge_state == "failed" and not task.pr_merged %}
   <p class="card error-card" id="merge-status"><strong>Merge stopped.</strong> {{ task.merge_detail }}</p>
   {% elif merge_open %}
-  <section class="card" id="merge-status">
+  <section class="card" id="merge-status" data-merge-task="{{ task.id }}" data-merge-state="{{ task.merge_state }}">
     <p><strong>{% if task.merge_state == "fixing" %}Merging {{ task.base_branch }} into the pull request{% else %}Merge requested{% endif %}.</strong>
-      {{ task.merge_detail or "Checking the pull request." }}</p>
+      <span id="merge-detail">{{ task.merge_detail or "Checking the pull request." }}</span></p>
     <p class="muted small">The pull request is merged with a merge commit once GitHub reports it mergeable and its checks passed. If it conflicts with or is behind {{ task.base_branch }}, one more attempt merges {{ task.base_branch }} into <code>{{ task.work_branch }}</code> first; Claude Code resolves conflicts on the submitter's Claude seat.</p>
     {% if merge_withdrawable %}
     <form method="post" action="/tasks/{{ task.id }}/merge/stop">
@@ -121,24 +122,34 @@
     {% endif %}
   </section>
   {% endif %}
+  {% if pr_closed %}
+  <form method="post" action="/tasks/{{ task.id }}/check-pr" class="card" id="pr-closed">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <p>The pull request was closed without being merged. To revise or merge it, reopen it on GitHub, then check again here.</p>
+    <button type="submit" class="secondary">Check again</button>
+  </form>
+  {% endif %}
   {% if mergeable %}
-  <section class="card" id="merge">
+  {% set head = merge_head or task.commit_sha or "" %}
+  <section class="card{{ ' warn-card' if merge_error }}" id="merge">
+    {% if merge_error %}<p class="error" id="merge-error">{{ merge_error }}{% if task.commit_sha %} <a href="https://{{ settings.git_host }}/{{ task.repo }}/compare/{{ task.commit_sha }}...{{ merge_head }}">Compare with the commit this task pushed</a>.{% endif %}</p>{% endif %}
     <form method="post" action="/tasks/{{ task.id }}/merge">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="head_sha" value="{{ head }}">
       <p class="muted">Merges the pull request into {{ task.base_branch }} with a merge commit once its checks passed. Conflicts with {{ task.base_branch }} are resolved first in one more attempt.</p>
-      <button type="submit" id="merge-submit">Merge pull request</button>
+      <button type="submit" id="merge-submit">Merge pull request{% if head %} at {{ head[:7] }}{% endif %}</button>
     </form>
   </section>
   {% endif %}
   {% if task.summary %}<section class="card"><h2>Summary</h2><div class="summary">{{ task.summary }}</div></section>{% endif %}
-  {% if revisable %}
-  <details class="card revise" id="revise">
+  {% if revisable or revise_text %}
+  <details class="card revise" id="revise"{% if revise_text is defined %} open{% endif %}>
     <summary>Revise from review</summary>
-    <form method="post" action="/tasks/{{ task.id }}/revise">
+    <form method="post" action="/tasks/{{ task.id }}/revise" data-draft="/tasks/{{ task.id }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <p class="muted">Runs the task again on <code>{{ task.work_branch }}</code> with the review comments of the pull request{% if task.revised_at %} written since the last revision{% endif %}, pushes new commits to the same pull request and comments there.</p>
       <label>Extra instructions <span class="muted">(optional)</span>
-        <textarea name="instructions" rows="4" maxlength="20000"></textarea></label>
+        <textarea name="instructions" rows="4" maxlength="20000">{{ revise_text or '' }}</textarea></label>
       <button type="submit" id="revise-submit">Revise</button>
     </form>
   </details>
@@ -148,7 +159,7 @@
   <h2 id="questions-title">Planning needs {{ questions|length }} decision{{ "s" if questions|length != 1 }}</h2>
   <p class="muted">The planner stopped before creating tasks. No sandbox runs while it waits for you.</p>
   {% if task.user_id == user.id %}
-  <form method="post" action="/tasks/{{ task.id }}/answer" id="answer-form">
+  <form method="post" action="/tasks/{{ task.id }}/answer" id="answer-form" data-draft="/tasks/{{ task.id }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="q-progress" hidden>
       <span class="q-step-label" aria-live="polite"></span>
@@ -156,12 +167,13 @@
       {% if questions|selectattr("has_recommended")|list %}<button type="button" class="secondary q-accept">Use all recommended</button>{% endif %}
     </div>
     {% for q in questions %}
+    {% set choice, note = (answers or {}).get("choice-" ~ q.id), (answers or {}).get("note-" ~ q.id, "") %}
     <fieldset class="question" data-qid="{{ q.id }}">
       <legend><span class="q-num">{{ loop.index }}.</span> {{ q.question }}</legend>
       {% if q.context %}<p class="muted q-context">{{ q.context }}</p>{% endif %}
       {% for o in q.options %}
       <label class="option">
-        <input type="radio" name="choice-{{ q.id }}" value="{{ loop.index0 }}" required{% if o.recommended %} data-recommended{% endif %}>
+        <input type="radio" name="choice-{{ q.id }}" value="{{ loop.index0 }}" required{% if o.recommended %} data-recommended{% endif %}{% if choice == loop.index0|string %} checked{% endif %}>
         <span class="option-body">
           <span class="option-label">{{ o.label }}{% if o.recommended %} <span class="rec">Recommended</span>{% endif %}</span>
           {% if o.detail %}<span class="option-detail">{{ o.detail }}</span>{% endif %}
@@ -170,13 +182,13 @@
       {% endfor %}
       {% if q.options %}
       <label class="option other">
-        <input type="radio" name="choice-{{ q.id }}" value="other" required>
+        <input type="radio" name="choice-{{ q.id }}" value="other" required{% if choice == "other" %} checked{% endif %}>
         <span class="option-body"><span class="option-label">Something else…</span><span class="option-detail">Write your own answer below.</span></span>
       </label>
       <label class="note">Your own answer, or a note to the chosen option <span class="muted">(needed for “Something else”)</span>
-        <textarea name="note-{{ q.id }}" rows="3" maxlength="5000"></textarea></label>
+        <textarea name="note-{{ q.id }}" rows="3" maxlength="5000">{{ note }}</textarea></label>
       {% else %}
-      <label class="note">Your answer <textarea name="note-{{ q.id }}" rows="3" maxlength="5000" required></textarea></label>
+      <label class="note">Your answer <textarea name="note-{{ q.id }}" rows="3" maxlength="5000" required>{{ note }}</textarea></label>
       {% endif %}
     </fieldset>
     {% endfor %}
@@ -212,12 +224,13 @@
     </aside>
     <section class="steps-card" aria-labelledby="steps-title" id="steps"
              data-task="{{ task.id }}" data-live="{{ 'yes' if live else 'no' }}" data-pipeline="{{ task.pipeline }}"
-             data-status="{{ task|display_status }}" data-steps='{{ steps|tojson }}'>
+             data-status="{{ task|display_status }}" data-steps='{{ steps|tojson }}' data-ended='{{ ended|tojson }}'>
       <div class="steps-head">
         <h2 id="steps-title"><span id="attempt-title">{{ task.pipeline }} · attempt {{ task.attempt }}</span></h2>
         <label class="search"><span class="sr-only">Search logs</span><input type="search" id="log-search" placeholder="Search logs"></label>
         <button type="button" class="secondary" id="expand-all">Expand all</button>
       </div>
+      <p class="banner warn" id="stream-note" role="status" hidden></p>
       <ol class="step-list" id="step-list"></ol>
       <noscript><p class="steps-foot">The step view needs JavaScript. <a href="/tasks/{{ task.id }}/log.txt">Open the raw log</a>.</p></noscript>
       <p class="steps-foot muted">Open a step to see its log, or <a href="/tasks/{{ task.id }}/log.txt" download>download the raw log</a>.</p>

@@ -9,7 +9,7 @@
   <script src="/static/htmx.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
-<body {% if user %}data-notify-poll="yes" {% endif %}hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
+<body {% if user %}data-notify-poll="yes" data-user="{{ user.id }}" {% endif %}hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
   <header class="top">
     <div class="top-inner">
       <a class="brand" href="/">

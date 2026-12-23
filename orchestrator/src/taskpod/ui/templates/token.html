@@ -52,7 +52,7 @@
   </table>
   {% endif %}
   {% if not me.has_token %}
-  <p class="muted">Save your main token above first.</p>
+  <p class="muted">Save your main token above first.{% if accounts %} Until then no task runs on the accounts listed here either.{% endif %}</p>
   {% elif accounts|length < max_accounts %}
   <form method="post" action="/token/accounts">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

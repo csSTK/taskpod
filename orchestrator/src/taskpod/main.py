@@ -5,15 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from starlette.exceptions import HTTPException
-from starlette.middleware.sessions import SessionMiddleware
 
 from taskpod import attachments, preflight
 from taskpod.api.routes import router as api_router
@@ -26,6 +27,12 @@ from taskpod.ui import routes as ui
 
 log = logging.getLogger("taskpod.app")
 ISOLATION_REFRESH_SECONDS = 600
+# The startup preflight, and again when its probe pod did not report (e.g. a slow first image pull).
+PREFLIGHT_DELAYS = (10, 300, 900)
+# Shutdown has to fit in the pod's termination grace period (30 seconds): first open responses get
+# DRAIN_SECONDS (cli.cmd_serve), then the worker this long to finish its step.
+DRAIN_SECONDS = 5
+WORKER_STOP_SECONDS = 20
 NO_APP_WARNING = ("Taskpod has no GitHub App yet, so tasks cannot run. An admin can create it on the "
                   "admin page.")
 # The largest request a client may send. The largest real one is a chat message with
@@ -89,7 +96,7 @@ async def _plain(send, status: int, body: bytes) -> None:
 def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: bool | None = None) -> FastAPI:
     settings.require_web()
     run_worker = settings.run_worker if start_worker is None else start_worker
-    state: dict = {"isolation": None, "preflight": None}
+    state: dict = {"isolation": None, "preflight": None, "worker": None}
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -98,14 +105,22 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
                 log.info("admin account created or its password set from the generated Secret")
             await _sync_token_flags(s)
         background = [asyncio.create_task(_refresh_isolation())]
+        worker = worker_task = None
         if run_worker and hasattr(cluster, "run_preflight"):
             background.append(asyncio.create_task(_startup_preflight()))
         if run_worker:
             from taskpod.worker import Worker
-            background.append(asyncio.create_task(Worker(settings, sessionmaker, cluster, git).run_forever()))
+            worker = state["worker"] = Worker(settings, sessionmaker, cluster, git)
+            worker_task = asyncio.create_task(worker.run_forever())
+            background.append(worker_task)
         try:
             yield
         finally:
+            if worker_task is not None:
+                # Let the step under way finish: stopped between a merge on GitHub and the commit
+                # that records it, it would be done twice or lost.
+                worker.stopping.set()
+                await asyncio.wait([worker_task], timeout=WORKER_STOP_SECONDS)
             for t in background:
                 t.cancel()
 
@@ -149,12 +164,16 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     async def _startup_preflight():
         # The full preflight (sandbox access, NetworkPolicy, egress proxy) needs the installed
         # chart, so it runs once the orchestrator is up, and again on demand from the admin page.
-        await asyncio.sleep(10)
-        try:
-            state["preflight"] = await cluster.run_preflight(git=git, settings=settings)
-            log.info("preflight finished", extra={"ok": state["preflight"]["ok"]})
-        except Exception:
-            log.exception("preflight failed to run")
+        for delay in PREFLIGHT_DELAYS:
+            await asyncio.sleep(delay)
+            try:
+                state["preflight"] = await cluster.run_preflight(git=git, settings=settings)
+                log.info("preflight finished", extra={"ok": state["preflight"]["ok"]})
+            except Exception:
+                log.exception("preflight failed to run")
+                continue
+            if preflight.networkpolicy_status(state["preflight"]) != preflight.UNKNOWN:
+                return
 
     app = FastAPI(title="Taskpod", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
@@ -162,6 +181,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.cluster = cluster
     app.state.git = git
     app.state.repos = RepoCatalog(settings, git)
+    app.state.stopping = lambda: False  # True once the server shuts down (cli.cmd_serve): open logs end
     app.state.notify_transport = None  # httpx transport for webhook tests; tests replace it
     app.state.isolation_mode = lambda: state["isolation"]
     app.state.egress_warning = lambda: " ".join(w for w in (
@@ -181,7 +201,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.run_preflight = run_preflight
 
     app.add_middleware(
-        SessionMiddleware, secret_key=settings.session_secret, session_cookie="taskpod_session",
+        sessions.SessionMiddleware, secret_key=settings.session_secret, session_cookie="taskpod_session",
         max_age=sessions.SESSION_SECONDS, same_site="lax", https_only=settings.cookie_secure,
     )
     app.add_middleware(BodyLimit, limit=MAX_BODY)
@@ -199,15 +219,19 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
 
     @app.exception_handler(ServiceError)
     async def service_error(request: Request, exc: ServiceError):
+        if request.url.path in ("/auth/login", "/auth/callback"):  # OIDC: these are opened in the browser
+            return ui.render(request, "login.html", None, status=exc.status, oidc=True, error=exc.message)
         if request.url.path.startswith(("/api/", "/auth/")):
             return JSONResponse({**exc.details, "code": exc.code, "message": exc.message}, status_code=exc.status)
         if exc.status == 401:
-            return RedirectResponse("/login", status_code=303)
-        return ui.render(request, "error.html", None, status=exc.status, message=exc.message)
+            return _redirect(request, "/login")
+        page = re.match(r"/(?:tasks|scope)/[0-9a-f-]{36}(?=/)", request.url.path)
+        return ui.render(request, "error.html", None, status=exc.status, message=exc.message,
+                         back_to=page.group() if page and exc.status != 404 else None)
 
     @app.exception_handler(ui.Redirect)
     async def redirect(request: Request, exc: ui.Redirect):
-        return RedirectResponse(exc.url, status_code=303)
+        return _redirect(request, exc.url)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError):
@@ -215,16 +239,32 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
         return JSONResponse({"code": "invalid_request", "message": f"Invalid fields: {', '.join(fields)}"},
                             status_code=422)
 
-    @app.get("/metrics")
-    async def prometheus_metrics():
-        from fastapi import Response
+    public_host = urlsplit(settings.public_url).hostname
 
+    def from_outside(request: Request) -> bool:
+        """Whether the request came through the Ingress (or another proxy): it names the public
+        host, or a proxy added the client's address."""
+        host = re.sub(r":\d*$", "", request.headers.get("host", "")).rstrip(".").lower()
+        return "x-forwarded-for" in request.headers or (bool(public_host) and host == public_host)
+
+    @app.get("/metrics")
+    async def prometheus_metrics(request: Request):
+        # In the cluster (the Service) without login, for Prometheus; from outside only for users.
         from taskpod import metrics
+        if from_outside(request):
+            async with sessionmaker() as s:
+                if await sessions.current_user(request, s) is None:
+                    return JSONResponse({"code": "not_logged_in", "message": "Log in, or send an API token."},
+                                        status_code=401)
         body, content_type = await metrics.render(sessionmaker)
         return Response(body, media_type=content_type)
 
     @app.get("/healthz")
     async def healthz():
+        # Only a stuck reconcile loop: a restart helps there, but not when Postgres or GitHub is down.
+        if state["worker"] is not None and state["worker"].stalled:
+            log.error("the reconcile loop is stuck")
+            return JSONResponse({"ok": False, "message": "the reconcile loop is stuck"}, status_code=503)
         return {"ok": True}
 
     @app.get("/readyz")
@@ -246,11 +286,20 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     return app
 
 
+def _redirect(request: Request, url: str) -> Response:
+    """To another page. A page that refreshes a part of itself (htmx) has to go there as a whole:
+    htmx would follow a 303 and put the other page, or nothing, in that part's place."""
+    if request.headers.get("hx-request") == "true":
+        return Response(status_code=204, headers={"HX-Redirect": url})
+    return RedirectResponse(url, status_code=303)
+
+
 def _egress_warning(report: dict | None) -> str | None:
-    if not report:
-        return None
-    for check in report.get("checks", []):
-        if check.get("name") == "networkpolicy_enforced" and check.get("status") != "pass":
-            return ("This cluster does not enforce NetworkPolicy. Sandboxes use the egress proxy, "
-                    "but a pod could bypass it.")
+    status = preflight.networkpolicy_status(report)
+    if status == preflight.UNKNOWN:
+        return ("The preflight could not check whether this cluster enforces NetworkPolicy: its probe pod did not "
+                "report. An admin can see why and run it again on the admin page.")
+    if status not in (None, preflight.PASS):
+        return ("This cluster does not enforce NetworkPolicy. Sandboxes use the egress proxy, "
+                "but a pod could bypass it.")
     return None

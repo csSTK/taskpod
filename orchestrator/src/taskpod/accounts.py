@@ -58,7 +58,14 @@ def default_label(slot: int) -> str:
 
 
 async def pool(s: AsyncSession, user_id: uuid.UUID) -> list[Account]:
-    """The user's accounts in the order they are used: the token first, then the extra ones."""
+    """The accounts runs may use, in that order. None without the main token: the user who deletes
+    it wants no more runs, and the extra accounts wait until a main token is saved again."""
+    accounts = await saved(s, user_id)
+    return accounts if accounts and accounts[0].slot == 1 else []
+
+
+async def saved(s: AsyncSession, user_id: uuid.UUID) -> list[Account]:
+    """Every account the user saved: the token first, then the extra ones."""
     user = await s.get(User, user_id)
     accounts = []
     if user is not None and user.has_token:
@@ -121,16 +128,19 @@ async def add(s: AsyncSession, cluster, master_key: bytes, user: User, token: st
               *, at: datetime, expires: bool) -> ClaudeAccount:
     """Saves an extra account in the first free slot. The token's shape is checked by the caller.
     Raises ValueError when all slots are used or the label is not acceptable."""
+    # Locked, and the row before the Secret: two requests at once must not take the same slot.
+    await s.execute(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
     used = set((await s.execute(select(ClaudeAccount.slot).where(ClaudeAccount.user_id == user.id))).scalars())
     slot = next((n for n in range(2, MAX_SLOTS + 1) if n not in used), None)
     if slot is None:
         raise ValueError(f"You can save at most {MAX_SLOTS - 1} extra accounts. Delete one first.")
     label = clean_label(label, slot)
-    stored = vault.encrypt(master_key, user.id, token, purpose(slot))
-    await cluster.write_user_secret(secret_name(user.id, slot), stored)
     account = ClaudeAccount(user_id=user.id, slot=slot, label=label, saved_at=at,
                             expires_at=at + TOKEN_LIFETIME if expires else None)
     s.add(account)
+    await s.flush()
+    stored = vault.encrypt(master_key, user.id, token, purpose(slot))
+    await cluster.write_user_secret(secret_name(user.id, slot), stored)
     audit(log, "claude_account_saved", user_id=str(user.id), slot=slot)
     return account
 

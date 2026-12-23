@@ -12,7 +12,8 @@ transaction, so two admins cannot tag or promote the same repository at once (th
 replicas too). The history row is committed in its own transaction before Taskpod acts on GitHub,
 with an empty `url`, and completed afterwards: if Taskpod dies in between, the row stays without a
 link, so the history still shows that a release was attempted. It is deleted again when GitHub
-refuses the release.
+refuses the release. When GitHub's answer got lost (a timeout, a 5xx), Taskpod looks at the tag or
+the release branch: the row is completed when the release is there, and stays without a link if not.
 """
 
 from __future__ import annotations
@@ -27,7 +28,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from taskpod.config import ReleaseConfig, Settings
 from taskpod.db import repo
 from taskpod.db.models import Release, User
-from taskpod.git.base import Comparison, GitHostError, valid_ref_name
+from taskpod.git.base import (Comparison, GitHostError, GitHostRateLimited, GitHostUnavailable,
+                              valid_ref_name)
 from taskpod.logs import audit
 from taskpod.service import ServiceError
 
@@ -139,6 +141,17 @@ def release_json(r: Release) -> dict:
             "commits": r.commits, "url": r.url, "user_id": str(r.user_id), "at": r.at.isoformat() if r.at else None}
 
 
+async def _happened(git, repo_name: str, config: ReleaseConfig, ref: str, sha: str) -> bool:
+    """Whether a release without an answer from GitHub is there all the same."""
+    try:
+        if config.type == "promote":
+            return (await git.compare(repo_name, config.source, ref)).head_sha == sha
+        return await git.tag_exists(repo_name, ref)
+    except GitHostError as exc:
+        log.warning("could not check a release", extra={"repo": repo_name, "ref": ref, "error": str(exc)})
+        return False
+
+
 async def create(s: AsyncSession, settings: Settings, git, user: User, repo_name: str, *, sha: str,
                  tag: str | None = None) -> Release:
     """Releases `repo_name` at `sha`, which must still be the head of the source branch."""
@@ -186,9 +199,18 @@ async def create(s: AsyncSession, settings: Settings, git, user: User, repo_name
             else:
                 url = await git.create_release(repo_name, tag, sha)
         except GitHostError as exc:
-            await own.delete(release)
-            await own.commit()
-            raise ServiceError(502, "git_host_error", f"The release failed: {exc}") from None
+            # A timeout or a 5xx may come after GitHub did it; every other error is a refusal.
+            unknown = isinstance(exc, GitHostUnavailable) and not isinstance(exc, GitHostRateLimited)
+            if not unknown:
+                await own.delete(release)
+                await own.commit()
+                raise ServiceError(502, "git_host_error", f"The release failed: {exc}") from None
+            if not await _happened(git, repo_name, config, ref, sha):
+                raise ServiceError(502, "release_unknown", (
+                    f"GitHub did not confirm the release ({exc}). Check {ref} on GitHub before you try again: "
+                    "it may still have been made.")) from None
+            url = (f"https://{settings.git_host}/{repo_name}/tree/{ref}" if config.type == "promote"
+                   else f"https://{settings.git_host}/{repo_name}/releases/tag/{ref}")
         release.url = url
         await own.commit()
     audit(log, "release_created", user_id=str(user.id), repo=repo_name, kind=config.type, ref=ref, sha=sha)

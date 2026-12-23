@@ -9,19 +9,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 import uuid
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from taskpod import logs, questions, vault
 from taskpod.config import ConfigError, Settings
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 
+log = logging.getLogger("taskpod.auth")
 EXIT_REJECTED = 2
 
 
@@ -40,7 +42,30 @@ def cmd_migrate(_args) -> None:
     script_dir = os.environ.get("TASKPOD_ALEMBIC_DIR") or str(here.parents[2] / "alembic")
     cfg = Config()
     cfg.set_main_option("script_location", script_dir)
+    newer = asyncio.run(_unknown_revisions(cfg))
+    if newer:
+        # A rollback: a newer release already migrated this database. Migrations stay compatible with
+        # older code (BUILD_SPEC, tech stack), so this version runs on the newer schema as it is.
+        print(f"the database schema is newer than this version of Taskpod (revision {', '.join(newer)}); "
+              "leaving it as it is", file=sys.stderr)
+        return
     command.upgrade(cfg, "head")
+
+
+async def _unknown_revisions(cfg) -> list[str]:
+    """The database's schema revisions that this image does not ship."""
+    from alembic.runtime.migration import MigrationContext
+    from alembic.script import ScriptDirectory
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(os.environ["TASKPOD_DATABASE_URL"])
+    try:
+        async with engine.connect() as connection:
+            heads = await connection.run_sync(lambda c: MigrationContext.configure(c).get_current_heads())
+    finally:
+        await engine.dispose()
+    known = {script.revision for script in ScriptDirectory.from_config(cfg).walk_revisions()}
+    return sorted(set(heads) - known)
 
 
 async def _worker(_args) -> None:
@@ -67,7 +92,7 @@ def cmd_serve(args) -> None:
 
     from taskpod.git.app_setup import AppProvider
     from taskpod.k8s.cluster import Cluster, load_config
-    from taskpod.main import create_app
+    from taskpod.main import DRAIN_SECONDS, create_app
 
     settings = _settings()
     try:
@@ -83,8 +108,13 @@ def cmd_serve(args) -> None:
         Cluster(settings.sandbox_namespace, settings.system_namespace),
         AppProvider(settings, sessionmaker),
     )
-    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True,
-                forwarded_allow_ips=forwarded_allow_ips(os.environ), log_config=None, access_log=False)
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips=forwarded_allow_ips(os.environ),
+        log_config=None, access_log=False, timeout_graceful_shutdown=DRAIN_SECONDS))
+    app.state.stopping = lambda: server.should_exit
+    server.run()
+    if not server.started:
+        sys.exit(3)  # as uvicorn.run does
 
 
 def forwarded_allow_ips(env) -> str:
@@ -122,7 +152,7 @@ def cmd_uninstall_cleanup(_args) -> None:
     from kubernetes import client
 
     from taskpod import preflight
-    from taskpod.k8s.cluster import load_config
+    from taskpod.k8s.cluster import REQUEST_TIMEOUT, load_config
 
     load_config()
     env = preflight.Env.from_environ()
@@ -133,7 +163,7 @@ def cmd_uninstall_cleanup(_args) -> None:
     def attempt(what: str, fn, *args, **kwargs) -> None:
         nonlocal removed, errors
         try:
-            fn(*args, **kwargs)
+            fn(*args, _request_timeout=REQUEST_TIMEOUT, **kwargs)
             removed += 1
         except client.exceptions.ApiException as exc:
             if exc.status != 404:
@@ -143,7 +173,7 @@ def cmd_uninstall_cleanup(_args) -> None:
     def listed(what: str, fn, *args, **kwargs) -> list:
         nonlocal errors
         try:
-            return fn(*args, **kwargs).items
+            return fn(*args, _request_timeout=REQUEST_TIMEOUT, **kwargs).items
         except client.exceptions.ApiException as exc:
             errors += 1
             print(f"could not list {what}: HTTP {exc.status} {exc.reason}", file=sys.stderr)
@@ -206,6 +236,24 @@ async def _reset_mfa(args) -> None:
         mfa.disable(user)
     await engine.dispose()
     print(json.dumps({"subject": user.subject, "mfa_was_on": was_on, "mfa": False}))
+
+
+async def _set_admin(args) -> None:
+    """Give a user the admin role, e.g. after the switch from local accounts to OIDC."""
+    engine = repo.make_engine(_settings().database_url)
+    sessions = repo.make_sessionmaker(engine)
+    async with sessions() as s, s.begin():
+        user = await repo.get_user_by_subject(s, args.subject)
+        same_email = [] if user else list((await s.execute(
+            select(User.subject).where(func.lower(User.email) == args.subject.lower()))).scalars())
+        if user is not None:
+            user.is_admin = True
+            logs.audit(log, "admin_granted", user_id=str(user.id), subject=user.subject, by="cli")
+    await engine.dispose()
+    if user is None:
+        hint = f"; users with that email: {', '.join(same_email)}" if same_email else ""
+        sys.exit(f"no user {args.subject}{hint}")
+    print(json.dumps({"subject": user.subject, "email": user.email, "is_admin": True}))
 
 
 async def _submit(args) -> None:
@@ -340,6 +388,9 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("reset-mfa", help="turn off two-factor authentication for a user (lost phone)")
     p.add_argument("subject", help="user name")
 
+    p = sub.add_parser("set-admin", help="give a user the admin role")
+    p.add_argument("subject", help="user name, or with OIDC the provider's user id (`sub`)")
+
     p = sub.add_parser("submit", help="create a task")
     p.add_argument("--repo", required=True)
     p.add_argument("--title", required=True)
@@ -376,6 +427,8 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(_seed_user(args))
     elif args.command == "reset-mfa":
         asyncio.run(_reset_mfa(args))
+    elif args.command == "set-admin":
+        asyncio.run(_set_admin(args))
     elif args.command == "submit":
         asyncio.run(_submit(args))
     elif args.command == "answer":

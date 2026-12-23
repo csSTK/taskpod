@@ -16,7 +16,9 @@ case "$1" in
              status="$(cat /tmp/fake-epic-status 2>/dev/null || echo open)"
              jq -cn --arg id "$2" --arg s "$status" '[{id:$id,title:"Discount epic",status:$s,issue_type:"epic"}]' ;;
   # `list --parent <epic> --all --brief --limit 0 --json`, shaped like beads 1.3.4's output.
-  list)      if [ -d "$store" ]; then
+  # FAKE_BD_LIST=fail-later: fails once a next-task session has run.
+  list)      [ "${FAKE_BD_LIST:-}" != fail-later ] || [ ! -f /out/nt-open-kids ] || { echo "database is locked" >&2; exit 1; }
+             if [ -d "$store" ]; then
                parent=""; shift
                while [ $# -gt 0 ]; do [ "$1" = --parent ] && parent="$2"; shift; done
                # bd list prints dependencies as {depends_on_id, type}, bd show as {id, dependency_type}.
@@ -31,5 +33,6 @@ case "$1" in
                [ "$(jq -r .status "$store/$dep.json" 2>/dev/null || echo closed)" = closed ] || exit 1
              done
              jq -c '.status = "closed"' "$store/$2.json" > "$store/$2.next" && mv "$store/$2.next" "$store/$2.json" ;;
-  dolt)      [ "$2" = push ] && echo "Push complete." ;;
+  dolt)      [ "${FAKE_BD_PUSH:-}" != hang ] || { touch /out/claude-started; sleep 600; }
+             [ "$2" = push ] && echo "Push complete." ;;
 esac

@@ -112,7 +112,7 @@ async def test_scope_restarts_are_capped(sessions, user, cluster, git, no_backof
     # A new message starts with a fresh restart budget
     async with sessions() as s, s.begin():
         u = await s.get(type(user), user.id)
-        await service.add_scope_message(s, u, str(sid), "Try again")
+        await service.add_scope_message(s, make_settings(), u, str(sid), "Try again")
     await worker.tick()
     sc, _ = await _load(sessions, sid)
     cluster.start_pod(sc.job_name)

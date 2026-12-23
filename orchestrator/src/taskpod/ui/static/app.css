@@ -24,6 +24,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 syst
 a { color: var(--accent); text-decoration: none; } a:hover { color: var(--accent-hover); text-decoration: underline; }
 code, pre { font-family: var(--mono); font-size: 13px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+button.sr-only { min-height: 0; padding: 0; }
 .spacer { flex: 1; }
 .muted { color: var(--muted); } .error { color: var(--error); }
 
@@ -145,7 +146,7 @@ button.step-head:not(:disabled) .chevron::before { content: ""; display: block; 
 .step-icon { display: inline-flex; }
 .step-icon .icon-done { color: var(--ok); } .step-icon .icon-failed { color: var(--error); }
 .step-icon .icon-running { color: var(--running); } .step-icon .icon-needs_input, .step-icon .icon-stopped { color: var(--warn); }
-.step-icon .icon-queued, .step-icon .icon-skipped, .step-icon .icon-cancelled { color: var(--idle); }
+.step-icon .icon-queued, .step-icon .icon-skipped, .step-icon .icon-cancelled, .step-icon .icon-dismissed { color: var(--idle); }
 .task-icon .icon-done { color: var(--ok); } .task-icon .icon-failed { color: var(--error); } .task-icon .icon-running { color: var(--running); }
 .task-icon .icon-needs_input, .task-icon .icon-stopped { color: var(--warn); } .task-icon .icon-queued, .task-icon .icon-cancelled, .task-icon .icon-dismissed { color: var(--idle); }
 .step-name { flex: 1; }
@@ -160,7 +161,7 @@ button.step-head:not(:disabled) .chevron::before { content: ""; display: block; 
 .ln .x { white-space: pre-wrap; word-break: break-word; min-width: 0; }
 .ln .orchestrator { color: var(--log-blue); }
 .attempts .icon-done { color: var(--ok); } .attempts .icon-failed { color: var(--error); } .attempts .icon-running { color: var(--running); }
-.attempts .icon-needs_input, .attempts .icon-stopped { color: var(--warn); } .attempts .icon-cancelled { color: var(--idle); }
+.attempts .icon-needs_input, .attempts .icon-stopped { color: var(--warn); } .attempts .icon-cancelled, .attempts .icon-dismissed { color: var(--idle); }
 .steps-foot { margin: 0; padding: 12px 20px; font-size: 13px; }
 .prompt > summary, .revise > summary { cursor: pointer; font-weight: 600; }
 .prompt[open] > summary, .revise[open] > summary { margin-bottom: 12px; }

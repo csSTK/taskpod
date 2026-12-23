@@ -60,7 +60,9 @@ factories: {}
 git:
   provider: github
   host: github.com
-  apiHost: ""            # default: api.github.com for github.com, otherwise the Git host
+  # The API's host if it is not the Git host. Not used for github.com (always api.github.com).
+  # GitHub Enterprise Cloud with data residency: api.<name>.ghe.com for host <name>.ghe.com.
+  apiHost: ""
   # Optional: leave both empty to create the App on the admin page (its key is then stored
   # encrypted in Postgres). Set both to use an App you created yourself; these win.
   githubApp:

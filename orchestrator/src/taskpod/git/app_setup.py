@@ -22,7 +22,7 @@ import uuid
 from dataclasses import dataclass
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from taskpod import vault
 from taskpod.db.models import GitHubAppRow
@@ -72,7 +72,8 @@ class AppProvider:
         self._loaded_at = 0.0
         self.stored: StoredApp | None = None
         if settings.github_app_id and settings.github_app_private_key:
-            self._app = factory(settings.github_app_id, settings.github_app_private_key, settings.git_host)
+            self._app = factory(settings.github_app_id, settings.github_app_private_key, settings.git_host,
+                                api_host=settings.git_api_host)
             self.stored = StoredApp(settings.github_app_id, "", "", "", "values")
 
     @property
@@ -108,7 +109,7 @@ class AppProvider:
         return True
 
     def _use(self, row: GitHubAppRow, key: str) -> None:
-        self._app = self._factory(row.app_id, key, self._settings.git_host)
+        self._app = self._factory(row.app_id, key, self._settings.git_host, api_host=self._settings.git_api_host)
         self.stored = StoredApp(row.app_id, row.slug, row.html_url, row.owner, "database")
         log.info("using the GitHub App from the database", extra={"app_id": row.app_id, "slug": row.slug})
 
@@ -135,6 +136,15 @@ class AppProvider:
             self._use(row, pem)
             if old is not None:
                 await old.aclose()
+
+    async def forget(self) -> None:
+        """Delete the App stored in the database and stop using it. An App from Helm values stays."""
+        if self.from_values or self._sessions is None:
+            return
+        async with self._sessions() as s, s.begin():
+            await s.execute(delete(GitHubAppRow))
+        # Not closed: a request or the reconcile loop may be in the middle of a call.
+        self._app, self.stored = None, None
 
     async def aclose(self) -> None:
         if self._app is not None:
@@ -197,14 +207,15 @@ def create_url(git_host: str, owner: str, state: str) -> str:
     return f"{base}{path}?state={state}"
 
 
-async def convert(git_host: str, code: str, client: httpx.AsyncClient | None = None) -> dict:
+async def convert(git_host: str, code: str, client: httpx.AsyncClient | None = None, *,
+                  api_host: str = "") -> dict:
     """Exchange the one-time code for the App's id, slug, page, owner and private key."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", code or ""):
         raise SetupError("GitHub sent no valid code. Start again from the admin page.")
     own = client is None
     client = client or httpx.AsyncClient(timeout=30)
     try:
-        resp = await client.post(f"{api_base_for(git_host)}/app-manifests/{code}/conversions",
+        resp = await client.post(f"{api_base_for(git_host, api_host)}/app-manifests/{code}/conversions",
                                  headers={"Accept": "application/vnd.github+json"})
     except httpx.HTTPError as exc:
         raise SetupError(f"GitHub could not be reached: {type(exc).__name__}") from None

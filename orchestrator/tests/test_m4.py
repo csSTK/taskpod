@@ -10,8 +10,9 @@ import httpx
 from sqlalchemy import func, select
 
 from conftest import make_settings
+from taskpod.auth.sessions import hash_token
 from taskpod.db import repo
-from taskpod.db.models import Task, TaskEvent
+from taskpod.db.models import ApiToken, Task, TaskEvent
 from taskpod.logs import JsonFormatter
 from taskpod.main import create_app
 from taskpod.notice import USAGE_NOTICE
@@ -146,3 +147,21 @@ def test_usage_notice_is_identical_everywhere():
     spec = (ROOT / "BUILD_SPEC.md").read_text()
     for line in USAGE_NOTICE:
         assert re.search(re.escape(f"> {line}"), spec), line
+
+
+async def test_metrics_from_outside_need_a_login(sessions, user, cluster, git):
+    app = create_app(make_settings(session_secret="s" * 40, public_url="https://taskpod.example.com"), sessions,
+                     cluster, git, start_worker=False)
+    async with sessions() as s, s.begin():
+        s.add(ApiToken(user_id=user.id, name="prometheus", prefix="tp_x", token_hash=hash_token("tp_x"),
+                       expires_at=repo.now() + timedelta(days=1)))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://10.0.0.7:8080") as c:
+        async def status(**headers):
+            return (await c.get("/metrics", headers={k.replace("_", "-"): v for k, v in headers.items()})).status_code
+
+        assert await status() == 200  # Prometheus in the cluster, by pod address or Service name
+        assert await status(host="taskpod.taskpod-system.svc:8080") == 200
+        for host in ("taskpod.example.com", "Taskpod.example.com:443", "taskpod.example.com."):
+            assert await status(host=host) == 401
+        assert await status(host="other", x_forwarded_for="203.0.113.9") == 401
+        assert await status(host="taskpod.example.com", authorization="Bearer tp_x") == 200

@@ -148,12 +148,24 @@ def test_tokens_never_in_events_or_logs():
         assert "sk-ant-oat01-invalid-e2e-token" not in text
 
 
+ORCHESTRATOR = "app.kubernetes.io/component=orchestrator"
+
+
+def orchestrator_pods() -> set[str]:
+    return set(kubectl("-n", NS_SYSTEM, "get", "pods", "-l", ORCHESTRATOR,
+                       "-o", "jsonpath={.items[*].metadata.uid}").split())
+
+
 # 7
 def test_restart_while_running():
     task_id = submit("Restart test", "Append the line 'restart test' to README.md.", wait=False)["task_id"]
     wait_for(task_id, {"running"}, timeout=300)
-    kubectl("-n", NS_SYSTEM, "delete", "pod", "-l", "app=taskpod", "--wait=false")
+    before = orchestrator_pods()
+    assert before
+    kubectl("-n", NS_SYSTEM, "delete", "pod", "-l", ORCHESTRATOR, "--wait=false")
     task = wait_for(task_id, TERMINAL)
+    after = orchestrator_pods()
+    assert after and not after & before, "the orchestrator pod was not replaced"
     assert task["status"] == "done", task
     wait_no_leftovers(task_id)
 

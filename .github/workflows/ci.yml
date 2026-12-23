@@ -92,6 +92,8 @@ jobs:
       - name: shellcheck
         run: shellcheck -x -P SCRIPTDIR runner/entrypoint.sh runner/wavework.sh runner/factory.sh tests/e2e/kind-up.sh tests/e2e/kind-gvisor.sh scripts/quickstart.sh
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Chart checks against a stand-in for a live cluster
+        run: python -m pytest -q -p no:asyncio tests/chart
       - name: Chart lint and render
         run: |
           cat > /tmp/values.yaml <<'VALUES'

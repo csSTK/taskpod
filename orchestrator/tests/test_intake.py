@@ -193,6 +193,10 @@ async def test_github_issue_calls():
                  "user": {"login": "bot"}, "created_at": "2026-12-06T10:02:00Z"}])
         if path == f"/repos/{REPO}/issues/1/comments" and request.method == "POST":
             return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+        if path == f"/repos/{REPO}/collaborators/m/permission":
+            return httpx.Response(200, json={"permission": "write"})
+        if path == f"/repos/{REPO}/collaborators/o/permission":
+            return httpx.Response(200, json={"permission": "read"})
         if path == f"/repos/{REPO}":
             return httpx.Response(200, json={"default_branch": "dev"})
         raise AssertionError(path)
@@ -220,3 +224,36 @@ async def test_admin_page_shows_intake(sessions, cluster, git, user):
         page = await c.get("/admin")
         assert page.status_code == 200
         assert "Issue intake" in page.text and f"{REPO}#21" in page.text and "alice-gh" in page.text
+
+
+async def test_renamed_repository_does_not_start_its_issues_again(sessions, user, git):
+    await link(sessions, user)
+    git.add_issue(REPO, 12, event_id=77)
+    git.add_issue(REPO, 13, event_id=7)
+    async with sessions() as s, s.begin():  # one handled by an earlier version, under the old name
+        s.add(IntakeRecord(source="github_issue", key=f"{REPO}#13@7", ref=f"{REPO}#13", actor="a", outcome="created"))
+    assert await Intake(settings(), sessions, git).poll() == 1
+    new = "acme/store"
+    git.issues.clear()
+    git.add_issue(new, 12, event_id=77)
+    git.add_issue(new, 13, event_id=7)
+    assert await Intake(settings(allowed_repos=(new,)), sessions, git).poll() == 0
+    assert len(await tasks(sessions)) == 1
+
+
+async def test_one_broken_issue_does_not_stop_the_others(sessions, user, git, monkeypatch):
+    await link(sessions, user)
+    git.add_issue(REPO, 1, body="ok")
+    git.add_issue(REPO, 2, title="Null \x00", body="lone \ud800 surrogate")
+    real = git.label_event
+
+    async def label_event(repo, number, label):
+        if number == 1:
+            raise KeyError("id")
+        return await real(repo, number, label)
+
+    monkeypatch.setattr(git, "label_event", label_event)
+    assert await Intake(settings(), sessions, git).poll() == 1
+    assert intake_mod.STATUS["errors"] == [f"{REPO}#1: unexpected error (KeyError)"]
+    [task] = await tasks(sessions)
+    assert task.title == "Null" and "lone ? surrogate" in task.prompt

@@ -8,9 +8,12 @@ managed cloud and on-prem runs are deferred past v1 (decided with the project ow
 
 ## Results
 
+These results hold for the version in the table. The suite has not been recorded for a later release.
+
 | | kind + kindnet | kind + Calico | Managed cloud | On-prem / self-managed |
 | --- | --- | --- | --- | --- |
 | Date | 2026-11-17 | 2026-11-17 | open | open |
+| Taskpod version | before v0.1.0 | before v0.1.0 | | |
 | Kubernetes | v1.37.0 | v1.37.0 | | |
 | Network plugin | kindnet v20260820 | Calico v3.31.2 | | |
 | NetworkPolicy enforced | **no** (egress not enforced) | yes | | |
@@ -125,5 +128,6 @@ The same steps, plus:
 - **Behind a corporate proxy.** The egress proxy needs a route to `api.anthropic.com`,
   `platform.claude.com` and the Git host. Squid has no upstream proxy configured; add a
   `cache_peer` to `squid.conf` in the chart if you need one.
-- **GitHub Enterprise Server.** Set `git.host` (and `git.apiHost` if the API is not on the same
-  host).
+- **GitHub Enterprise.** Set `git.host`. Set `git.apiHost` if the API is on another host: Taskpod then
+  calls `https://<git.apiHost>/api/v3`, or for GitHub Enterprise Cloud with data residency
+  (`api.<name>.ghe.com`) the host without a path.

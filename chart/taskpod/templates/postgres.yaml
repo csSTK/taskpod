@@ -27,7 +27,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "taskpod.labels" . | nindent 8 }}
+        {{- include "taskpod.stablePodLabels" . | nindent 8 }}
         app.kubernetes.io/component: postgres
     spec:
       {{- with include "taskpod.imagePullSecrets" . }}{{ . | nindent 6 }}{{ end }}

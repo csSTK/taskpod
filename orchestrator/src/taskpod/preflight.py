@@ -33,12 +33,18 @@ from urllib.parse import urlparse
 
 from taskpod.config import pull_secret_names
 from taskpod.k8s import jobs
+from taskpod.k8s.cluster import REQUEST_TIMEOUT
+from taskpod.k8s.watch import pod_state_from
 
 log = logging.getLogger("taskpod.preflight")
 
 PASS, WARN, FAIL = "pass", "warn", "fail"
+UNKNOWN = "unknown"  # could not be checked
 CONFIGMAP = "taskpod-preflight"
-PROBE_TIMEOUT = 120
+NETWORKPOLICY_CHECK = "networkpolicy_enforced"
+PROBE_TIMEOUT = 120  # once the probe container runs
+PROBE_START_TIMEOUT = 300  # before that: scheduling and, on a new cluster, pulling the runner image
+PROBE_IMAGE_ERRORS = ("ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 
 
 @dataclass
@@ -79,7 +85,7 @@ class Env:
 
 def check_version(version_api) -> Check:
     try:
-        info = version_api.get_code()
+        info = version_api.get_code(_request_timeout=REQUEST_TIMEOUT)
         major, minor = int(info.major), int("".join(ch for ch in info.minor if ch.isdigit()))
     except Exception as exc:
         return Check("kubernetes_version", FAIL, f"could not read the version: {type(exc).__name__}")
@@ -88,12 +94,18 @@ def check_version(version_api) -> Check:
     return Check("kubernetes_version", PASS, info.git_version)
 
 
+def _isolation(node_api, setting: str):
+    from taskpod.k8s.runtime import select_isolation
+
+    items = node_api.list_runtime_class(_request_timeout=REQUEST_TIMEOUT).items
+    return select_isolation(setting, [(rc.metadata.name, rc.handler) for rc in items])
+
+
 def check_runtime_class(node_api, setting: str) -> Check:
-    from taskpod.k8s.runtime import RuntimeClassMissing, select_isolation
+    from taskpod.k8s.runtime import RuntimeClassMissing
 
     try:
-        classes = [(rc.metadata.name, rc.handler) for rc in node_api.list_runtime_class().items]
-        iso = select_isolation(setting, classes)
+        iso = _isolation(node_api, setting)
     except RuntimeClassMissing as exc:
         return Check("runtime_class", FAIL, str(exc), "Set sandbox.runtimeClass to an existing RuntimeClass or auto.")
     except Exception as exc:
@@ -102,6 +114,15 @@ def check_runtime_class(node_api, setting: str) -> Check:
         return Check("runtime_class", WARN, "no Kata or gVisor RuntimeClass; sandboxes share the node kernel",
                      "Install gVisor or Kata Containers and create a RuntimeClass for it.")
     return Check("runtime_class", PASS, f"{iso.mode} ({iso.runtime_class})")
+
+
+def probe_runtime_class(node_api, setting: str) -> str | None:
+    """The RuntimeClass task pods get. The probe runs in it too, so a class whose handler the node
+    lacks shows up here and not in the first task. None when check_runtime_class has the problem."""
+    try:
+        return _isolation(node_api, setting).runtime_class
+    except Exception:
+        return None
 
 
 def check_dns(host: str) -> Check:
@@ -169,7 +190,8 @@ def check_sandbox_access(authz_api, ns: str) -> Check:
             resource_attributes=client.V1ResourceAttributes(namespace=ns, verb="create", group=group,
                                                             resource=resource)))
         try:
-            if not authz_api.create_self_subject_access_review(review).status.allowed:
+            if not authz_api.create_self_subject_access_review(
+                    review, _request_timeout=REQUEST_TIMEOUT).status.allowed:
                 missing.append(resource)
         except Exception as exc:
             return Check("sandbox_access", FAIL, f"access review failed: {type(exc).__name__}")
@@ -202,13 +224,15 @@ def direct_url(env: Env) -> str:
     return f"http://{addr}:8080/healthz"
 
 
-def probe_job(env: Env, name: str) -> dict:
+def probe_job(env: Env, name: str, runtime_class: str | None = None) -> dict:
     """A short-lived Job in the sandbox namespace, under the same NetworkPolicies as task pods."""
     spec = _probe_job(env, name)
     pod = spec["spec"]["template"]["spec"]
     aliases = jobs.proxy_host_aliases(env.proxy_url)
     if aliases:
         pod["hostAliases"] = aliases
+    if runtime_class:
+        pod["runtimeClassName"] = runtime_class
     if env.image_pull_secrets:
         pod["imagePullSecrets"] = [{"name": n} for n in env.image_pull_secrets]
     return spec
@@ -220,7 +244,7 @@ def _probe_job(env: Env, name: str) -> dict:
         "metadata": {"name": name, "namespace": env.sandbox_ns,
                      "labels": {"app.kubernetes.io/managed-by": "taskpod", "taskpod/preflight": "probe"}},
         "spec": {
-            "backoffLimit": 0, "activeDeadlineSeconds": PROBE_TIMEOUT, "ttlSecondsAfterFinished": 60,
+            "backoffLimit": 0, "activeDeadlineSeconds": PROBE_START_TIMEOUT + PROBE_TIMEOUT, "ttlSecondsAfterFinished": 60,
             "template": {
                 "metadata": {"labels": {"taskpod/preflight": "probe"}},
                 "spec": {
@@ -235,7 +259,9 @@ def _probe_job(env: Env, name: str) -> dict:
                                 {"name": "SYSTEM_NS", "value": env.system_ns},
                                 {"name": "DIRECT_URL", "value": direct_url(env)}],
                         "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}},
-                        "resources": {"limits": {"cpu": "200m", "memory": "128Mi"}},
+                        # Room for a gVisor or Kata sandbox around the few curl calls.
+                        "resources": {"requests": {"cpu": "100m", "memory": "128Mi"},
+                                      "limits": {"cpu": "500m", "memory": "256Mi"}},
                     }],
                 },
             },
@@ -243,36 +269,55 @@ def _probe_job(env: Env, name: str) -> dict:
     }
 
 
-def run_probe(core, batch, env: Env) -> dict[str, str]:
+def run_probe(core, batch, env: Env, runtime_class: str | None = None) -> tuple[dict[str, str], str]:
+    """The probe's results, and why there are none."""
     name = f"taskpod-preflight-{uuid.uuid4().hex[:6]}"
-    batch.create_namespaced_job(env.sandbox_ns, probe_job(env, name))
+    batch.create_namespaced_job(env.sandbox_ns, probe_job(env, name, runtime_class), _request_timeout=REQUEST_TIMEOUT)
     try:
-        deadline = time.time() + PROBE_TIMEOUT + 30
-        while time.time() < deadline:
-            pods = core.list_namespaced_pod(env.sandbox_ns, label_selector=f"job-name={name}").items
-            if pods and pods[0].status.phase in ("Succeeded", "Failed"):
-                log = core.read_namespaced_pod_log(pods[0].metadata.name, env.sandbox_ns)
-                return {parts[1]: parts[2] for line in log.splitlines()
-                        if (parts := line.split()) and parts[0] == "TASKPOD_PROBE" and len(parts) == 3}
+        started = False
+        deadline = time.monotonic() + PROBE_START_TIMEOUT
+        state = "no pod was created"
+        while time.monotonic() < deadline:
+            pods = core.list_namespaced_pod(env.sandbox_ns, label_selector=f"job-name={name}",
+                                            _request_timeout=REQUEST_TIMEOUT).items
+            if pods:
+                pod = pod_state_from(pods[0], "probe")
+                if pod.phase in ("Succeeded", "Failed"):
+                    text = core.read_namespaced_pod_log(pod.name, env.sandbox_ns, _request_timeout=REQUEST_TIMEOUT)
+                    results = {parts[1]: parts[2] for line in text.splitlines()
+                               if (parts := line.split()) and parts[0] == "TASKPOD_PROBE" and len(parts) == 3}
+                    return results, f"it ended with exit code {pod.exit_code}.{pod.pod_note()}"
+                if pod.started and not started:
+                    started = True
+                    deadline = time.monotonic() + PROBE_TIMEOUT
+                    state = f"it did not finish within {PROBE_TIMEOUT} seconds"
+                elif not started:
+                    state = f"it did not start: {pod.waiting_reason or pod.phase}"
+                    if pod.pending_message:
+                        state += f" ({pod.pending_message})"
+                    if pod.waiting_reason in PROBE_IMAGE_ERRORS:
+                        break
             time.sleep(2)
-        return {}
+        return {}, state
     finally:
         try:
-            batch.delete_namespaced_job(name, env.sandbox_ns, propagation_policy="Background")
+            batch.delete_namespaced_job(name, env.sandbox_ns, propagation_policy="Background",
+                                        _request_timeout=REQUEST_TIMEOUT)
         except Exception:
             pass
 
 
-def probe_checks(results: dict[str, str]) -> list[Check]:
-    if not results:
-        return [Check("networkpolicy_enforced", WARN, "the probe Job did not report back"),
-                Check("egress_proxy", FAIL, "the probe Job did not report back",
-                      "Check that the runner image can be pulled in the sandbox namespace.")]
+def probe_checks(results: dict[str, str], why: str = "") -> list[Check]:
+    if not {"direct", "anthropic", "other"} <= results.keys():
+        detail = "the probe pod did not report back" + (f": {why}" if why else "")
+        fix = ("Check that pods start in the sandbox namespace (runner image, free resources, RuntimeClass), "
+               "then run the preflight again.")
+        return [Check(NETWORKPOLICY_CHECK, UNKNOWN, detail, fix), Check("egress_proxy", FAIL, detail, fix)]
     checks = []
     if results.get("direct") == "blocked":
-        checks.append(Check("networkpolicy_enforced", PASS, "a direct connection from the sandbox was blocked"))
+        checks.append(Check(NETWORKPOLICY_CHECK, PASS, "a direct connection from the sandbox was blocked"))
     else:
-        checks.append(Check("networkpolicy_enforced", WARN,
+        checks.append(Check(NETWORKPOLICY_CHECK, WARN,
                             "a direct connection from the sandbox was NOT blocked: the network plugin does not "
                             "enforce NetworkPolicy, so a task could bypass the egress proxy",
                             "Use a network plugin that enforces NetworkPolicy (Calico, Cilium, ...)."))
@@ -287,12 +332,19 @@ def probe_checks(results: dict[str, str]) -> list[Check]:
     return checks
 
 
+def networkpolicy_status(report: dict | None) -> str | None:
+    """Status of the NetworkPolicy check in a report; None when it was not part of it."""
+    return next((c.get("status") for c in (report or {}).get("checks", []) if c.get("name") == NETWORKPOLICY_CHECK),
+                None)
+
+
 # The claude/** ruleset (README, Install step 1). The sandbox token has `contents: write` on the
 # whole repository; only a ruleset on GitHub's side keeps it to `claude/**` branches.
 
 BRANCH_RULES_CHECK = "branch_ruleset"
 GITHUB_APP_CHECK = "github_app"
 MAX_RULE_REPOS = 30
+MAX_NAMED_REPOS = 5  # in the banner
 # A new branch outside claude/** must be covered by rules that stop the App creating and updating it.
 OUTSIDE_RULES = frozenset({"creation", "update"})
 # The default branch must not take direct pushes: an update restriction or a required pull request.
@@ -309,10 +361,11 @@ BRANCH_RULES_FIX = ("Import the repository's taskpod-sandbox and taskpod-tags ru
 def repos_to_check(settings, installed: list[str] | None) -> list[str]:
     """Allowed repositories: the exact entries of git.allowedRepos and git.repoReleases, and the
     App's installed repositories that match a wildcard entry."""
-    exact = {p for p in settings.allowed_repos if not any(ch in p for ch in "*?[")}
-    exact |= {r for r in settings.repo_releases if settings.repo_allowed(r)}
-    exact |= {r for r in installed or [] if settings.repo_allowed(r)}
-    return sorted(exact)
+    # One spelling per repository, the one the admin page shows (repos.RepoCatalog).
+    names = {r.lower(): r for r in settings.repo_releases if settings.repo_allowed(r)}
+    names |= {r.lower(): r for r in installed or [] if settings.repo_allowed(r)}
+    names |= {p.lower(): p for p in settings.allowed_repos if not any(ch in p for ch in "*?[")}
+    return sorted(names.values())
 
 
 def push_rules_problems(rules, *, tag_release: bool = False) -> list[str]:
@@ -352,7 +405,7 @@ async def check_branch_rulesets(git, settings) -> Check:
     per_repo: dict[str, list[str]] = {}
     for name in repos:
         try:
-            release = settings.repo_releases.get(name)
+            release = settings.release_for(name)
             problems = push_rules_problems(await git.push_rules(name),
                                            tag_release=bool(release and release.type == "tag"))
         except Exception as exc:
@@ -375,6 +428,12 @@ def branch_rules_warning(report: dict | None) -> str | None:
     """Banner text when the last report found repositories without the claude/** ruleset."""
     for check in (report or {}).get("checks", []):
         if check.get("name") == BRANCH_RULES_CHECK and check.get("status") != PASS:
+            bad = [name for name, problems in (check.get("repos") or {}).items() if problems]
+            if bad:
+                more = f" and {len(bad) - MAX_NAMED_REPOS} more" if len(bad) > MAX_NAMED_REPOS else ""
+                return (f"The rulesets that keep the sandbox Git token on claude/** branches are missing or incomplete "
+                        f"in {', '.join(bad[:MAX_NAMED_REPOS])}{more}, so a task there could push to other branches or "
+                        "tags. An admin can download them on the admin page (Repositories).")
             return ("Not every allowed repository has the rulesets that keep the sandbox Git token on claude/** "
                     "branches, so a task could push to other branches or tags. See the preflight report on the admin page.")
     return None
@@ -392,7 +451,8 @@ def run(phase: str, env: Env | None = None) -> dict:
     if phase == "full":
         checks.append(check_sandbox_access(client.AuthorizationV1Api(), env.sandbox_ns))
         if env.runner_image and env.proxy_url:
-            checks += probe_checks(run_probe(client.CoreV1Api(), client.BatchV1Api(), env))
+            runtime_class = probe_runtime_class(client.NodeV1Api(), env.runtime_class)
+            checks += probe_checks(*run_probe(client.CoreV1Api(), client.BatchV1Api(), env, runtime_class))
         else:
             checks.append(Check("egress_proxy", WARN, "no egress proxy configured; sandboxes reach the network directly"))
     else:
@@ -413,11 +473,11 @@ def write_report(report: dict, namespace: str) -> None:
     body = {"metadata": {"name": CONFIGMAP, "labels": {"app.kubernetes.io/managed-by": "taskpod"}},
             "data": {"report.json": json.dumps(report, indent=2)}}
     try:
-        core.replace_namespaced_config_map(CONFIGMAP, namespace, body)
+        core.replace_namespaced_config_map(CONFIGMAP, namespace, body, _request_timeout=REQUEST_TIMEOUT)
     except ApiException as exc:
         if exc.status != 404:
             raise
-        core.create_namespaced_config_map(namespace, body)
+        core.create_namespaced_config_map(namespace, body, _request_timeout=REQUEST_TIMEOUT)
 
 
 def read_report(namespace: str) -> dict | None:
@@ -425,7 +485,8 @@ def read_report(namespace: str) -> dict | None:
     from kubernetes.client.rest import ApiException
 
     try:
-        cm = client.CoreV1Api().read_namespaced_config_map(CONFIGMAP, namespace)
+        cm = client.CoreV1Api().read_namespaced_config_map(CONFIGMAP, namespace,
+                                                           _request_timeout=REQUEST_TIMEOUT)
     except ApiException as exc:
         if exc.status in (403, 404):
             return None
@@ -460,7 +521,8 @@ async def run_async(phase: str, env: Env | None = None, *, git=None, settings=No
             return report  # the orchestrator's own run checks the App created on the admin page
         if git is None:
             from taskpod.git.github import GitHubApp
-            git = own_git = GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host)
+            git = own_git = GitHubApp(settings.github_app_id, settings.github_app_private_key, settings.git_host,
+                                      api_host=settings.git_api_host)
     except Exception as exc:
         log.warning("skipping the ruleset check", extra={"error": f"{type(exc).__name__}: {exc}"})
         return report

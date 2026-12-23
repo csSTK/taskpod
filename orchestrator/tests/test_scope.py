@@ -3,6 +3,8 @@
 import json
 import uuid
 
+import pytest
+from kubernetes.client.rest import ApiException
 from sqlalchemy import select
 
 from conftest import CLAUDE_TOKEN, make_settings
@@ -46,7 +48,7 @@ def test_parse_turn_without_marker_uses_the_final_message():
 
 def test_draft_and_options_are_normalized():
     draft = scope.normalize_draft({"title": 5, "scope": "not a list", "decisions": ["a", {"x": 1}, " b "],
-                                   "evil": "dropped", "task_text": "t" * 30_000})
+                                   "evil": "dropped", "task_text": "t" * 130_000})
     assert draft["title"] == "5" and draft["scope"] == [] and draft["decisions"] == ["a", "b"]
     assert "evil" not in draft and len(draft["task_text"]) == scope.MAX_TASK_TEXT
     options = scope.normalize_options([{"label": "a", "recommended": True}, {"label": "b", "recommended": True},
@@ -127,7 +129,7 @@ async def test_agent_turn_runs_in_a_read_only_job_and_updates_the_draft(sessions
     # The next turn gets the whole conversation and the current draft
     async with sessions() as s, s.begin():
         u = await s.get(type(user), user.id)
-        await service.add_scope_message(s, u, str(sid), "5 s timeout, no plan")
+        await service.add_scope_message(s, make_settings(), u, str(sid), "5 s timeout, no plan")
     await worker.tick()
     sc, _ = await _load(sessions, sid)
     prompt = cluster.secrets[sc.job_name].data["prompt.md"]
@@ -199,7 +201,10 @@ async def test_scope_page_flow_and_task_from_draft(web, cluster, git):
         sc = await s.get(ScopeSession, uuid.UUID(sid))
     assert (task.title, task.prompt, task.repo) == (DRAFT["title"], DRAFT["task_text"], "acme/shop")
     assert sc.task_id == task.id and sc.status == "closed"
-    assert (await c.post(f"/scope/{sid}/task", data={"csrf_token": c.csrf})).status_code == 409
+    again = await c.post(f"/scope/{sid}/task", data={"csrf_token": c.csrf})  # a second click: the same task
+    assert again.status_code == 303 and again.headers["location"] == f"/tasks/{task.id}"
+    async with app.state.sessions() as s:
+        assert len((await s.execute(select(Task))).scalars().all()) == 1
 
 
 async def test_scope_api(web, cluster, git):
@@ -224,3 +229,80 @@ async def test_scope_api(web, cluster, git):
     no_token = await client("carl")
     r = await no_token.post("/api/scopes", json={"repo": "acme/shop", "message": "x"}, headers=csrf(no_token))
     assert r.status_code == 409 and r.json()["code"] == "no_token"
+
+
+def test_long_drafts_are_kept_and_cuts_are_named():
+    def turn(draft):
+        return scope.parse_turn(["TASKPOD_SCOPE " + json.dumps({"reply": "r", "draft": draft})], None)
+
+    long = turn({"task_text": "t" * 26_000, "open_questions": ["q"] * 12})
+    assert len(long.draft["task_text"]) == 26_000 and long.cut == ()
+    assert turn({"task_text": "t" * 100_001, "open_questions": ["q"] * 13, "scope": ["s" * 2001]}).cut == (
+        "task text", "scope", "open questions")
+
+
+def test_prompt_leaves_out_the_middle_of_a_very_long_chat():
+    messages = [("user", "THE GOAL")] + [("agent", f"m{i:03d} " + "x" * 9_000) for i in range(60)]
+    prompt = scope.compose_prompt("acme/shop", "dev", messages, DRAFT)
+    assert len(prompt.encode()) < scope.MAX_CONVERSATION + 10_000
+    assert "THE GOAL" in prompt and "m059 " in prompt and "m010 " not in prompt
+    assert "[27 older messages left out" in prompt
+    assert "left out" not in scope.compose_prompt("acme/shop", "dev", messages[:20], DRAFT)
+
+
+async def test_cut_draft_is_said_in_the_chat(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    sid = await _scope(sessions, user)
+    await worker.tick()
+    sc, _ = await _load(sessions, sid)
+    cluster.start_pod(sc.job_name)
+    cluster.log(sc.job_name, "TASKPOD_SCOPE " + json.dumps({"reply": "r", "draft": {"scope": ["s"] * 13}}))
+    cluster.terminate(sc.job_name, json.dumps({"result": "ok"}))
+    await worker.tick()
+    _, msgs = await _load(sessions, sid)
+    assert [m.role for m in msgs] == ["user", "agent", "error"] and "was cut: scope." in msgs[-1].text
+
+
+async def test_turn_the_cluster_refuses_ends_with_an_error(sessions, user, cluster, git, monkeypatch):
+    status = 500
+
+    async def refuse(manifest):
+        raise ApiException(status=status, reason="Forbidden")
+
+    monkeypatch.setattr(cluster, "create_secret", refuse)
+    worker = Worker(make_settings(), sessions, cluster, git)
+    sid = await _scope(sessions, user)
+    await worker.tick()
+    assert (await _load(sessions, sid))[0].status == "queued"  # may pass: tried again
+    status = 403
+    next(iter(worker._kube_retries.values())).next_at = 0
+    await worker.tick()
+    sc, msgs = await _load(sessions, sid)
+    assert sc.status == "idle" and msgs[-1].role == "error" and "HTTP 403: Forbidden" in msgs[-1].text
+
+
+async def test_busy_chat_can_be_closed(web, cluster, git):
+    client, app, settings = web
+    c = await client("ann", token=True)
+    r = await c.post("/scope", data={"csrf_token": c.csrf, "repo": "acme/shop", "message": "Scope it."})
+    url = r.headers["location"]
+    worker = Worker(settings, app.state.sessions, cluster, git)
+    await worker.tick()
+    assert len(cluster.jobs) == 1 and 'id="stop-scope"' in (await c.get(url)).text
+    assert (await c.post(f"{url}/close", data={"csrf_token": c.csrf})).status_code == 303
+    await worker.tick()
+    assert cluster.jobs == {} and cluster.secrets == {}
+    assert "This chat is closed." in (await c.get(url)).text
+
+
+async def test_chat_stops_when_its_repository_is_no_longer_allowed(sessions, user, cluster, git):
+    sid = await _scope(sessions, user)
+    elsewhere = make_settings(allowed_repos=("acme/other",))
+    await Worker(elsewhere, sessions, cluster, git).tick()
+    sc, msgs = await _load(sessions, sid)
+    assert sc.status == "idle" and cluster.jobs == {} and git.minted == []
+    assert "no longer an allowed repository" in msgs[-1].text
+    async with sessions() as s, s.begin():
+        with pytest.raises(service.ServiceError) as exc:
+            await service.add_scope_message(s, elsewhere, await s.get(type(user), user.id), str(sid), "more")
+    assert exc.value.code == "repo_not_allowed"

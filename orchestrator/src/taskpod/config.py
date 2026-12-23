@@ -325,6 +325,7 @@ class Settings:
     github_app_private_key: str
     allowed_repos: tuple[str, ...]
     runner_image: str
+    git_api_host: str = ""  # the API's host where it differs from git_host ("": see git.github.api_base_for)
     model_auth: str = "subscription"
     git_provider: str = "github"
     system_namespace: str = "taskpod-system"
@@ -340,6 +341,8 @@ class Settings:
     max_parallel_per_user: int = 2
     wavework_max_parallel_per_user: int = 1
     egress_proxy_url: str = ""
+    # egress.networkPolicies: sandboxes have no DNS, so a task pod needs the proxy's address.
+    network_policies: bool = False
     image_pull_secrets: list[str] = field(default_factory=list)
     pipeline_default: str = "plain"
     repo_pipelines: dict[str, str] = field(default_factory=dict)
@@ -445,6 +448,7 @@ class Settings:
             database_url=_required(env, "TASKPOD_DATABASE_URL"),
             master_key=_required(env, "TASKPOD_MASTER_KEY"),
             git_host=env.get("TASKPOD_GIT_HOST", "github.com") or "github.com",
+            git_api_host=env.get("TASKPOD_GIT_API_HOST", "").strip(),
             github_app_id=github_app_id,
             github_app_private_key=github_app_key,
             allowed_repos=allowed_repos,
@@ -463,6 +467,7 @@ class Settings:
             max_parallel_per_user=_int(env, "TASKPOD_MAX_PARALLEL_PER_USER", 2),
             wavework_max_parallel_per_user=_int(env, "TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER", 1),
             egress_proxy_url=env.get("TASKPOD_EGRESS_PROXY_URL", ""),
+            network_policies=_bool(env, "TASKPOD_NETWORK_POLICIES", False),
             image_pull_secrets=pull_secret_names(env.get("TASKPOD_IMAGE_PULL_SECRETS", "")),
             pipeline_default=pipeline_default,
             repo_pipelines=repo_pipelines,
@@ -503,7 +508,7 @@ class Settings:
                 for repo, repo_vars in _json_object(env, "TASKPOD_SANDBOX_REPO_ENV").items()
             },
             branch_retention_days=_int(env, "TASKPOD_BRANCH_RETENTION_DAYS", 7),
-            event_retention_days=_int(env, "TASKPOD_EVENT_RETENTION_DAYS", 30),
+            event_retention_days=_int(env, "TASKPOD_EVENT_RETENTION_DAYS", 30, minimum=0),
             needs_input_days=_int(env, "TASKPOD_NEEDS_INPUT_DAYS", 14),
             housekeeping_interval_seconds=_int(env, "TASKPOD_HOUSEKEEPING_INTERVAL_SECONDS", 300),
             plan_limit_retry_seconds=_int(env, "TASKPOD_PLAN_LIMIT_RETRY_SECONDS", 3600),
@@ -511,20 +516,28 @@ class Settings:
             timeout_max_resumes=_int(env, "TASKPOD_TIMEOUT_MAX_RESUMES", 1, minimum=0),
         )
 
+    # Git hosts ignore case in repository names, so every lookup by name does too.
+
+    def allowed_by(self, repo: str) -> str | None:
+        """The git.allowedRepos entry that allows `repo`."""
+        return next((p for p in self.allowed_repos if fnmatch.fnmatchcase(repo.lower(), p.lower())), None)
+
     def repo_allowed(self, repo: str) -> bool:
-        return any(fnmatch.fnmatchcase(repo, pattern) for pattern in self.allowed_repos)
+        return self.allowed_by(repo) is not None
 
     def pipeline_for(self, repo: str) -> str:
-        return self.repo_pipelines.get(repo, self.pipeline_default)
+        return _by_repo(self.repo_pipelines, repo) or self.pipeline_default
+
+    def release_for(self, repo: str) -> ReleaseConfig | None:
+        return _by_repo(self.repo_releases, repo)
 
     def sandbox_env_for(self, repo: str) -> dict[str, str]:
         """Extra env for a task pod: sandbox.env, with sandbox.repoEnv of that repo on top."""
-        return {**self.sandbox_env, **self.sandbox_repo_env.get(repo, {})}
+        return {**self.sandbox_env, **(_by_repo(self.sandbox_repo_env, repo) or {})}
 
     def image_for(self, repo: str, pipeline: str) -> str:
         """The task pod image: sandbox.repoImages of the repository, else the pipeline's image."""
-        found = self.sandbox_repo_images.get(repo) or next(
-            (img for r, img in self.sandbox_repo_images.items() if r.lower() == repo.lower()), None)
+        found = _by_repo(self.sandbox_repo_images, repo)
         if found:
             return found
         if pipeline == "wavework":
@@ -570,6 +583,11 @@ class Settings:
     def max_timeout_seconds(self) -> int:
         return max(self.task_timeout_seconds, self.wavework_timeout_seconds,
                    *(self.timeout_for(name) for name in self.factories))
+
+
+def _by_repo(values: Mapping, repo: str):
+    """The value of a per-repository setting: the exact name, else one that differs only in case."""
+    return values.get(repo) or next((v for r, v in values.items() if r.lower() == repo.lower()), None)
 
 
 def pull_secret_names(value: str) -> list[str]:

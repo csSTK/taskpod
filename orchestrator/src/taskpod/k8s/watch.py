@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from taskpod.redact import clean_text
+
 
 @dataclass(frozen=True)
 class JobState:
@@ -12,6 +14,7 @@ class JobState:
     uid: str
     failed_reason: str | None = None  # e.g. "DeadlineExceeded", "BackoffLimitExceeded"
     succeeded: bool = False
+    failed_at: datetime | None = None  # when it got its failed_reason
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,8 @@ class PodState:
     # ephemeral-storage." Set when the kubelet ended the whole pod, not just the container.
     reason: str | None = None
     message: str | None = None
+    created_at: datetime | None = None
+    pending_message: str | None = None  # not scheduled: the scheduler's message; waiting_reason has its reason
 
     def pod_note(self) -> str:
         """" Pod <reason>: <message>." for failure details, "" when Kubernetes gave no reason."""
@@ -47,22 +52,24 @@ class LogLine:
 
 
 def job_state_from(obj) -> JobState:
-    failed_reason = None
+    failed_reason = failed_at = None
     succeeded = False
     for cond in (obj.status.conditions or []) if obj.status else []:
         if cond.status != "True":
             continue
         if cond.type == "Failed":
             failed_reason = cond.reason or "Failed"
+            failed_at = getattr(cond, "last_transition_time", None)
         elif cond.type == "Complete":
             succeeded = True
     return JobState(name=obj.metadata.name, uid=obj.metadata.uid, failed_reason=failed_reason,
-                    succeeded=succeeded)
+                    succeeded=succeeded, failed_at=failed_at)
 
 
 def pod_state_from(obj, container: str) -> PodState:
     status = obj.status
-    pod = {"reason": getattr(status, "reason", None) or None, "message": getattr(status, "message", None) or None}
+    pod = {"reason": getattr(status, "reason", None) or None, "message": getattr(status, "message", None) or None,
+           "created_at": getattr(obj.metadata, "creation_timestamp", None)}
     for cs in status.container_statuses or []:
         if cs.name != container:
             continue
@@ -84,19 +91,27 @@ def pod_state_from(obj, container: str) -> PodState:
         if state and state.waiting:
             return PodState(name=obj.metadata.name, phase=status.phase, waiting_reason=state.waiting.reason,
                             **pod)
+    for cond in getattr(status, "conditions", None) or []:
+        if cond.type == "PodScheduled" and cond.status == "False":
+            return PodState(name=obj.metadata.name, phase=status.phase or "Pending",
+                            waiting_reason=cond.reason or "Unschedulable", pending_message=cond.message, **pod)
     return PodState(name=obj.metadata.name, phase=status.phase or "Pending", **pod)
 
 
 def parse_log(raw: str) -> list[LogLine]:
-    """Parse `kubectl logs --timestamps` style output: `<RFC3339Nano> <text>` per line."""
+    """Parse `kubectl logs --timestamps` style output: `<RFC3339Nano> <text>` per line.
+
+    Only a line feed ends a line, as for Kubernetes: a carriage return, U+2028 or another separator
+    inside the text must not start a line with a time of the sandbox's choice."""
     lines = []
-    for row in raw.splitlines():
+    for row in raw.split("\n"):
+        row = row.removesuffix("\r")
         stamp, _, text = row.partition(" ")
         try:
             at = _parse_rfc3339(stamp)
         except ValueError:
             continue
-        lines.append(LogLine(at=at, text=text))
+        lines.append(LogLine(at=at, text=clean_text(text.rstrip("\r"))))
     return lines
 
 

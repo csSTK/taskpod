@@ -9,21 +9,31 @@
   <a class="button" href="/tasks/new">New task</a>
 </div>
 
+{% set here = "/tasks?status=" ~ current_filter ~ "&page=" %}
+<div id="task-list" hx-get="/tasks?status={{ current_filter }}{% if pager.page > 1 %}&page={{ pager.page }}{% endif %}" hx-select="#task-list" hx-target="this" hx-swap="outerHTML" hx-trigger="every 5s">
 <nav class="chips" aria-label="Filter tasks">
   {% for f in filters %}
-  <a href="/tasks?status={{ f.key }}" {% if f.key == current_filter %}aria-current="page"{% endif %}>{{ f.label }} <span class="count">{{ f.count }}</span></a>
+  <a id="filter-{{ f.key }}" href="/tasks?status={{ f.key }}" {% if f.key == current_filter %}aria-current="page"{% endif %}>{{ f.label }} <span class="count">{{ f.count }}</span></a>
   {% endfor %}
 </nav>
 
 {% if pickable %}
 <form method="post" action="/tasks/dismiss" id="dismiss-form" class="dismiss-bar">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit" class="secondary">Dismiss picked tasks</button>
+  <button type="submit" class="secondary" id="dismiss-picked">Dismiss picked tasks</button>
   <span class="muted small">For tasks you won't go on with. Open one marked <em>work saved</em> first: it may hold work that is not merged.</span>
 </form>
 {% endif %}
 
-<section id="task-list" hx-get="/tasks?status={{ current_filter }}" hx-select="#task-list" hx-target="this" hx-swap="outerHTML" hx-trigger="every 5s" aria-label="My tasks">
+<section aria-label="My tasks">
   {% include "_task_table.html" %}
+  {% if pager.pages > 1 %}
+  <nav class="pager" aria-label="Task pages">
+    {% if pager.page > 1 %}<a id="page-first" href="{{ here }}1" aria-label="First page">«</a> <a id="page-newer" href="{{ here }}{{ pager.page - 1 }}" rel="prev">‹ Newer</a>{% else %}<span class="muted">« ‹ Newer</span>{% endif %}
+    <span class="muted">{{ pager.first }}–{{ pager.last }} of {{ pager.total }} · page {{ pager.page }} of {{ pager.pages }}</span>
+    {% if pager.page < pager.pages %}<a id="page-older" href="{{ here }}{{ pager.page + 1 }}" rel="next">Older ›</a> <a id="page-last" href="{{ here }}{{ pager.pages }}" aria-label="Last page">»</a>{% else %}<span class="muted">Older › »</span>{% endif %}
+  </nav>
+  {% endif %}
 </section>
+</div>
 {% endblock %}

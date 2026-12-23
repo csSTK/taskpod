@@ -1,4 +1,4 @@
 {% extends "base.html" %}
 {% block main %}
-<section class="card narrow"><h1>Something went wrong</h1><p class="error">{{ message }}</p><p><a href="/">Back to tasks</a></p></section>
+<section class="card narrow" id="error-page"><h1>Something went wrong</h1><p class="error">{{ message }}</p><p>{% if back_to %}<a href="{{ back_to }}">{{ "Back to the chat" if back_to.startswith("/scope") else "Back to the task" }}</a> · {% endif %}<a href="/">Back to tasks</a></p></section>
 {% endblock %}

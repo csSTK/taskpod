@@ -21,12 +21,12 @@ available: never end your turn to wait for something, run it in the foreground. 
 ${SANDBOX_NOTE:-} For browser tests, download the browser of the project's Playwright version first, for example with playwright install chromium, without --with-deps: the system \
 libraries are installed."
 
-# bd_quiet <bd args...>: runs bd, keeps the last lines of its output (it prints progress bars).
+# bd_quiet <bd args...>: runs bd, keeps the last lines of its output (it prints progress bars). Some
+# calls talk to GitHub, so it is limited to BD_TIMEOUT seconds and a SIGTERM is handled meanwhile.
 bd_quiet() {
-  local out status
-  out="$(bd "$@" 2>&1)"
-  status=$?
-  printf '%s\n' "$out" | tr '\r' '\n' | grep -v -E $'^\e|chunks' | tail -n 2
+  local out="$WORKDIR/bd.out" status=0
+  net "${BD_TIMEOUT:-$GIT_TIMEOUT}" bd "$@" > "$out" 2>&1 || status=$?
+  tr '\r' '\n' < "$out" | grep -v -E $'^\e|chunks' | tail -n 2
   return "$status"
 }
 
@@ -50,21 +50,28 @@ bead_json() {  # bead_json <id>: the bead as one object, or nothing
   bd show "$1" --json 2>/dev/null | jq -c 'if type == "array" then .[0] else . end // empty' 2>/dev/null || true
 }
 bead_status() { bead_json "$1" | jq -r '.status // empty' 2>/dev/null || true; }
-child_list() {  # child_list <epic>: its children as a JSON array
-  local out
-  out="$({ bd list --parent "$1" --all --brief --limit 0 --json 2>/dev/null || true; } \
-    | jq -c 'if type == "array" then . else [] end' 2>/dev/null || true)"
-  printf '%s' "${out:-[]}"
+child_list() {  # child_list <epic>: its children as a JSON array; fails when beads cannot list them
+  local out try
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 2
+    if out="$(bd list --parent "$1" --all --brief --limit 0 --json 2>"$WORKDIR/bd-list.err" \
+        | jq -c 'if type == "array" then . else [] end' 2>/dev/null)"; then
+      printf '%s' "${out:-[]}"
+      return 0
+    fi
+  done
+  log "warning: bd list --parent $1 failed: $(tail -n 1 "$WORKDIR/bd-list.err" 2>/dev/null)" >&2
+  return 1
 }
-has_open_tasks() {  # has_open_tasks <epic>: whether a direct child that isn't an epic is still open
-  [ "$(child_list "$1" | jq '[.[] | select(.issue_type != "epic" and .status != "closed")] | length')" != 0 ]
+has_open_tasks() {  # has_open_tasks <children>: whether a direct child that isn't an epic is still open
+  [ "$(jq '[.[] | select(.issue_type != "epic" and .status != "closed")] | length' <<<"$1")" != 0 ]
 }
 
 # epic_implemented <epic>: whether every task under the epic, at any depth, is closed. The epics
 # themselves may be open: next-task closes an epic only once its final checks passed.
 epic_implemented() {
   local kids sub
-  kids="$(child_list "$1")"
+  kids="$(child_list "$1")" || return 1
   jq -e 'length > 0 and all(.[]; .issue_type == "epic" or .status == "closed")' <<<"$kids" > /dev/null 2>&1 || return 1
   for sub in $(jq -r '.[] | select(.issue_type == "epic" and .status != "closed") | .id' <<<"$kids"); do
     epic_implemented "$sub" || return 1
@@ -86,7 +93,7 @@ plan_run() {
     id="${queue[0]}"; queue=("${queue[@]:1}")
     case "$visited" in *" $id "*) continue ;; esac
     visited+="$id "; n=$((n + 1))
-    kids="$(child_list "$id")"
+    kids="$(child_list "$id")" || { PLAN_ERROR="beads could not list the tasks of ${id} (bd list failed)"; return; }
     tree="$(jq -c --arg p "$id" --argjson k "$kids" '. + ($k | map(. + {parent: $p}))' <<<"$tree")"
     mapfile -t more < <(jq -r '.[] | select(.issue_type == "epic" and .status != "closed") | .id' <<<"$kids")
     queue+=("${more[@]}")
@@ -176,7 +183,7 @@ close_beads_in() {
 close_committed_beads() {
   local origin="$1"
   [ "$START_BRANCH" != "$TASKPOD_BASE_BRANCH" ] || return 0
-  if ! retry git -C "$origin" fetch --quiet "$REMOTE_URL" \
+  if ! retry git_net -C "$origin" fetch --quiet "$REMOTE_URL" \
        "+refs/heads/${TASKPOD_BASE_BRANCH}:refs/taskpod/base" > /dev/null 2>&1; then
     log "warning: could not fetch ${TASKPOD_BASE_BRANCH}; not checking which beads are already committed"
     return 0
@@ -208,7 +215,7 @@ stop_run() {
       IMPLEMENTED=1
       log "every task of ${epic} is committed on ${TASKPOD_WORK_BRANCH}; only the final checks are open"
       write_result stopped "$commit" "$summary"
-      RETRY_ATTEMPTS=6 retry bd_quiet dolt push || log "warning: bd dolt push failed"
+      BD_TIMEOUT=300 RETRY_ATTEMPTS=6 retry bd_quiet dolt push || log "warning: bd dolt push failed"
       finish stopped "$commit" "$summary"
     fi
   fi
@@ -332,7 +339,7 @@ answer instead of an option."
   plan_run "$epic"
   [ -z "$PLAN_ERROR" ] || finish error "" "$PLAN_ERROR"
   SAVE_ENABLED=1
-  local unit unit_sha summaries="" sessions=0 base_ref="refs/heads/${TASKPOD_BASE_BRANCH}"
+  local unit unit_sha kids summaries="" sessions=0 base_ref="refs/heads/${TASKPOD_BASE_BRANCH}"
   if [ -n "$PREP_BEADS" ]; then
     step implement "Implement ${PREP_BEADS} with next-task-beads (${orch_model})"
     log "running next-task-beads ${PREP_BEADS} (model ${orch_model}): open beads outside ${epic} that it depends on"
@@ -349,12 +356,16 @@ answer instead of an option."
     sessions=$((sessions + 1))
   fi
   for unit in $EPIC_ORDER; do
-    if [ "$unit" = "$epic" ] && [ "$EPIC_ORDER" != "$epic" ] && ! has_open_tasks "$epic"; then
-      # Only sub-epics, all done now: nothing left for a next-task session.
-      log "closing ${epic}: its sub-epics are done"
-      bd_quiet close "$epic" --reason "All sub-epics are done" >/dev/null || log "warning: bd close ${epic} failed"
-      wave_beads "$epic"
-      continue
+    if [ "$unit" = "$epic" ] && [ "$EPIC_ORDER" != "$epic" ]; then
+      kids="$(child_list "$epic")" \
+        || fail_with_partial error "beads could not list the tasks of ${epic} after its sub-epics were done (bd list failed)"
+      if ! has_open_tasks "$kids"; then
+        # Only sub-epics, all done now: nothing left for a next-task session.
+        log "closing ${epic}: its sub-epics are done"
+        bd_quiet close "$epic" --reason "All sub-epics are done" >/dev/null || log "warning: bd close ${epic} failed"
+        wave_beads "$epic"
+        continue
+      fi
     fi
     step implement "Implement ${unit} with next-task (${orch_model})"
     log "running next-task ${unit} (model ${orch_model})"
@@ -384,24 +395,30 @@ answer instead of an option."
   fi
 
   # 5. What reached the local origin? Only commits on top of the base count. A stop without a push
-  #    ended the run above, so here the epic needed no change.
+  #    ended the run above, so here the epic needed no change, unless it was closed without its push.
   new_sha="$(git -C "$origin" rev-parse "$base_ref")"
-  [ "$new_sha" != "$base_sha" ] || finish no_changes "" "$SUMMARY"
+  if [ "$new_sha" = "$base_sha" ]; then
+    ! holds_unpushed_work commits \
+      || fail_with_partial stopped "The epic was closed, but its commits were not pushed. ${SUMMARY}"
+    finish no_changes "" "$SUMMARY"
+  fi
   if ! git -C "$origin" merge-base --is-ancestor "$base_sha" "$new_sha"; then
-    finish error "" "the base branch was rewritten during the run"
+    fail_with_partial error "the base branch was rewritten during the run"
   fi
 
   # 6. Push the result to GitHub as the work branch, then publish the beads. Until the push is
   #    done, a SIGTERM still saves the work as partial work (SAVE_ENABLED).
   step push "Push ${TASKPOD_WORK_BRANCH}"
   log "pushing ${TASKPOD_WORK_BRANCH} (${new_sha})"
-  if ! push_work -C "$origin" push --quiet "$REMOTE_URL" "${new_sha}:refs/heads/${TASKPOD_WORK_BRANCH}"; then
-    finish push_failed "$new_sha" "$(push_failed_summary)"
-  fi
+  publish_work "$origin" "$new_sha"  # finishes with push_failed when GitHub refuses the push
+  new_sha="$PUSHED"
   # shellcheck disable=SC2034  # read by save_partial in entrypoint.sh
   SAVE_ENABLED=""
+  write_result ok "$new_sha" "$SUMMARY"  # the code is safe: a SIGTERM or a kill from here on changes nothing
+  # shellcheck disable=SC2034  # read by on_term in entrypoint.sh
+  RESULT_FINAL=ok
   log "pushing beads"
-  if ! RETRY_ATTEMPTS=6 retry bd_quiet dolt push; then  # 6 tries over 75 s, the code is safe by now
+  if ! BD_TIMEOUT=300 RETRY_ATTEMPTS=6 retry bd_quiet dolt push; then  # 6 tries, 75 s of pauses
     log "warning: bd dolt push failed; the code is pushed, the beads are not"
   fi
 

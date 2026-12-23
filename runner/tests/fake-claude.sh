@@ -17,6 +17,28 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   edit)      echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
   commit)    echo "hello" >> README.md; git add -A; git commit -qm "agent commit"; cat /fixtures/ok.jsonl ;;
   noop)      cat /fixtures/ok.jsonl ;;
+  # New files beside and among those a setup script left.
+  newfiles)  echo "x = 1" > config/settings.py; echo more > node_modules/more.js; cat /fixtures/ok.jsonl ;;
+  # Leaves Git repositories in the tree: made here (without and with commits, one inside the other,
+  # one with a space), and a clone of something else.
+  nested|nested_max_turns)
+             echo "hello" >> README.md
+             git init -q demo; echo 1 > demo/app.txt; git init -q demo/inner; echo 2 > demo/inner/lib.txt
+             git init -q "sp ace"; echo 3 > "sp ace/f.txt"; git -C "sp ace" add -A; git -C "sp ace" commit -qm x
+             git clone -q /remote/repo.git reference
+             [ "$FAKE_CLAUDE_MODE" = nested ] || { cat /fixtures/max_turns.jsonl; exit 1; }
+             cat /fixtures/ok.jsonl ;;
+  # Someone pushes to the work branch while the agent works: another file, or the same line.
+  moved|moved_conflict|moved_resolve)
+             git clone -q -b "$TASKPOD_WORK_BRANCH" /remote/repo.git /tmp/other
+             if [ "$FAKE_CLAUDE_MODE" != moved_conflict ]; then echo r > /tmp/other/review.txt; else echo "bye" >> /tmp/other/README.md; fi
+             git -C /tmp/other add -A; git -C /tmp/other commit -qm "from a reviewer"
+             git -C /tmp/other push -q origin HEAD
+             if [ "$FAKE_CLAUDE_MODE" = moved_resolve ]; then printf '# Test repo\nfrom main\nfrom the PR\n' > README.md
+             else echo "hello" >> README.md; fi
+             cat /fixtures/ok.jsonl ;;
+  workflow)  mkdir -p .github/workflows; echo "on: push" > .github/workflows/ci.yml; git add -A; git commit -qm "ci"
+             echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
   # A merge fix: resolve the conflict in README.md, leave concluding the merge to the runner.
   resolve)   printf '# Test repo\nfrom main\nfrom the PR\n' > README.md; cat /fixtures/ok.jsonl ;;
   # A merge fix: resolve and conclude the merge itself.

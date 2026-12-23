@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from taskpod import usage
 from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.questions import format_round
-from taskpod.redact import Redactor
+from taskpod.redact import Redactor, clean_text
 
 
 def now() -> datetime:
@@ -20,7 +20,10 @@ def now() -> datetime:
 
 
 def make_engine(database_url: str) -> AsyncEngine:
-    return create_async_engine(database_url, pool_pre_ping=True)
+    # Up to 30 connections; Postgres allows 100 by default. Requests give theirs back before they
+    # wait for the Git host: the reconcile loop, /readyz and every page share this pool.
+    # hide_parameters: database errors are logged, and the values may be prompts or password hashes.
+    return create_async_engine(database_url, pool_pre_ping=True, pool_size=10, max_overflow=20, hide_parameters=True)
 
 
 def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
@@ -57,8 +60,9 @@ async def create_task(
     ticket_key: str | None = None,
     base_branch: str = "main",
     hold: bool = False,
+    task_id: uuid.UUID | None = None,
 ) -> Task:
-    task_id = uuid.uuid4()
+    task_id = task_id or uuid.uuid4()
     task = Task(
         id=task_id,
         user_id=user.id,
@@ -86,20 +90,31 @@ async def add_event(
     session: AsyncSession, task_id: uuid.UUID, stage: str, line: str, redactor: Redactor,
     at: datetime | None = None,
 ) -> None:
-    session.add(TaskEvent(task_id=task_id, stage=stage, line=redactor(line), at=at or now()))
+    session.add(TaskEvent(task_id=task_id, stage=stage, line=redactor(clean_text(line)), at=at or now()))
 
 
-async def last_event_time(session: AsyncSession, task_id: uuid.UUID, stage: str) -> datetime | None:
-    return (
-        await session.execute(
-            select(func.max(TaskEvent.at)).where(TaskEvent.task_id == task_id, TaskEvent.stage == stage)
-        )
-    ).scalar_one()
+async def last_event_time(session: AsyncSession, task_id: uuid.UUID, stage: str,
+                          after_id: int = 0) -> tuple[datetime | None, int]:
+    """The time of the newest event of this stage after event `after_id`, and how many have it."""
+    row = (await session.execute(
+        select(TaskEvent.at, func.count()).where(TaskEvent.task_id == task_id, TaskEvent.stage == stage,
+                                                 TaskEvent.id > after_id)
+        .group_by(TaskEvent.at).order_by(TaskEvent.at.desc()).limit(1))).first()
+    return (row[0], row[1]) if row else (None, 0)
+
+
+async def job_created_event(session: AsyncSession, task: Task) -> int | None:
+    """The id of the event that recorded the task's current Job, None before there was one."""
+    return await session.scalar(select(func.max(TaskEvent.id)).where(
+        TaskEvent.task_id == task.id, TaskEvent.stage == "orchestrator",
+        TaskEvent.line.startswith(f"job {task.job_name} created", autoescape=True)))
 
 
 async def users_with_queued_tasks(session: AsyncSession) -> list[uuid.UUID]:
+    """Users whose queued tasks may start; a disabled user's stay queued."""
     rows = await session.execute(
-        select(Task.user_id).where(Task.status == TaskStatus.QUEUED).distinct()
+        select(Task.user_id).join(User, User.id == Task.user_id)
+        .where(Task.status == TaskStatus.QUEUED, User.disabled_at.is_(None)).distinct()
     )
     return list(rows.scalars())
 
@@ -142,9 +157,9 @@ async def answer_task(session: AsyncSession, task: Task, answers: str, redactor:
     task.answers = answers
     task.attempt += 1
     task.status = TaskStatus.QUEUED
-    task.job_name = None
-    task.failure_reason = None
-    task.failure_detail = None
+    for field in ("job_name", "failure_reason", "failure_detail", "started_at", "resume_at"):
+        setattr(task, field, None)
+    task.plan_limit_resumes = 0
     await usage.open_attempt(session, task, "answers", now())
     await add_event(session, task.id, "answers", answers, redactor)
 
@@ -170,6 +185,14 @@ async def rerun_task(session: AsyncSession, task: Task, *, keep_branch: bool = F
     await add_event(session, task.id, "orchestrator", f"queued again as attempt {task.attempt}{how}", Redactor())
 
 
+async def retry_pull_request(session: AsyncSession, task: Task) -> None:
+    """Back to `pushing` after `pr_failed`: same attempt, the finished work is on the work branch."""
+    task.status = TaskStatus.PUSHING
+    for field in ("failure_reason", "failure_detail", "dismissed_at", "finished_at", "depends_pending"):
+        setattr(task, field, None)
+    await add_event(session, task.id, "orchestrator", "opening the pull request again", Redactor())
+
+
 async def resume_task(session: AsyncSession, task: Task, why: str, trigger: str = "plan_limit_resume") -> None:
     """Queue a task stopped by the plan limit or the time limit again, as its next attempt (BUILD_SPEC 9).
 
@@ -180,33 +203,40 @@ async def resume_task(session: AsyncSession, task: Task, why: str, trigger: str 
     task.status = TaskStatus.QUEUED
     task.resume_at = None
     task.job_name = None
+    task.started_at = None
     await usage.open_attempt(session, task, trigger, now())
     await add_event(session, task.id, "orchestrator", f"{why}, queued as attempt {task.attempt}", Redactor())
 
 
 async def lock_due_resumes(session: AsyncSession, at: datetime) -> list[Task]:
-    """`waiting` tasks paused by the plan limit whose `resume_at` has passed."""
+    """`waiting` tasks paused by the plan limit whose `resume_at` has passed. One that was set to
+    start after another task meanwhile waits for that first (Worker.release_dependents)."""
     rows = await session.execute(
         select(Task)
-        .where(Task.status == TaskStatus.WAITING, Task.resume_at.is_not(None), Task.resume_at <= at)
+        .where(Task.status == TaskStatus.WAITING, Task.resume_at.is_not(None), Task.resume_at <= at,
+               Task.depends_pending.is_(None))
         .order_by(Task.resume_at)
         .with_for_update(skip_locked=True)
     )
     return list(rows.scalars())
 
 
-async def revise_task(session: AsyncSession, task: Task, section: str, stage: str) -> None:
+async def revise_task(session: AsyncSession, task: Task, section: str, stage: str, at: datetime | None = None) -> None:
     """Requeue a task with a PR as its next attempt, continuing the PR branch (BUILD_SPEC 9).
 
-    `section` is the revision part of the prompt; it is stored as an event of `stage`.
+    `section` is the revision part of the prompt; it is stored as an event of `stage`. `at`: when
+    the review feedback was read; later feedback is for the next revision. `commit_sha` stays: it
+    is the PR's head until the attempt pushes.
     """
     task.attempt += 1
     task.continue_branch = task.work_branch
-    task.revised_at = now()
+    task.revised_at = at or now()
     task.status = TaskStatus.QUEUED
-    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
-                  "finished_at", "dismissed_at"):
+    # A merge that failed is over: from here on the revision is what the submitter hears about.
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "started_at",
+                  "finished_at", "resume_at", "dismissed_at", "merge_state", "merge_detail", "merge_head_sha"):
         setattr(task, field, None)
+    task.plan_limit_resumes = 0
     await usage.open_attempt(session, task, "revise", now())
     await add_event(session, task.id, stage, section, Redactor())
     await add_event(session, task.id, "orchestrator", f"revision queued as attempt {task.attempt}", Redactor())
@@ -218,7 +248,7 @@ async def queue_merge_fix(session: AsyncSession, task: Task, reason: str) -> Non
     task.attempt += 1
     task.continue_branch = task.work_branch
     task.status = TaskStatus.QUEUED
-    for field in ("job_name", "failure_reason", "failure_detail", "summary", "commit_sha", "started_at",
+    for field in ("job_name", "failure_reason", "failure_detail", "summary", "started_at",
                   "finished_at", "resume_at", "dismissed_at"):
         setattr(task, field, None)
     task.plan_limit_resumes = 0

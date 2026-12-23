@@ -3,6 +3,17 @@
 Choices made where BUILD_SPEC.md is silent, and results of the "verify" / "confirm" items.
 Newest milestone first.
 
+## Finished work is not lost
+
+- **Retry state is in memory.** The pauses of a Git host outage are not stored: a restart tries at
+  once and starts the 30 minutes again, which needs no migration and harms nothing.
+- **A moved branch is merged, not rebased**, so the push stays a fast-forward. On a conflict no
+  second agent run resolves it; the work goes to a `-saved-` branch for a person to merge. Taskpod
+  does not track or delete these branches.
+- **Nested Git repositories.** One without commits made `git add -A` stage nothing. A repository
+  with a remote and commits counts as a clone of something else and is left out; any other one
+  is the agent's work and is added as files.
+
 ## Factories other than wavework
 
 The user wants other factories to work with Taskpod as seamlessly as wavework, installed as a
@@ -1270,3 +1281,102 @@ after the result-mapping change: 8 passed in 10 min 5 s.
   before made the run `ok`, with an ordinary pull request that lacked the epic's own tasks. It now
   compares the origin before and after that session. A session that pushed but left the epic open in
   beads stays `ok`: the code is there, only the bookkeeping is not.
+
+## Access: logins, disabled users, shutdown (2026-12-23)
+
+- **Wrong passwords are slowed down, not locked.** After 10 in a row, one attempt per 30 seconds. The
+  count is per user name, but separate for browsers the user logged in with before (signed device
+  cookie, 180 days), which also have places of their own in the argon2 queue. A lock per name alone
+  would let anyone lock a user out. Limits per client
+  address belong on the ingress, which sees the address. Counters are in memory (one replica); a restart clears them.
+- **Disabling keeps queued work.** A disabled user's queued tasks and chats stay queued and start after
+  enabling, so a mistake costs nothing. Runs under way are not killed. API tokens are deleted, not
+  suspended. A merge that needs a fix run on a disabled user's Claude account fails with that reason.
+- **Nobody can disable themselves**, so one enabled admin always remains; the two rows are locked in a
+  fixed order, so two admins cannot disable each other at once.
+- **API tokens cannot manage users** or start the GitHub App setup. Merges, releases and the preflight
+  still accept them.
+- **Nobody becomes admin by logging in first after a switch to OIDC.** The install has data and an
+  admin already, and who comes first is chance. The operator runs `taskpod set-admin`.
+- **A changed generated `admin` password** ends its sessions, deletes its API tokens and enables the
+  account again: whoever can change the Secret is the operator.
+- **Extra Claude accounts need the main token when a run starts, too.** Deleting the main token stops
+  new runs; the extra accounts are kept and shown.
+- **Shutdown order.** Open logs end at once, other responses get 5 seconds, then the worker finishes
+  the step it is in (at most 20 seconds). Together that fits the 30-second grace period of the pod.
+- **Session cookies may be up to 60 seconds from the future**, since clocks step back; the signature
+  still proves that Taskpod made them.
+
+## GitHub: merges, revisions and tokens (2026-12-23)
+
+- **GitHub is asked between transactions, not inside them.** A request checks the user, asks GitHub, then checks again in the transaction that writes. The reconcile loop and creating a release keep their one connection: their locks guard against a concurrent withdrawal or a second release.
+- **A merge is for a commit.** The merge form sends the commit the task pushed last; another head answers 409 `head_moved` and must be confirmed. `head_sha` stays optional in the API so existing clients keep working.
+- **Write access is asked per repository.** `author_association` says who someone is to the organization, not what they may push. It is only the fallback when GitHub does not tell the permission.
+- **Only the Revise form is the submitter speaking.** Review comments, `/taskpod revise` comments and check output are quoted with their source.
+- **Polling reads a PR's state each time and the rest on change**, plus every 10 minutes because finished checks do not change a PR's `updated_at`.
+- **An automatic revision without changes ends `done`**: the pull request is as good as before and must stay watched. After the Revise button it is still a failure.
+- **Sandbox tokens are revoked only once the pod is gone**, because a stopping runner still pushes partial work. They are kept in memory, not in the database; after a restart they expire by themselves.
+- **A release without an answer keeps its history row**, marked as not confirmed, since GitHub may have done it.
+
+## Operations: rollback, timeouts and pods that do not start (2026-12-23)
+
+- **A newer schema is left alone.** `taskpod migrate` exits 0 when the database is at a revision its image does not
+  ship, so `helm rollback` works across migrations. In return, migrations only add. Releases up to 0.2.18 lack this.
+- **Liveness watches progress, not tick length.** `/healthz` fails after 30 minutes without a finished step. A tick
+  over many tasks may take long; one step cannot, because every outside call has a timeout. A database or Git host
+  outage does not fail it, since a restart would not help.
+- **A pod never seen running is `pod_error`, not `timeout`.** The time limit still counts from the Job's creation.
+- **No Job without the proxy's address** while NetworkPolicies are on: the pod has no DNS and could only fail. The last
+  known address outlives failed lookups, because a Service keeps its ClusterIP.
+- **`unknown` is a preflight status of its own.** A probe that did not report says nothing about NetworkPolicy.
+- **Proxy and Postgres pods carry no version label**, so a release does not restart them and cut running tasks.
+- **`git.apiHost`:** `api.<name>.ghe.com` is used without a path, any other host under `/api/v3`.
+
+## Intake, notifications, scoping chats and dashboard: robustness (2026-12-23)
+
+- **Webhooks have their own loop.** Users choose the endpoints, so none may hold up the reconcile loop. DNS
+  lookups run in their own small thread pool: the default pool also runs every Kubernetes call, and a lookup
+  cannot be cancelled. The answer's body is never read.
+- **An attempt is counted before it is sent.** A restart in the middle sends it again after the 2-minute lease
+  (at least once, so a receiver can see an `id` twice), and a delivery can never be repeated without end.
+- **Intake keys hold IDs, not names.** Repositories are renamed and Jira issues move. Old records keep their
+  keys; the lookup matches them by event ID, so no data was rewritten.
+- **A label that came with a Jira issue** is assumed only when the history fits: no label change, or the first
+  one found the label there. Otherwise nobody is known to have asked, and nothing starts.
+- **`/metrics` tells inside from outside by the request**: the public host name or `X-Forwarded-For` means a
+  proxy, and then a login or API token is needed. A second port would have broken existing scrape configs.
+- **Closing a busy scoping chat** only sets its status; the sweep deletes the sandbox on the next tick.
+- **`tasks.pr_opened_at`** instead of deriving it from attempts: a finished run is not an opened pull request,
+  and a draft comes from a stopped one. Existing rows are backfilled with the most likely run's end.
+
+## Runner and CLI robustness (2026-12-23)
+
+- **Git limits: a stall limit first, a total limit second.** A fixed timeout short enough to catch a silent connection would also cut a large repository on a slow link. So Git gives up when it hears less than 1 byte/s for 300 s (`TASKPOD_GIT_STALL_SECONDS`; GitHub sends keep-alives every few seconds while it works), and the total limit is 3600 s (`TASKPOD_GIT_TIMEOUT_SECONDS`), never past the deadline minus 30 s. `TASKPOD_PUSH_RETRY_SECONDS` limits the retries, not a push that is still moving.
+- **Long steps run in the background with `wait`.** bash runs a trap only after the foreground command ends, which could outlast the 20 s grace period.
+- **`ok` is written right after the code push.** The bead push and `factory_after_push` come later and cannot turn a delivered run into a failure.
+- **Setup files are excluded one by one.** Excluding a whole new directory also hid source files the agent added there. Dependency, cache and build directories, and directories with more than 500 files, are still excluded as a whole: tools add files there later, and thousands of patterns make `git status` slow. The agent is told which.
+- **Work a local-origin run did not push ends as `stopped`, not `no_changes`,** because "Stopped, work saved" is what happened. wavework counts only commits outside `.beads`: beads may rewrite its own files in a run that rightly changed nothing.
+- **An epic whose tasks beads cannot list is not finished.** After 3 tries the run fails with its work saved, since closing the epic would skip its open tasks silently.
+- **Git LFS and submodules are announced, not supported.** Support would need more hosts in the egress allowlist and tokens for other repositories.
+- **CLI exit code 4** means `wait`, `submit --wait` or `logs -f` could not reach Taskpod for 10 minutes. 1 stays "failed or cancelled", so a script does not take an upgrade of Taskpod for a failed task.
+- **The CLI replaces control characters with `?` in all readable output,** piped output included, because a saved log is usually shown in a terminal later. `login` warns about `http://` but does not refuse it: installs in a private network may use it.
+
+## Reconcile loop: results, retries and dependents (2026-12-23)
+
+- **Ended sandboxes are deleted after the commit, by the sweep.** The pod's termination message is the only copy of a result, so no step deletes a Job in its own transaction. `ttlSecondsAfterFinished` is a day and only matters while the orchestrator is down; the per-task Secret lives as long.
+- **A Job is created once per attempt.** If it is gone, the task fails and pushed work is offered as *Continue*. No pull request is opened then: without the result, finished and unfinished work look the same.
+- **Dependents follow the pull request, not the last attempt.** A failed or cancelled revision, CI fix or merge fix leaves its pull request mergeable, so tasks waiting for it go on waiting, also when the failure was dismissed. Only a closed pull request cancels them.
+- **A plan-limit pause and "start after" combine.** The task waits for both.
+- **Kubernetes errors.** 400, 403, 413 and 422 fail the task with the API's message; a used-up quota and everything else is retried without a limit for tasks (visible, cancellable) and for 30 minutes for chats, which cannot be cancelled.
+- **Unreadable logs hold a result back for at most 5 minutes.** Losing the last log lines is better than losing the slot or the result.
+- **Log times are not clamped.** Lines end at line feeds only, so the time is always the kubelet's; changing it would break the check for lines already stored.
+- **Stored answers of an unexpected shape are plain text**, not an error: older clients may send any string.
+
+## Web pages: lists, forms and pull requests (2026-12-23)
+
+- **Open tasks are never cut off.** `GET /api/tasks` without paging keeps its shape and returns the newest 200 tasks plus every older one that is not over (unfinished, open pull request, failed with saved work). `total` appears only with `limit` or `offset`. The SQL condition (`service.unsettled_sql`) mirrors `inbox.lane`; a test compares the two.
+- **One submit, one task, without a table.** A form's one-time `form_key` and the user id give the new task's id (UUIDv5), under an advisory lock. A second submit finds the task and leads to it. If title, text or repositories differ, it was a page reopened with Back, and a new task is made.
+- **No `blob:` in the CSP.** The page decodes screenshots with `createImageBitmap` and previews them from `data:` URLs.
+- **Closed pull requests** are not watched, so the task page has *Check again* for one that was reopened, instead of offering actions that GitHub's state refuses.
+- **Unsent text** is kept in `sessionStorage` (this tab, this user) only while a form is sent, and filled in again after a login.
+- **Browser tests** run only with `TASKPOD_PLAYWRIGHT` set, so the test setup needs no browser.

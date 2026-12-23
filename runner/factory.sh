@@ -6,7 +6,7 @@
 # directory $FACTORY_ROOT/<name>/factory.json in the image. Without a script, the runner works
 # through the manifest's steps (factory_default_run); a script defines `run_factory` and can use
 # the helpers below and the entrypoint's (step, log, run_claude, classify, finish,
-# fail_with_partial, run_setup, push_work).
+# fail_with_partial, run_setup, publish_work).
 #
 # Git modes:
 #   working-tree  (default) the factory works in the clone; its commits and what it leaves
@@ -165,7 +165,7 @@ factory_run_step() {
   flags+=(--disallowedTools "$(jq -r '["AskUserQuestion"] + (.disallowedTools // []) | unique | join(",")' <<<"$spec")")
   flags+=(--append-system-prompt "$system")
   # A step may opt out of saving partial work (e.g. planning that changes no files).
-  [ "$(jq -r '.savePartial // true' <<<"$spec")" = "false" ] || SAVE_ENABLED=1
+  [ "$(jq -r '.savePartial == false' <<<"$spec")" = "true" ] || SAVE_ENABLED=1
 
   step "$id" "${title}${model:+ (${model})}"
   log "running the step ${id} of ${FACTORY_NAME}${model:+ (model ${model})}"
@@ -208,20 +208,24 @@ factory_publish() {
   cd "$REPO_DIR" || finish error "" "clone directory missing"
   if [ "$FACTORY_GIT_MODE" = "local-origin" ]; then
     head="$(git -C "$FACTORY_ORIGIN" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"
-    [ "$head" != "$BASE_SHA" ] || finish no_changes "" "$SUMMARY"
+    if [ "$head" = "$BASE_SHA" ]; then
+      [ -z "$SAVE_ENABLED" ] || ! holds_unpushed_work \
+        || fail_with_partial stopped "The factory ended without pushing its work to origin ${TASKPOD_BASE_BRANCH}. ${SUMMARY}"
+      finish no_changes "" "$SUMMARY"
+    fi
     git -C "$FACTORY_ORIGIN" merge-base --is-ancestor "$BASE_SHA" "$head" \
-      || finish error "" "the base branch was rewritten during the run"
+      || factory_fail error "the base branch was rewritten during the run"
   else
     step push "Commit and push ${TASKPOD_WORK_BRANCH}"
     clear_stale_index_lock
-    git add -A
+    stage_all || fail_with_partial error "Some of the files could not be added to Git (see the log)"
     if ! git diff --cached --quiet; then
       git -c core.hooksPath=/dev/null commit --quiet --no-verify -m "$TASKPOD_TITLE" -m "Task: $TASKPOD_TASK_ID"
     fi
     head="$(git rev-parse HEAD)"
     [ "$head" != "$BASE_SHA" ] || finish no_changes "" "$SUMMARY"
     git merge-base --is-ancestor "$BASE_SHA" "$head" \
-      || finish error "" "the factory rewrote the history it started from"
+      || factory_fail error "the factory rewrote the history it started from"
   fi
   local gitdir="$REPO_DIR"
   if [ "$FACTORY_GIT_MODE" = "local-origin" ]; then
@@ -229,11 +233,12 @@ factory_publish() {
     step push "Push ${TASKPOD_WORK_BRANCH}"
   fi
   log "pushing ${TASKPOD_WORK_BRANCH} (${head})"
-  if ! push_work -C "$gitdir" push --quiet --no-verify "$REMOTE_URL" "${head}:refs/heads/${TASKPOD_WORK_BRANCH}"; then
-    SAVE_ENABLED=""
-    finish push_failed "$head" "$(push_failed_summary)"
-  fi
+  publish_work "$gitdir" "$head"  # finishes with push_failed when GitHub refuses the push
+  head="$PUSHED"
   SAVE_ENABLED=""
+  write_result ok "$head" "$SUMMARY"  # the code is safe: a SIGTERM or a kill from here on changes nothing
+  # shellcheck disable=SC2034  # read by on_term in entrypoint.sh
+  RESULT_FINAL=ok
   # A script may publish more after the code is safe (wavework pushes its beads here).
   if declare -F factory_after_push > /dev/null; then
     factory_after_push "$head" || log "warning: factory_after_push failed"

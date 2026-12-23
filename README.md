@@ -74,7 +74,8 @@ installation uses its own GitHub App; Taskpod can create it for you.
    *Issues: read and write* (issue intake), *Checks: read*, *Commit statuses: read* and
    *Actions: read* (job logs for fixing failing checks). Tick *Workflows: write* only if tasks must change
    `.github/workflows`: a sandbox could then push a workflow that runs with the repository's Actions
-   secrets.
+   secrets. If you created the App on the wrong account, or deleted it on GitHub, *Replace this App* on
+   the same page lets you create another.
 3. **Add repositories:** install the App on them and import their rulesets. The admin page's
    **Repositories** section guides you through it (see [Adding a repository](#adding-a-repository)).
 
@@ -96,7 +97,9 @@ Install-time checks stop the install with a message that names the check and the
 missing values, a GitHub App ID without its key Secret, a missing default StorageClass and an unknown ingress
 class. A pre-install hook also checks the Kubernetes version, DNS for the Git host, and outbound
 HTTPS to `api.anthropic.com`. The orchestrator then runs the full preflight, which adds sandbox
-permissions, NetworkPolicy enforcement and the egress proxy. The results appear on the Admin page.
+permissions, NetworkPolicy enforcement and the egress proxy. For the last two it starts a short pod in
+the sandbox namespace, in the RuntimeClass tasks get; when that pod does not report, NetworkPolicy
+enforcement shows as `unknown` and the check runs again twice. The results appear on the Admin page.
 
 An ingress without `ingress.tls` is refused, because sign-in and saved tokens would cross the network
 unencrypted. If TLS ends in front of the ingress (for example at a load balancer), set
@@ -162,9 +165,17 @@ Teams can also build their own image. The contract is that the image provides `g
 A repository can prepare the sandbox itself with `.taskpod/setup.sh`: Taskpod runs it with `bash`
 after the clone and before the agent, for example `pnpm install --frozen-lockfile` or
 `uv sync`. It may take up to 15 minutes (`sandbox.setupTimeoutSeconds`). If it fails, the task
-still runs and the agent is told what failed. Files it creates that Git does not ignore are kept
-out of the commit. Downloads go through the egress proxy, so the registries must be in
+still runs and the agent is told what failed. It may leave a server running in the background. Files
+it creates that Git does not ignore are kept out of the commit; new files the agent adds beside
+them are committed, except in directories of dependencies, caches or build output
+(`node_modules`, `.venv`, `target` and the like) and in ones with more than 500 files. Downloads go through the egress proxy, so the registries must be in
 `egress.extraHosts`.
+
+### Git LFS and submodules
+
+Neither is supported in the sandbox. Files tracked by Git LFS are small pointer files there, and
+submodule directories are empty. A task on such a repository still runs: its log starts with a
+warning, and the agent is told not to change LFS files and to name what it could not build or test.
 
 ### Important values
 
@@ -208,7 +219,8 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
 4. The home page, **Inbox**, sorts your tasks by what you have to do: **Needs you** (questions to
    answer, tasks saved for later, and tasks that failed in the last 7 days, each with why in plain
    words and the button that fixes it, or **Dismiss** to drop it), **Working**, **Ready to review** (open pull requests) and
-   **Done this week**. **All tasks** lists every task with filters; under *Failed* you can pick
+   **Done this week**. A task that needs you, runs, or has an open pull request stays there however old
+   it is. **All tasks** lists every task with filters, 100 per page; under *Failed* you can pick
    several and dismiss them together.
 5. Follow the live log. When the task is done, the pull request link appears. Every PR says that it
    was produced by an automated Claude Code session and needs human review.
@@ -228,10 +240,12 @@ See [`chart/taskpod/values.yaml`](chart/taskpod/values.yaml) for all values.
    so Taskpod checks for that itself only if you turn on *Revise my tasks when a reviewer asks for
    it* on **My token**: then a reviewer's **Request changes**, or a comment starting with
    `/taskpod revise` (plus optional instructions), starts the revision within a minute, at most 3
-   times per task, on your token. *Fix failing checks on my tasks' pull requests* does the same
+   times per task, on your token. If it cannot start (for example without a saved token), the task's
+   log says why. *Fix failing checks on my tasks' pull requests* does the same
    when the checks of a pull request your task pushed fail: Taskpod runs one revision per commit
    with the failed checks' output and, if the App has *Actions: read*, the end of each failed
-   job's log (at most 2 per task).
+   job's log (at most 2 per task). If such an automatic run finds nothing to change, it says so on
+   the pull request and the task stays done.
 
 ### Two-factor authentication
 
@@ -242,9 +256,24 @@ the app after the password; a recovery code works once instead. Five wrong codes
 second step for 15 minutes. The JSON login (`POST /auth/local/login`) takes the code as `totp`.
 API tokens are not affected. With `auth.mode: oidc`, your identity provider handles MFA.
 
-A user who lost both their phone and their recovery codes: an admin clicks **Reset** in the
+A user who lost both their phone and their recovery codes: another admin clicks **Reset** in the
 *Two-factor* column on **Admin**. A locked-out admin runs
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod reset-mfa admin`.
+
+### Users who leave, and leaked passwords
+
+On **Admin**, *Disable* ends a user's sessions, deletes their API tokens, blocks their login and
+keeps their queued tasks from starting; a task that runs at that moment goes on until you cancel it.
+With OIDC, do this too when you remove someone from the identity provider: Taskpod asks it only at
+login, and an API token works without one. *New password* (local accounts) sets a password and ends
+the old sessions and API tokens. The password of `admin` comes from the Secret `taskpod-generated`
+(or your `secrets.existingSecret`): change it there and restart the orchestrator. *Clear* removes a
+GitHub or Jira account that a user linked by mistake.
+
+**Switching from local accounts to OIDC:** nobody who logs in with OIDC is admin at first. Log in
+once, then make yourself (or someone else) admin with
+`kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod set-admin <user id>` with
+the user id (`sub`) of your provider; given an email, it prints the user ids that have it.
 
 ### Command line
 
@@ -298,6 +327,8 @@ intake:
     projects: {SHOP: acme/shop}
 ```
 
+The task gets the last 30 comments, whoever wrote them.
+
 Users link their Jira account on **My token** (paste their Jira profile URL). The task carries the
 issue key as its ticket key, and the PR links the Jira issue.
 
@@ -338,7 +369,8 @@ Admins can finish the work from Taskpod:
 
 - **Merge pull request** on a done task's page merges its PR with a merge commit once GitHub
   reports it mergeable and its checks passed. Failing checks or required reviews stop the merge
-  with a message. If the PR conflicts with its base branch, or is behind a base branch that must
+  with a message. If someone pushed to the PR after the commit the page shows, nothing is merged
+  until you confirm the new commit. If the PR conflicts with its base branch, or is behind a base branch that must
   be up to date, one more attempt first merges the base branch into the PR branch (no rebase:
   Taskpod never force-pushes). Claude Code resolves the conflicts on the submitter's Claude seat,
   then Taskpod waits for the checks again and merges. The work branch is deleted afterwards.
@@ -414,7 +446,8 @@ For a Java build, the image needs a JDK and Maven or Gradle (a custom image), an
   `egress.extraHosts`, and nothing else. This needs a network plugin that enforces NetworkPolicy;
   preflight checks it.
 - **Git access.** Every task gets a GitHub App installation token that is limited to its one
-  repository and to `contents: write`. It is refreshed while the task runs. Only the orchestrator
+  repository and to `contents: write`. It is refreshed while the task runs and revoked when the
+  sandbox is gone. Only the orchestrator
   holds the right to open pull requests.
 
 ### Known limitation
@@ -431,7 +464,14 @@ them out.
   token stays valid until it is revoked, long after the pod is gone; if a task behaved
   suspiciously, the user should revoke the token and save a new one.
 - **The Git token is narrower:** one repository, `contents: write` only, refreshed only while the
-  task runs, expiring within an hour, and limited by the `claude/**` ruleset.
+  task runs, revoked afterwards (at the latest it expires within an hour), and limited by the `claude/**` ruleset.
+- **Your repository's CI is outside the sandbox.** A push to `claude/**` or its pull request starts
+  the repository's own workflows. They run the branch's code (tests, package scripts, Makefiles) on
+  GitHub's runners, where the egress allowlist does not apply, with whatever secrets those jobs get. This holds
+  without the App's Workflows permission too. For such branches, keep CI free of secrets and give
+  its `GITHUB_TOKEN` read-only permissions; put jobs that need secrets behind an
+  [environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+  with required reviewers, or run them only on your base branches (`on.push.branches`).
 - Only let Taskpod work on repositories, issues and inputs whose authors you trust as much as the
   people who submit tasks.
 
@@ -441,10 +481,12 @@ there.
 ## Operations
 
 - **Metrics:** `/metrics` (Prometheus) serves tasks by status, queue length, failures by reason, and
-  task duration.
+  task duration. Scrape the Service inside the cluster (`http://taskpod.<namespace>:8080/metrics`);
+  there it needs no login. Through the Ingress it needs an API token
+  (`Authorization: Bearer tp_...`).
 - **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
-  submissions, tokens saved or deleted, cancels, user creation and two-factor changes (turned on or
-  off, recovery codes used or renewed, lockouts).
+  submissions, tokens saved or deleted, cancels, user creation, failed logins, disabled users, password
+  resets and two-factor changes (turned on or off, recovery codes used or renewed, lockouts).
 - **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
   cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
   branches of cancelled, dismissed or failed tasks without a PR after `sandbox.branchRetentionDays`,
@@ -453,7 +495,15 @@ there.
   the tasks themselves stay.
 - **Upgrades:** `helm upgrade` keeps the generated master key, session secret and passwords, so saved
   tokens and sessions keep working. With GitOps, use `secrets.existingSecret` (see
-  [Generated secrets](#generated-secrets-helm-template-and-gitops)).
+  [Generated secrets](#generated-secrets-helm-template-and-gitops)). Running tasks go on during an
+  upgrade. The egress proxy and Postgres restart only when an upgrade changes them (a new image, or
+  another allowlist). When the proxy restarts, open connections of running tasks get two minutes to finish.
+- **Rollback:** `helm rollback` works across database migrations: an older version that finds a newer
+  schema leaves it as it is and starts. This needs a target version newer than 0.2.18. 0.2.18 and older stop in
+  the `migrate` init container (`Can't locate revision`) when a later version has migrated the
+  database; go forward to a fixed version instead, or restore a database backup from before the upgrade.
+- **Health:** `/readyz` fails while Postgres cannot be reached. `/healthz` (the liveness probe) fails
+  when the reconcile loop has hung for 30 minutes, so Kubernetes restarts the orchestrator.
 - **Uninstall:** `helm uninstall taskpod -n taskpod-system` removes everything, including users'
   token Secrets, except the Postgres volume claim and the Secret `taskpod-generated`. To delete
   them too, run `kubectl -n taskpod-system delete pvc -l app.kubernetes.io/component=postgres` and

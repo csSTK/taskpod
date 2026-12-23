@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from taskpod import attachments, branches, notifications, releases, service, usage, vault, wavework
@@ -19,6 +20,12 @@ from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.service import ServiceError
 
 router = APIRouter()
+# How often an open log stream checks that its reader is still logged in and may read the task.
+STREAM_CHECK_SECONDS = 5
+# Integers the database can hold.
+BigInt = Annotated[int, Query(ge=-2**63, le=2**63 - 1)]
+SlotPath = Annotated[int, Path(ge=-2**31, le=2**31 - 1)]
+IdPath = Annotated[int, Path(ge=-2**63, le=2**63 - 1)]
 
 
 def screenshot_response(a) -> Response:
@@ -33,6 +40,14 @@ def screenshot_response(a) -> Response:
 class Strict(BaseModel):
     # Unknown fields are rejected, so e.g. a forged `user_id` can never be smuggled in.
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("*")
+    @classmethod
+    def _no_nul(cls, value):
+        for v in value if isinstance(value, list) else (value,):
+            if isinstance(v, str) and "\0" in v:  # Postgres cannot store it
+                raise ValueError("contains a NUL character")
+        return value
 
 
 class TokenBody(Strict):
@@ -115,6 +130,11 @@ class ReviseBody(Strict):
     instructions: str = Field(default="", max_length=20_000)
 
 
+class MergeBody(Strict):
+    # The PR head the caller reviewed: 409 `head_moved` when it is another one by now.
+    head_sha: str | None = Field(default=None, max_length=64)
+
+
 class ScreenshotBody(Strict):
     name: str = Field(default="", max_length=200)
     data: str = Field(max_length=(attachments.MAX_BYTES + 2) // 3 * 4)  # base64
@@ -190,23 +210,39 @@ async def _user(request: Request, s, *, notice: bool = True, admin: bool = False
     return user
 
 
+async def _admin_session(request: Request, s) -> User:
+    """An admin in a browser session, for changes to accounts: a leaked API token must not become
+    an account of its own or weaken someone's login."""
+    user = await _user(request, s, admin=True)
+    if sessions.token_auth(request):
+        raise ServiceError(403, "session_required", "Manage users from Taskpod's admin page.")
+    return user
+
+
 def _db(request: Request):
     return request.app.state.sessions()
+
+
+def target_args(request: Request) -> tuple:
+    """What service.task_target and the like need to ask the Git host."""
+    return request.app.state.settings, request.app.state.repos, request.app.state.git
 
 
 # Auth
 
 @router.post("/auth/local/login")
-async def local_login(request: Request, body: LoginBody):
+async def local_login(request: Request, response: Response, body: LoginBody):
     if request.app.state.settings.auth_mode != "local":
         return error(404, "not_found", "Local login is disabled.")
     async with _db(request) as s, s.begin():
-        user = await local.authenticate(s, body.username, body.password)
+        user = await local.authenticate(s, body.username, body.password, device=sessions.device(request),
+                                        address=sessions.client_address(request))
         if user is None:
             return error(401, "bad_credentials", "Wrong user name or password.")
         if mfa.enabled(user):
             if not body.totp:
                 return error(401, "mfa_required", "This account has two-factor authentication on: send `totp`.")
+            await mfa.lock(s, user)
             try:
                 mfa.verify(vault.load_master_key(request.app.state.settings.master_key), user, body.totp)
             except mfa.MfaLocked as exc:
@@ -214,6 +250,7 @@ async def local_login(request: Request, body: LoginBody):
             except mfa.MfaError as exc:
                 return error(401, "bad_mfa_code", str(exc))
         sessions.login(request, user)
+        sessions.remember_device(request, response, user)
         return {"user": service.me(user, request.app.state.settings), "csrf_token": sessions.csrf_token(request)}
 
 
@@ -278,7 +315,7 @@ async def post_account(request: Request, body: AccountBody):
 
 
 @router.delete("/api/me/accounts/{slot}")
-async def delete_account(request: Request, slot: int):
+async def delete_account(request: Request, slot: SlotPath):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         await service.delete_account(s, request.app.state.cluster, user, slot)
@@ -340,7 +377,7 @@ async def put_jira_account(request: Request, body: JiraAccountBody):
 # Notifications (BUILD_SPEC 15.3)
 
 @router.get("/api/me/notifications")
-async def get_notifications(request: Request, after: int | None = None):
+async def get_notifications(request: Request, after: BigInt | None = None):
     """Without `after`: the 50 newest, newest first. With it: newer ones, oldest first (polling)."""
     async with _db(request) as s:
         user = await _user(request, s, notice=False)
@@ -376,23 +413,29 @@ async def test_webhook(request: Request):
 
 @router.post("/api/tasks", status_code=201)
 async def create_task(request: Request, body: TaskBody):
+    async with _db(request) as s:
+        user = await _user(request, s)
+    repo_name = await service.task_target(*target_args(request), user, body.repo, body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         task = await service.create_task(
-            s, request.app.state.settings, user, repo_name=body.repo, title=body.title, prompt=body.prompt,
+            s, request.app.state.settings, user, repo_name=repo_name, title=body.title, prompt=body.prompt,
             ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold,
-            start_after=body.start_after, start_when=body.start_when, git=request.app.state.git)
+            start_after=body.start_after, start_when=body.start_when)
         return await _with_overlaps(s, user, task)
 
 
 @router.post("/api/tasks/batch", status_code=201)
 async def create_batch(request: Request, body: BatchBody):
     """The same task for several repositories (BUILD_SPEC 9, "Batch"), all or none."""
+    async with _db(request) as s:
+        user = await _user(request, s)
+    targets = await service.batch_targets(*target_args(request), user, body.repos, body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         tasks = await service.create_batch(
-            s, request.app.state.settings, user, repos=body.repos, title=body.title, prompt=body.prompt,
-            ticket_key=body.ticket_key, base_branch=body.base_branch, hold=body.hold, git=request.app.state.git)
+            s, request.app.state.settings, user, targets=targets, title=body.title, prompt=body.prompt,
+            ticket_key=body.ticket_key, hold=body.hold)
         return {"batch_id": str(tasks[0].batch_id), "tasks": [service.task_json(t) for t in tasks]}
 
 
@@ -415,10 +458,13 @@ async def get_templates(request: Request):
 @router.post("/api/templates", status_code=201)
 async def post_template(request: Request, body: TemplateBody):
     """Create a template, or replace the user's template of the same name."""
+    async with _db(request) as s:
+        await _user(request, s)
+    repo_name = await request.app.state.repos.canonical(body.repo.strip()) if body.repo else None
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         t = await service.create_template(s, request.app.state.settings, user, name=body.name, title=body.title,
-                                          prompt=body.prompt, repo_name=body.repo, base_branch=body.base_branch,
+                                          prompt=body.prompt, repo_name=repo_name, base_branch=body.base_branch,
                                           shared=body.shared)
         return service.template_json(t, user)
 
@@ -459,14 +505,24 @@ async def repo_branches(request: Request, owner: str, name: str):
 
 
 @router.get("/api/tasks")
-async def list_tasks(request: Request, all: int = 0):
+async def list_tasks(request: Request, all: int = 0, status: str | None = None, id_prefix: str | None = None,
+                     limit: int | None = None, offset: int = 0):
+    """Newest first. With `limit` (at most 200) or `offset`: that page, and the `total`. Without: the newest 200 and
+    every older task that is not over yet. `status` and `id_prefix` choose among all tasks."""
+    if status is not None and status not in TaskStatus.ALL:
+        raise ServiceError(422, "invalid_request", f"There is no task status `{status[:50]}`.")
     async with _db(request) as s:
         user = await _user(request, s)
-        tasks = await service.visible_tasks(s, user, all_users=bool(all))
+        chosen = {"all_users": bool(all), "status": status, "id_prefix": id_prefix}
+        paged = limit is not None or offset > 0
+        size = service.LIST_LIMIT if limit is None else min(max(limit, 1), service.LIST_LIMIT)
+        tasks = await service.visible_tasks(s, user, limit=size, offset=min(max(offset, 0), 2**31),
+                                            keep_unsettled=not paged, **chosen)
+        total = {"total": await service.count_visible_tasks(s, user, **chosen)} if paged else {}
         figures = await usage.list_figures(s, [t.id for t in tasks])
         # The list carries the totals only (null before a run); GET /api/tasks/{id} has every attempt.
         return {"tasks": [service.task_json(t, with_prompt=False, usage_data={"totals": figures.get(t.id)})
-                          for t in tasks]}
+                          for t in tasks], **total}
 
 
 @router.get("/api/tasks/{task_id}")
@@ -524,20 +580,21 @@ async def rerun_task(request: Request, task_id: str, fresh: bool = False):
 
 @router.post("/api/tasks/{task_id}/revise")
 async def revise_task(request: Request, task_id: str, body: ReviseBody | None = None):
-    async with _db(request) as s, s.begin():
+    async with _db(request) as s:
         user = await _user(request, s)
-        return service.task_json(await service.revise_task(
-            s, request.app.state.settings, request.app.state.git, user, task_id,
-            body.instructions if body else ""))
+    return service.task_json(await service.request_revision(
+        request.app.state.sessions, request.app.state.settings, request.app.state.git, user, task_id,
+        body.instructions if body else ""))
 
 
 @router.post("/api/tasks/{task_id}/merge")
-async def merge_task(request: Request, task_id: str):
+async def merge_task(request: Request, task_id: str, body: MergeBody | None = None):
     """Admins: merge the task's pull request once mergeable (BUILD_SPEC 9, "Merge")."""
-    async with _db(request) as s, s.begin():
+    async with _db(request) as s:
         user = await _user(request, s)
-        return service.task_json(await service.request_merge(
-            s, request.app.state.settings, request.app.state.git, user, task_id))
+    return service.task_json(await service.request_merge(
+        request.app.state.sessions, request.app.state.settings, request.app.state.git, user, task_id,
+        body.head_sha if body else None))
 
 
 @router.delete("/api/tasks/{task_id}/merge")
@@ -566,11 +623,14 @@ async def list_scopes(request: Request):
 
 @router.post("/api/scopes", status_code=201)
 async def create_scope(request: Request, body: ScopeBody):
+    async with _db(request) as s:
+        user = await _user(request, s)
+    repo_name = await service.scope_target(*target_args(request), user, body.repo, body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        sc = await service.create_scope(s, request.app.state.settings, user, repo_name=body.repo,
+        sc = await service.create_scope(s, request.app.state.settings, user, repo_name=repo_name,
                                         message=body.message, base_branch=body.base_branch,
-                                        git=request.app.state.git, screenshots=_decoded(body.screenshots))
+                                        screenshots=_decoded(body.screenshots))
         return await _scope_out(s, sc)
 
 
@@ -583,7 +643,7 @@ async def get_scope(request: Request, scope_id: str):
 
 
 @router.get("/api/scopes/{scope_id}/screenshots/{attachment_id}")
-async def get_screenshot(request: Request, scope_id: str, attachment_id: int):
+async def get_screenshot(request: Request, scope_id: str, attachment_id: IdPath):
     async with _db(request) as s:
         user = await _user(request, s)
         return screenshot_response(await service.get_screenshot(s, user, scope_id, attachment_id))
@@ -593,24 +653,30 @@ async def get_screenshot(request: Request, scope_id: str, attachment_id: int):
 async def scope_message(request: Request, scope_id: str, body: MessageBody):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
-        sc = await service.add_scope_message(s, user, scope_id, body.message, _decoded(body.screenshots))
+        sc = await service.add_scope_message(s, request.app.state.settings, user, scope_id, body.message,
+                                             _decoded(body.screenshots))
         return await _scope_out(s, sc)
 
 
 @router.post("/api/scopes/{scope_id}/task", status_code=201)
 async def scope_task(request: Request, scope_id: str, body: ScopeTaskBody):
+    async with _db(request) as s:
+        user = await _user(request, s)
+    repo_name = await service.scope_task_target(request.app.state.sessions, *target_args(request), user, scope_id,
+                                                body.base_branch)
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         task = await service.task_from_scope(s, request.app.state.settings, user, scope_id,
                                              title=body.title, prompt=body.prompt, hold=body.hold,
                                              start_after=body.start_after, start_when=body.start_when,
-                                             base_branch=body.base_branch, git=request.app.state.git)
+                                             base_branch=body.base_branch, repo_name=repo_name)
         return await _with_overlaps(s, user, task)
 
 
 @router.get("/api/tasks/{task_id}/events")
 async def task_events(request: Request, task_id: str, after: int = 0):
-    """Server-sent events: `line` per log line, `status` on each status change, `end` when done."""
+    """Server-sent events: `line` per log line, `status` on each status change (the first one after
+    all lines stored so far), `end` when done."""
     async with _db(request) as s:
         user = await _user(request, s)
         task = await service.get_task(s, user, task_id)
@@ -623,14 +689,25 @@ async def task_events(request: Request, task_id: str, after: int = 0):
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
+EVENT_PAGE = 500  # log lines read at a time
+
+
 async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
     last_status = None
     idle = 0
-    while not await request.is_disconnected():
+    checked = time.monotonic()
+    # On shutdown an open log must not keep the server from stopping; the browser reconnects.
+    while not request.app.state.stopping() and not await request.is_disconnected():
         async with _db(request) as s:
+            if time.monotonic() - checked >= STREAM_CHECK_SECONDS:
+                checked = time.monotonic()
+                user = await sessions.current_user(request, s)
+                task = await s.get(Task, task_id)
+                if user is None or not (task.user_id == user.id or user.is_admin):
+                    return
             rows = (await s.execute(
                 select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.id > last_id)
-                .order_by(TaskEvent.id).limit(500))).scalars().all()
+                .order_by(TaskEvent.id).limit(EVENT_PAGE))).scalars().all()
             task = await s.get(Task, task_id)
             waves = None
             if task.pipeline == "wavework" and (task.status != last_status
@@ -642,6 +719,8 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
             yield f"id: {e.id}\nevent: line\ndata: {data}\n\n"
         if waves is not None:  # after the lines, so the page knows the log rows it links to
             yield f"event: waves\ndata: {json.dumps({'html': waves})}\n\n"
+        if len(rows) == EVENT_PAGE:
+            continue  # more lines are stored: send them before the status
         if task.status != last_status:
             last_status = task.status
             yield f"event: status\ndata: {json.dumps(service.task_json(task, with_prompt=False))}\n\n"
@@ -661,8 +740,9 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
 async def list_releases(request: Request):
     async with _db(request) as s:
         await _user(request, s, admin=True)
-        settings = request.app.state.settings
-        return {"repos": [ov.json() for ov in await releases.overviews(settings, request.app.state.git)],
+    overviews = await releases.overviews(request.app.state.settings, request.app.state.git)
+    async with _db(request) as s:
+        return {"repos": [ov.json() for ov in overviews],
                 "history": [releases.release_json(r) for r in await releases.history(s)]}
 
 
@@ -688,7 +768,7 @@ async def admin_users(request: Request):
 @router.post("/api/admin/users", status_code=201)
 async def admin_create_user(request: Request, body: UserBody):
     async with _db(request) as s, s.begin():
-        await _user(request, s, admin=True)
+        await _admin_session(request, s)
         if request.app.state.settings.auth_mode != "local":
             return error(409, "oidc_mode", "With OIDC, users are created on their first login.")
         try:

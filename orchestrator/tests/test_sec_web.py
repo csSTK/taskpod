@@ -184,7 +184,7 @@ async def test_oidc_redirect_uri_comes_only_from_public_url(sessions, cluster, g
     app = await oidc_app(sessions, cluster, git, {})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
         r = await c.get("/auth/login", headers={"Host": "evil.example", "X-Forwarded-Host": "evil.example"})
-        assert r.status_code == 503 and r.json()["code"] == "oidc_not_configured"
+        assert r.status_code == 503 and "TASKPOD_PUBLIC_URL" in r.text
 
     app = await oidc_app(sessions, cluster, git, {}, public_url="https://taskpod.example.com")
     idp = app.state.oauth = RecordingIdP()

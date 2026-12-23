@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import re
+import socket
 import subprocess
 import time
 import uuid
@@ -113,7 +114,7 @@ def test_3_isolation_plain_then_gvisor():
 
 EGRESS_PROBE = r"""
 t() { if curl -s -o /dev/null -m 10 "$@"; then echo ok; else echo blocked; fi; }
-echo "direct_github $(t --noproxy '*' https://github.com/)"
+echo "direct_github $(t --noproxy '*' --resolve "github.com:443:$GITHUB_IP" https://github.com/)"
 echo "proxy_github $(t -x "$PROXY" https://github.com/)"
 echo "proxy_anthropic $(t -x "$PROXY" https://api.anthropic.com/)"
 echo "proxy_other $(t -x "$PROXY" https://example.com/)"
@@ -123,15 +124,21 @@ echo "proxy_plain_http $(t -f -x "$PROXY" http://github.com/)"  # -f: the proxy 
 
 # 4
 def test_4_sandbox_egress_only_through_the_allowlist():
-    proxy = f"http://taskpod-egress-proxy.{NS_SYSTEM}.svc.cluster.local:3128"
+    # Like task pods, the probe has no DNS: the proxy's address comes as a hostAliases entry, and the
+    # direct connection goes to an address, so only a blocked connection counts as blocked.
+    proxy_host = f"taskpod-egress-proxy.{NS_SYSTEM}.svc.cluster.local"
+    proxy_ip = kubectl("-n", NS_SYSTEM, "get", "service", "taskpod-egress-proxy", "-o", "jsonpath={.spec.clusterIP}")
+    env = {"PROXY": f"http://{proxy_host}:3128", "GITHUB_IP": socket.gethostbyname("github.com")}
     name = "egress-probe-" + uuid.uuid4().hex[:6]
     job = {
         "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name, "namespace": NS_SANDBOX},
         "spec": {"backoffLimit": 0, "ttlSecondsAfterFinished": 60, "template": {"spec": {
             "restartPolicy": "Never", "automountServiceAccountToken": False,
+            "hostAliases": [{"ip": proxy_ip, "hostnames": [proxy_host]}],
             "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "seccompProfile": {"type": "RuntimeDefault"}},
             "containers": [{"name": "probe", "image": "taskpod-runner:dev", "imagePullPolicy": "IfNotPresent",
-                            "command": ["bash", "-c", EGRESS_PROBE], "env": [{"name": "PROXY", "value": proxy}],
+                            "command": ["bash", "-c", EGRESS_PROBE],
+                            "env": [{"name": k, "value": v} for k, v in env.items()],
                             "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}}],
         }}}}
     subprocess.run(["kubectl", "apply", "-f", "-"], input=json.dumps(job), text=True, check=True, capture_output=True)
@@ -196,7 +203,9 @@ def test_6_oidc_login_with_dex():
                    "taskpod-e2e-client-secret --dry-run=client -o yaml | kubectl apply -f -" % NS_SYSTEM,
                    shell=True, check=True, capture_output=True)
     upgrade("auth.mode=oidc", f"auth.oidc.issuer=http://{DEX_HOST}/dex", "auth.oidc.clientId=taskpod",
-            "auth.oidc.clientSecretRef=taskpod-oidc", "auth.allowedEmailDomains={example.com}")
+            "auth.oidc.clientSecretRef=taskpod-oidc", "auth.allowedEmailDomains={example.com}",
+            # Without an ingress this only sets the public URL, which the redirect URI is built from.
+            f"ingress.host=127.0.0.1:{CALLBACK_PORT}")
     dex_port = 18000 + uuid.uuid4().int % 1000
     dex_forward = subprocess.Popen(["kubectl", "-n", "dex", "port-forward", "svc/dex", f"{dex_port}:5556"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -225,7 +234,7 @@ def test_6_oidc_login_with_dex():
     finally:
         dex_forward.terminate()
         app_forward.terminate()
-        upgrade("auth.mode=local", "auth.allowedEmailDomains=null")
+        upgrade("auth.mode=local", "auth.allowedEmailDomains=null", "ingress.host=")
         kubectl("delete", "namespace", "dex", "--wait=false")
 
 

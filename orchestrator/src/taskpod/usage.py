@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskpod.db.models import Task, TaskAttempt
+from taskpod.redact import clean_text
 
 # Why an attempt started.
 TRIGGERS = {
@@ -57,7 +58,8 @@ END_REASONS = {
 }
 WINDOW = timedelta(days=30)
 HINT_SHARE = 0.10  # a limit hit in at least this share of runs gets a tuning hint
-_MAX_INT = 2**62
+_MAX_INT = 2**62  # the token columns are 64 bits wide
+_MAX_COUNT = 2**31 - 1  # the columns of sessions and turns 32
 
 
 @dataclass(frozen=True)
@@ -75,10 +77,17 @@ class Usage:
     partial: bool = False
 
 
-def _count(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        return None
-    return min(max(int(value), 0), _MAX_INT)
+def _finite(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer too large for a float
+        return False
+
+
+def _count(value: Any, limit: int = _MAX_INT) -> int | None:
+    return min(max(int(value), 0), limit) if _finite(value) else None
 
 
 def parse_usage(data: Any) -> Usage | None:
@@ -86,13 +95,12 @@ def parse_usage(data: Any) -> Usage | None:
     if not isinstance(data, dict):
         return None
     cost = data.get("cost_usd")
-    cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) \
-        and math.isfinite(cost) and cost >= 0 else None
+    cost = float(cost) if _finite(cost) and cost >= 0 else None
     models = data.get("models")
-    models = tuple(str(m)[:80] for m in models[:8] if isinstance(m, str)) if isinstance(models, list) else ()
+    models = tuple(clean_text(m)[:80] for m in models[:8] if isinstance(m, str)) if isinstance(models, list) else ()
     return Usage(
-        sessions=_count(data.get("sessions")), turns=_count(data.get("turns")),
-        peak_turns=_count(data.get("peak_turns")), input_tokens=_count(data.get("input_tokens")),
+        sessions=_count(data.get("sessions"), _MAX_COUNT), turns=_count(data.get("turns"), _MAX_COUNT),
+        peak_turns=_count(data.get("peak_turns"), _MAX_COUNT), input_tokens=_count(data.get("input_tokens")),
         output_tokens=_count(data.get("output_tokens")), cache_read_tokens=_count(data.get("cache_read_tokens")),
         cache_creation_tokens=_count(data.get("cache_creation_tokens")), cost_usd=cost, models=models,
         partial=data.get("partial") is True or cost is None,

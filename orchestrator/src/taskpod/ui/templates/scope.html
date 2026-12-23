@@ -58,9 +58,9 @@
         {% if scope.status == "queued" %}Starting a sandbox…{% else %}The agent is reading the repository and answering…{% endif %}</li>
       {% endif %}
     </ol>
-    {% if scope.status != "closed" %}
     {% if message_error %}<p class="error" role="alert" id="message-error">{{ message_error }}</p>{% endif %}
-    <form method="post" action="/scope/{{ scope.id }}/messages" class="composer" enctype="multipart/form-data">
+    {% if scope.status != "closed" %}
+    <form method="post" action="/scope/{{ scope.id }}/messages" class="composer" enctype="multipart/form-data" data-draft="/scope/{{ scope.id }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label for="scope-msg" class="sr-only">Message</label>
       <textarea id="scope-msg" name="message" rows="2" required maxlength="10000" class="prose" data-paste-shots="scope-shots"
@@ -70,7 +70,14 @@
     </form>
     <p class="composer-note muted">Each answer runs in a short-lived sandbox on your Claude seat that can read {{ scope.repo }} but not push.
       Screenshots are deleted when the task's pull request is opened.</p>
+    {% if busy and not scope.task_id %}
+    <form method="post" action="/scope/{{ scope.id }}/close" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="link" id="stop-scope">Stop the agent and close this chat</button>
+    </form>
+    {% endif %}
     {% else %}
+    {% if message_text %}<pre class="summary" id="unsent-message">{{ message_text }}</pre>{% endif %}
     <p class="composer-note muted">This chat is closed.{% if scope.task_id %} <a href="/tasks/{{ scope.task_id }}">Open the task</a>.{% endif %}</p>
     {% endif %}
   </section>
@@ -99,6 +106,7 @@
       {% if scope.task_id %}
       <a class="button" href="/tasks/{{ scope.task_id }}">Open the task</a>
       {% elif draft.task_text and not busy %}
+      {% set edited = task_form if task_form and "prompt" in task_form else none %}
       {% if task_error %}
       <div class="error" role="alert" id="task-error">
         <p>{{ task_error }}</p>
@@ -115,17 +123,17 @@
       {% endif %}
       <form method="post" action="/scope/{{ scope.id }}/task" class="inline">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        {% include "_start_after.html" %}
+        {% with form=(task_form if not edited else none) %}{% include "_start_after.html" %}{% endwith %}
         <button type="submit" id="create-task">Create task</button>
         <button type="submit" name="hold" value="1" class="secondary">Save for later</button>
       </form>
-      <details class="edit-draft">
+      <details class="edit-draft"{% if edited %} open{% endif %}>
         <summary>Edit before creating</summary>
-        <form method="post" action="/scope/{{ scope.id }}/task">
+        <form method="post" action="/scope/{{ scope.id }}/task" id="edit-draft-form" data-draft="/scope/{{ scope.id }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label>Title <input name="title" value="{{ draft.title }}" maxlength="300" required></label>
-          <label>Task text <textarea name="prompt" rows="12" required>{{ draft.task_text }}</textarea></label>
-          {% with show_overlaps=false %}{% include "_start_after.html" %}{% endwith %}
+          <label>Title <input name="title" value="{{ edited.title if edited else draft.title }}" maxlength="300" required></label>
+          <label>Task text <textarea name="prompt" rows="12" required>{{ edited.prompt if edited else draft.task_text }}</textarea></label>
+          {% with show_overlaps=false, form=edited %}{% include "_start_after.html" %}{% endwith %}
           <button type="submit">Create task from this text</button>
           <button type="submit" name="hold" value="1" class="secondary">Save for later</button>
         </form>

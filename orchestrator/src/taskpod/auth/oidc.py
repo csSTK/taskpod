@@ -1,7 +1,8 @@
 """OIDC login (BUILD_SPEC section 14): authorization code flow with PKCE.
 
 The user record is created on the first login from `sub`, `email` and `name`. The first user to
-log in becomes an admin when there is no admin yet.
+log in becomes an admin when there is no admin yet. An install that switched from local accounts has
+one, who cannot log in here: `taskpod set-admin` gives the role to an OIDC user then.
 """
 
 from __future__ import annotations
@@ -9,9 +10,12 @@ from __future__ import annotations
 import logging
 import uuid
 
-from authlib.integrations.starlette_client import OAuth, OAuthError
+import httpx
+from authlib.common.errors import AuthlibBaseError
+from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
+from joserfc.errors import JoseError
 from sqlalchemy import select
 
 from taskpod.auth import sessions
@@ -38,6 +42,11 @@ def configure(app) -> None:
         log.error("OIDC login is disabled: set TASKPOD_PUBLIC_URL (the chart sets it from ingress.host)")
 
 
+def _unreachable(exc: Exception) -> ServiceError:
+    log.warning("identity provider not reachable", extra={"error": f"{type(exc).__name__}: {exc}"[:300]})
+    return ServiceError(502, "oidc_unreachable", "The identity provider did not answer. Try again in a moment.")
+
+
 def _callback_url(request: Request) -> str:
     """Always from TASKPOD_PUBLIC_URL, never from the request: the Host and X-Forwarded-* headers
     are the client's to choose."""
@@ -53,7 +62,10 @@ async def oidc_login(request: Request):
     if request.app.state.settings.auth_mode != "oidc":
         return RedirectResponse("/login", status_code=303)
     callback = _callback_url(request)
-    return await request.app.state.oauth.authorize_redirect(request, callback)
+    try:
+        return await request.app.state.oauth.authorize_redirect(request, callback)
+    except httpx.HTTPError as exc:
+        raise _unreachable(exc) from None
 
 
 @router.get("/auth/callback", name="oidc_callback")
@@ -63,8 +75,10 @@ async def oidc_callback(request: Request):
         return RedirectResponse("/login", status_code=303)
     try:
         token = await request.app.state.oauth.authorize_access_token(request)
-    except OAuthError as exc:
-        log.warning("oidc login failed", extra={"error": exc.error})
+    except httpx.HTTPError as exc:
+        raise _unreachable(exc) from None
+    except (AuthlibBaseError, JoseError, ValueError) as exc:  # refused, or an ID token that is not valid
+        log.warning("oidc login failed", extra={"error": getattr(exc, "error", None) or type(exc).__name__})
         raise ServiceError(401, "oidc_failed", "Login failed. Try again.") from None
     claims = token.get("userinfo") or {}
     subject, email = str(claims.get("sub") or ""), str(claims.get("email") or "").lower()
@@ -93,8 +107,11 @@ async def oidc_callback(request: Request):
             # provider must never be able to take it over.
             audit(log, "login_rejected", subject=subject, reason="local_account")
             raise ServiceError(403, "local_account", "This account can only log in with a password.")
+        elif user.disabled_at is not None:
+            audit(log, "login_rejected", subject=subject, reason="disabled")
+            raise ServiceError(403, "account_disabled", "Your account is disabled. Ask a Taskpod admin.")
         else:
             user.email = email or user.email
             user.display_name = str(claims.get("name") or user.display_name)
-        sessions.login(request, user)
-    return RedirectResponse("/", status_code=303)
+        target = sessions.login(request, user)
+    return RedirectResponse(target, status_code=303)

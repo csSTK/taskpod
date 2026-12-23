@@ -13,9 +13,12 @@
   {% if not me.has_token %}
   <p class="error" id="no-token">You have no {{ "API key" if credential_kind == "api_key" else "Claude token" }} saved yet. <a href="/token">Save it</a> first: the agent runs on your Claude seat.</p>
   {% endif %}
+  {# Enter in a text field presses the form's first submit button: this one, not a shortcut below. #}
+  <button type="submit" form="scope-form" class="sr-only" tabindex="-1" aria-hidden="true" {% if not me.has_token %}disabled{% endif %}>Start chat</button>
   {% if error %}<p class="error" role="alert">{{ error }}{% if suggestion %} <button type="submit" form="scope-form" name="base_branch_fix" value="{{ suggestion }}" class="secondary" id="use-branch">Use <code>{{ suggestion }}</code></button>{% endif %}</p>{% endif %}
-  <form method="post" action="/scope" class="grid" id="scope-form" enctype="multipart/form-data">
+  <form method="post" action="/scope" class="grid" id="scope-form" enctype="multipart/form-data" data-draft="/scope">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="form_key" value="{{ form_key() }}">
     <label>Repository
       <select name="repo" required>
         {% for r in repos %}<option {% if form and form.repo == r %}selected{% endif %}>{{ r }}</option>{% endfor %}

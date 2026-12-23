@@ -1,12 +1,13 @@
 """Team dashboard (BUILD_SPEC 15, "Dashboard") and the PR state refresh it relies on."""
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 
 import test_web
 from conftest import make_settings
+from taskpod import dashboard
 from taskpod.db import repo
 from taskpod.db.models import Task, TaskAttempt, TaskStatus, User
 from taskpod.prwatch import PRWatch
@@ -19,13 +20,14 @@ web = test_web.web
 
 
 async def add_task(sessions, user_id, *, repo_name="acme/a", status=TaskStatus.DONE, pr=True, merged_after=None,
-                   pr_state=None, failure=None, cost=None, source=None, hours_to_pr=1.0, age_days=1):
-    created = repo.now() - timedelta(days=age_days)
+                   pr_state=None, failure=None, cost=None, source=None, hours_to_pr=1.0, age_days=1, now=None):
+    created = (now or repo.now()) - timedelta(days=age_days)
     tid = uuid.uuid4()
     async with sessions() as s, s.begin():
         s.add(Task(id=tid, user_id=user_id, title="t", prompt="p", repo=repo_name, work_branch=f"claude/x-{tid.hex}",
                    status=status, failure_reason=failure, created_at=created, source=source,
                    pr_url=f"https://github.com/{repo_name}/pull/{tid.int % 1000}" if pr else None, pr_state=pr_state,
+                   pr_opened_at=created + timedelta(hours=hours_to_pr) if pr else None,
                    merged_at=created + timedelta(hours=merged_after) if merged_after else None))
         await s.flush()
         s.add(TaskAttempt(task_id=tid, attempt=1, trigger="submitted", started_at=created,
@@ -96,3 +98,39 @@ async def test_dashboard_page_requires_login(web):
     r = await c.get("/api/dashboard", headers={"X-CSRF-Token": "x"})
     assert r.status_code == 401
     assert csrf  # imported for the shared fixture helpers
+
+
+async def test_weeks_cover_the_whole_period(sessions, user):
+    monday = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    for age in (0, 10, 29.5, 89.5):
+        await add_task(sessions, user.id, age_days=age, hours_to_pr=0, now=monday)
+    async with sessions() as s:
+        for days, count in ((30, 3), (90, 4), (7, 1)):
+            d = await dashboard.build(s, user, monday, days)
+            assert d["totals"]["tasks"] == sum(w["tasks"] for w in d["weeks"]) == count
+            assert d["totals"]["prs"] == sum(w["prs"] for w in d["weeks"]) == count
+            assert d["weeks"][-1]["week"] == "2026-12-07"
+
+
+async def test_only_opened_pull_requests_count_and_merged_tasks_are_done(sessions, user):
+    draft = await add_task(sessions, user.id, hours_to_pr=2)
+    failed = await add_task(sessions, user.id, status=TaskStatus.FAILED, failure="pr_failed", pr=False)
+    await add_task(sessions, user.id, status=TaskStatus.FAILED, failure="max_turns", pr_state="merged", merged_after=3,
+                   hours_to_pr=2)
+    async with sessions() as s, s.begin():
+        await s.execute(update(TaskAttempt).where(TaskAttempt.task_id == draft).values(end_reason="stopped"))
+        await s.execute(update(TaskAttempt).where(TaskAttempt.task_id == failed).values(end_reason="ok"))
+    async with sessions() as s:
+        d = await dashboard.build(s, user, repo.now(), 30)
+    t = d["totals"]
+    assert (t["prs"], sum(w["prs"] for w in d["weeks"]), t["median_hours_to_pr"]) == (2, 2, 2.0)
+    assert (t["done"], t["failed"], t["merged"]) == (2, 1, 1)
+    assert [f["code"] for f in d["failures"]] == ["pr_failed"]
+
+
+async def test_opening_the_pull_request_records_when(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await finish(worker, cluster, sessions, task_id)
+    async with sessions() as s:
+        assert (await s.get(Task, task_id)).pr_opened_at is not None

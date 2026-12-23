@@ -7,6 +7,14 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end }}
 
+{{/* Pod labels of the egress proxy and Postgres: no chart or app version, so an upgrade restarts
+  them only when they change themselves. A restart of the proxy cuts running tasks' connections. */}}
+{{- define "taskpod.stablePodLabels" -}}
+app.kubernetes.io/name: taskpod
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
 {{- define "taskpod.image" -}}
 {{- $img := index . 0 -}}{{- $what := index . 1 -}}{{- $root := index . 2 -}}
 {{- if not $img.repository }}{{ fail (printf "image.%s.repository is required" $what) }}{{ end -}}

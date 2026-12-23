@@ -7,7 +7,8 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import CheckStatus, Comparison, Feedback, PullRequestSpec, PullRequestState, PushRules, Release
+from taskpod.git.base import (CheckStatus, Comparison, Feedback, GitHostUnavailable, PullRequestSpec, PullRequestState,
+                              PushRules, Release)
 from taskpod.k8s.cluster import SecretInfo
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
@@ -152,8 +153,11 @@ class FakeGit:
     def __init__(self):
         self._counter = itertools.count(1)
         self.minted: list[str] = []
+        self.revoked: list[str] = []
+        self.updated_ats: dict[int, datetime] = {}  # number -> the PR's updated_at (default unknown)
         self.prs: dict[str, tuple[PullRequestSpec, str]] = {}
         self.fail_pr = False
+        self.down = False  # every call for a token, a pull request or a comment gets a 502
         self.deleted_branches: list[str] = []
         self.existing_branches: set[str] | None = None  # None: every branch exists
         self.merged: set[str] = set()  # PR URLs that count as merged
@@ -203,7 +207,7 @@ class FakeGit:
 
     # Issue intake: repo -> issues; (repo, number) -> label event; comments made on issues
     def add_issue(self, repo: str, number: int, *, title="Fix the footer", body="The footer is wrong.",
-                  actor: str | None = "alice-gh", event_id: int = 1, updated_at=None):
+                  actor: str | None = "alice-gh", event_id: int | None = None, updated_at=None):
         from taskpod.git.base import Issue, LabelEvent
 
         self.issues.setdefault(repo, [])
@@ -211,7 +215,7 @@ class FakeGit:
         self.issues[repo].append(Issue(repo=repo, number=number, title=title, body=body,
                                        url=f"https://github.com/{repo}/issues/{number}",
                                        updated_at=updated_at or utcnow()))
-        self.label_events[(repo, number)] = LabelEvent(id=event_id, actor=actor) if actor else None
+        self.label_events[(repo, number)] = LabelEvent(id=event_id or 1000 + number, actor=actor) if actor else None
 
     async def labeled_issues(self, repo: str, label: str):
         from taskpod.git.base import GitHostError
@@ -243,14 +247,23 @@ class FakeGit:
         self.minted.append(token)
         return token
 
+    def _check_up(self) -> None:
+        if self.down:
+            raise GitHostUnavailable("GET /repos/acme/shop/installation (HTTP 502)")
+
     async def sandbox_token(self, repo: str) -> str:
+        self._check_up()
         token = f"ghs_{next(self._counter):036d}"
         self.minted.append(token)
         return token
 
+    async def revoke_token(self, token: str) -> None:
+        self.revoked.append(token)
+
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         from taskpod.git.base import GitHostError
 
+        self._check_up()
         if self.fail_pr:
             raise GitHostError("could not open pull request (HTTP 422)")
         if pr.draft:
@@ -277,7 +290,8 @@ class FakeGit:
         return PullRequestState(number=number, state=self.pr_states.get(number, "open"), head=spec.head,
                                 url=f"https://github.com/{repo}/pull/{number}",
                                 head_sha=self.head_shas.get(number, f"{number:040d}"),
-                                mergeable_state=self.mergeable.get(number, "clean"), base=spec.base)
+                                mergeable_state=self.mergeable.get(number, "clean"), base=spec.base,
+                                updated_at=self.updated_ats.get(number))
 
     async def failed_checks(self, repo: str, sha: str):
         self.failed_check_reads.append(sha)
@@ -335,6 +349,7 @@ class FakeGit:
     async def comment_on_pull_request(self, repo: str, number: int, body: str, marker: str) -> None:
         from taskpod.git.base import GitHostError
 
+        self._check_up()
         if self.fail_comment:
             raise GitHostError("could not comment on pull request #1 (HTTP 403)")
         if not any(marker in b for n, b in self.comments if n == number):

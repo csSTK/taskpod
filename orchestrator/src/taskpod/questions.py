@@ -15,6 +15,8 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from taskpod.redact import clean_text
+
 MAX_QUESTIONS = 20
 MAX_OPTIONS = 8
 MAX_LABEL = 300
@@ -50,7 +52,7 @@ class InvalidAnswers(ValueError):
 def _text(value: object, limit: int = MAX_TEXT) -> str:
     if value is None or isinstance(value, (dict, list)):
         return ""
-    return str(value).strip()[:limit]
+    return clean_text(str(value)).strip()[:limit]
 
 
 def _options(raw: object) -> tuple[Option, ...]:
@@ -80,7 +82,7 @@ def parse_questions(raw: str | None) -> list[Question]:
         return []
     try:
         items = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # also a number with too many digits, or too deep nesting
         items = [raw]
     if not isinstance(items, list):
         items = [items]
@@ -91,7 +93,7 @@ def parse_questions(raw: str | None) -> list[Question]:
             text = _text(item.get("question") or item.get("title"))
             context = _text(item.get("context"))
             options = _options(item.get("options"))
-            qid = _ID_CHARS.sub("-", str(item.get("id") or "").lower()).strip("-")[:40]
+            qid = _ID_CHARS.sub("-", _text(item.get("id") or "").lower()).strip("-")[:40]
         else:
             text, context, options, qid = _text(item), "", (), ""
         if not text:
@@ -150,11 +152,14 @@ def answers_from_form(questions: list[Question], form) -> list[dict]:
 
 
 def _structured(raw: str) -> list[dict] | None:
+    """The answers as encode_answers stores them, or None: then they are plain text."""
     try:
         items = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
-    if isinstance(items, list) and items and all(isinstance(i, dict) and "id" in i for i in items):
+    if isinstance(items, list) and items and all(
+            isinstance(i, dict) and isinstance(i.get("id"), str)
+            and all(isinstance(i.get(k), (str, type(None))) for k in ("choice", "note")) for i in items):
         return items
     return None
 

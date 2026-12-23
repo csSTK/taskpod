@@ -29,6 +29,7 @@ class TaskStatus:
     ACTIVE = (STARTING, RUNNING, PUSHING)
     WITH_POD = (STARTING, RUNNING)
     TERMINAL = (DONE, FAILED, CANCELLED)
+    ALL = (WAITING, QUEUED, STARTING, RUNNING, PUSHING, NEEDS_INPUT, DONE, FAILED, CANCELLED)
 
 
 class FailureReason:
@@ -106,6 +107,8 @@ class User(Base):
     # Wrong codes in a row, and until when codes are refused after too many.
     mfa_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     mfa_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set by an admin: the user cannot log in, their sessions and API tokens end, and nothing new runs.
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -170,6 +173,8 @@ class Task(Base):
     # The pull request was opened although the agent stopped at its final checks (a draft, BUILD_SPEC
     # 9). Cleared by a revision that finishes.
     gate_failed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # When Taskpod opened the pull request (the dashboard's "PRs opened" and time to PR).
+    pr_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ci_fixed_sha: Mapped[str | None] = mapped_column(Text)
     # Tasks submitted together for several repositories share this id (BUILD_SPEC 9, "Batch").
     batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
@@ -275,7 +280,7 @@ class IntakeRecord(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     source: Mapped[str] = mapped_column(Text)  # github_issue, jira_issue
-    key: Mapped[str] = mapped_column(Text, unique=True)  # owner/name#12@<label event id>
+    key: Mapped[str] = mapped_column(Text, unique=True)  # github:<event id>, jira:<issue id>@<history id>
     ref: Mapped[str] = mapped_column(Text)  # owner/name#12
     actor: Mapped[str] = mapped_column(Text)
     outcome: Mapped[str] = mapped_column(Text)
