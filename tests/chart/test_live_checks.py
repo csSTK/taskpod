@@ -1,7 +1,7 @@
 """The chart's checks against a live cluster (templates/checks.yaml).
 
 `helm template` alone skips them, because `lookup` finds nothing. Here `--dry-run=server` renders
-against a stand-in for the Kubernetes API that only knows what the checks look up.
+against a stand-in for the Kubernetes API that knows what the checks look up and the kinds of the chart.
 """
 
 import json
@@ -16,9 +16,20 @@ import pytest
 CHART = Path(__file__).resolve().parents[2] / "chart" / "taskpod"
 pytestmark = pytest.mark.skipif(not shutil.which("helm"), reason="helm is not installed")
 
-NAMESPACED = {"v1": [("secrets", "Secret")], "apps/v1": [("statefulsets", "StatefulSet")]}
-CLUSTER = {"v1": [("namespaces", "Namespace")], "storage.k8s.io/v1": [("storageclasses", "StorageClass")],
-           "networking.k8s.io/v1": [("ingressclasses", "IngressClass")]}
+NAMESPACED = {
+    "v1": [("secrets", "Secret"), ("services", "Service"), ("configmaps", "ConfigMap"),
+           ("serviceaccounts", "ServiceAccount"), ("persistentvolumeclaims", "PersistentVolumeClaim")],
+    "apps/v1": [("deployments", "Deployment"), ("statefulsets", "StatefulSet")],
+    "batch/v1": [("jobs", "Job")],
+    "networking.k8s.io/v1": [("networkpolicies", "NetworkPolicy"), ("ingresses", "Ingress")],
+    "rbac.authorization.k8s.io/v1": [("roles", "Role"), ("rolebindings", "RoleBinding")],
+}
+CLUSTER = {
+    "v1": [("namespaces", "Namespace")],
+    "storage.k8s.io/v1": [("storageclasses", "StorageClass")],
+    "networking.k8s.io/v1": [("ingressclasses", "IngressClass")],
+    "rbac.authorization.k8s.io/v1": [("clusterroles", "ClusterRole"), ("clusterrolebindings", "ClusterRoleBinding")],
+}
 STORAGE_CLASS = {"metadata": {"name": "standard",
                               "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}}}
 
@@ -83,6 +94,7 @@ def api(tmp_path):
                         for name, d in data.items()})
         return subprocess.run(
             ["helm", "template", "taskpod", str(CHART), "-n", "taskpod-system", "--dry-run=server",
+             "--disable-openapi-validation",  # the stand-in serves no schema
              "--kubeconfig", str(kubeconfig), "--set", "git.allowedRepos[0]=acme/shop",
              *(a for s in sets for a in ("--set", s))], capture_output=True, text=True, timeout=60)
 
