@@ -595,6 +595,9 @@ there.
 ```bash
 uv venv -p 3.12 .venv && uv pip install --python .venv -e "orchestrator[dev]"
 
+# To test with the exact packages of the image, install them first:
+# uv pip install --python .venv --require-hashes -r orchestrator/requirements.txt
+
 # Orchestrator: needs a throwaway Postgres
 docker run -d --rm --name taskpod-test-pg -e POSTGRES_USER=taskpod -e POSTGRES_PASSWORD=taskpod \
   -e POSTGRES_DB=taskpod -p 55432:5432 postgres:16
@@ -606,6 +609,12 @@ docker build -t taskpod-runner:dev runner
 docker build -t taskpod-runner-wavework:dev -f runner/Dockerfile.wavework runner
 (cd runner && ../.venv/bin/pytest)
 ```
+
+`orchestrator/requirements.txt` locks the Python packages of the orchestrator image, with hashes; CI
+tests with the same ones. After changing the dependencies in `orchestrator/pyproject.toml`, run the
+`uv pip compile` command at the top of that file in `orchestrator/` (add `--upgrade` to renew all
+versions). Renovate renews it every week. The build backend, hatchling, is pinned in both `pyproject.toml`
+files and locked with the rest.
 
 ### End-to-end on kind
 

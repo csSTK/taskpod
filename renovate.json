@@ -5,6 +5,14 @@
     "helpers:pinGitHubActionDigests",
     "docker:pinDigests"
   ],
+  "pip-compile": {
+    "description": "The locked Python packages of the orchestrator image, with hashes; also refreshed as a whole once a week",
+    "managerFilePatterns": ["/^orchestrator/requirements\\.txt$/"]
+  },
+  "pip_requirements": {
+    "description": "Not a second time: pip-compile above owns the only requirements.txt",
+    "enabled": false
+  },
   "packageRules": [
     {
       "description": "ubuntu/squid tags look like 6.13-25.04_beta: version, then the Ubuntu base",

@@ -109,6 +109,7 @@ Why Python and not Rust: the service is I/O glue between HTTP, Postgres and the 
 ├── LICENSE
 ├── orchestrator/
 │   ├── pyproject.toml
+│   ├── requirements.txt        # locked packages of the image, with hashes
 │   ├── Dockerfile
 │   ├── alembic/
 │   ├── src/taskpod/
