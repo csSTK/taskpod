@@ -298,6 +298,8 @@ intake:
     projects: {SHOP: acme/shop}
 ```
 
+The task gets the last 30 comments, whoever wrote them.
+
 Users link their Jira account on **My token** (paste their Jira profile URL). The task carries the
 issue key as its ticket key, and the PR links the Jira issue.
 

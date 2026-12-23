@@ -205,7 +205,7 @@ class FakeGit:
 
     # Issue intake: repo -> issues; (repo, number) -> label event; comments made on issues
     def add_issue(self, repo: str, number: int, *, title="Fix the footer", body="The footer is wrong.",
-                  actor: str | None = "alice-gh", event_id: int = 1, updated_at=None):
+                  actor: str | None = "alice-gh", event_id: int | None = None, updated_at=None):
         from taskpod.git.base import Issue, LabelEvent
 
         self.issues.setdefault(repo, [])
@@ -213,7 +213,7 @@ class FakeGit:
         self.issues[repo].append(Issue(repo=repo, number=number, title=title, body=body,
                                        url=f"https://github.com/{repo}/issues/{number}",
                                        updated_at=updated_at or utcnow()))
-        self.label_events[(repo, number)] = LabelEvent(id=event_id, actor=actor) if actor else None
+        self.label_events[(repo, number)] = LabelEvent(id=event_id or 1000 + number, actor=actor) if actor else None
 
     async def labeled_issues(self, repo: str, label: str):
         from taskpod.git.base import GitHostError

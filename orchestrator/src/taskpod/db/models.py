@@ -275,7 +275,7 @@ class IntakeRecord(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     source: Mapped[str] = mapped_column(Text)  # github_issue, jira_issue
-    key: Mapped[str] = mapped_column(Text, unique=True)  # owner/name#12@<label event id>
+    key: Mapped[str] = mapped_column(Text, unique=True)  # github:<event id>, jira:<issue id>@<history id>
     ref: Mapped[str] = mapped_column(Text)  # owner/name#12
     actor: Mapped[str] = mapped_column(Text)
     outcome: Mapped[str] = mapped_column(Text)
