@@ -17,6 +17,8 @@ case "${FAKE_CLAUDE_MODE:-edit}" in
   edit)      echo "hello" >> README.md; cat /fixtures/ok.jsonl ;;
   commit)    echo "hello" >> README.md; git add -A; git commit -qm "agent commit"; cat /fixtures/ok.jsonl ;;
   noop)      cat /fixtures/ok.jsonl ;;
+  # New files beside and among those a setup script left.
+  newfiles)  echo "x = 1" > config/settings.py; echo more > node_modules/more.js; cat /fixtures/ok.jsonl ;;
   # Leaves Git repositories in the tree: made here (without and with commits, one inside the other,
   # one with a space), and a clone of something else.
   nested|nested_max_turns)

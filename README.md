@@ -164,9 +164,17 @@ Teams can also build their own image. The contract is that the image provides `g
 A repository can prepare the sandbox itself with `.taskpod/setup.sh`: Taskpod runs it with `bash`
 after the clone and before the agent, for example `pnpm install --frozen-lockfile` or
 `uv sync`. It may take up to 15 minutes (`sandbox.setupTimeoutSeconds`). If it fails, the task
-still runs and the agent is told what failed. Files it creates that Git does not ignore are kept
-out of the commit. Downloads go through the egress proxy, so the registries must be in
+still runs and the agent is told what failed. It may leave a server running in the background. Files
+it creates that Git does not ignore are kept out of the commit; new files the agent adds beside
+them are committed, except in directories of dependencies, caches or build output
+(`node_modules`, `.venv`, `target` and the like) and in ones with more than 500 files. Downloads go through the egress proxy, so the registries must be in
 `egress.extraHosts`.
+
+### Git LFS and submodules
+
+Neither is supported in the sandbox. Files tracked by Git LFS are small pointer files there, and
+submodule directories are empty. A task on such a repository still runs: its log starts with a
+warning, and the agent is told not to change LFS files and to name what it could not build or test.
 
 ### Important values
 

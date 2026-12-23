@@ -119,6 +119,10 @@ TASKPOD_QUESTIONS $q" ;;
       push)    echo "discount" >> README.md && git add -A && git commit -qm "Add discount (e2e-x1.1)" \
                  && git push -q origin HEAD:main && echo closed > /tmp/fake-epic-status
                result "Epic e2e-x1 is done and pushed to main." ;;
+      # Commits in the epic's worktree and closes the epic, but never pushes.
+      unpushed) git worktree add -q -b epic/e2e-x1 ../repo-e2e-x1 && cd ../repo-e2e-x1 && echo one > one.txt \
+                 && git add -A && git commit -qm "One (e2e-x1.1)" && echo closed > /tmp/fake-epic-status
+               result "Epic e2e-x1 is done." ;;
       nothing) echo closed > /tmp/fake-epic-status; result "Nothing to change; epic closed." ;;
       stopped) result "Stopped: child e2e-x1.1 is blocked." ;;
       needs)   result "Stopped: two ways are possible. $(printf 'x%.0s' {1..5000})"$'\n`TASKPOD_NEEDS decision: Keep the old API or drop it?`' ;;

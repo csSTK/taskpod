@@ -101,10 +101,11 @@ def pod_state_from(obj, container: str) -> PodState:
 def parse_log(raw: str) -> list[LogLine]:
     """Parse `kubectl logs --timestamps` style output: `<RFC3339Nano> <text>` per line.
 
-    Only a line feed ends a line, as for Kubernetes: a carriage return or another separator inside
-    the text must not start a line with a time of the sandbox's choice."""
+    Only a line feed ends a line, as for Kubernetes: a carriage return, U+2028 or another separator
+    inside the text must not start a line with a time of the sandbox's choice."""
     lines = []
     for row in raw.split("\n"):
+        row = row.removesuffix("\r")
         stamp, _, text = row.partition(" ")
         try:
             at = _parse_rfc3339(stamp)

@@ -16,6 +16,7 @@ case "${!var:-edit}" in
              result "Committed ${word}." ;;
   push)      echo "from ${word}" > "${word}.txt"; git add -A; git commit -qm "${word}"
              git push -q origin "HEAD:${TASKPOD_BASE_BRANCH}"; result "Pushed ${word}." ;;
+  rewrite)   echo "from ${word}" > "${word}.txt"; git add -A; git commit -q --amend -m "${word}"; result "Rewrote." ;;
   worktree)  git worktree add -q -b "feature/${word}" "../wt-${word}" && echo wip > "../wt-${word}/wip.txt"
              cat /fixtures/max_turns.jsonl; exit 1 ;;
   output)    result $'Planned.\nTASKPOD_OUTPUT epic-42' ;;

@@ -31,7 +31,13 @@ echo "$TOKEN" | taskpod login --url https://taskpod.example.com --token-stdin
 
 `ID` is a task id or its first characters (the 8 the page shows). `submit --wait` and `wait` exit
 with 0 when the task is done, 1 when it failed or was cancelled, and 3 when it waits for your
-answers.
+answers. While Taskpod cannot be reached (a restart, an upgrade), they and `logs -f` keep trying for 10
+minutes, then exit with 4: the task may still be running. Any other error exits with 1, a wrong
+option or a missing file with 2.
+
+Control characters in logs and summaries are printed as `?`, so that a task cannot send escape
+sequences to your terminal; `--json` keeps them, escaped. Log in with an `https://` address: over
+`http://` the token is sent unencrypted, and `login` warns about it.
 
 ```bash
 git diff main | taskpod submit acme/shop -t "Review and finish this change" --wait

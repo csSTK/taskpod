@@ -299,6 +299,13 @@ def test_parse_log_keeps_order_and_text():
     assert lines[0].at.microsecond == 532123
 
 
+def test_parse_log_splits_at_newlines_only():
+    raw = ("2026-11-14T16:09:39Z TASKPOD_QUESTIONS [\"one\u2028two\x85three\x0cfour\"]\n"
+           "2026-11-14T16:09:40Z progress 10%\r2020-01-01T00:00:00Z forged\r\n")
+    assert [line.text for line in parse_log(raw)] == [
+        'TASKPOD_QUESTIONS ["one\u2028two\x85three\x0cfour"]', "progress 10%\r2020-01-01T00:00:00Z forged"]
+
+
 def test_parse_termination_message():
     assert parse_termination_message('{"result":"ok","commit":"a","summary":"s"}').commit == "a"
     assert parse_termination_message("") is None
