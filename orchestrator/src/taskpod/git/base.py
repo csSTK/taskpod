@@ -16,6 +16,15 @@ class GitHostUnavailable(GitHostError):
     """The Git host did not answer, failed (5xx) or limited the rate: the same call may work later."""
 
 
+class GitHostRateLimited(GitHostUnavailable):
+    """The Git host refused the call because of its rate limit; `retry_after` seconds from now it
+    may answer again. Polling stops until then, so it does not starve the calls tasks need."""
+
+    def __init__(self, message: str, retry_after: float = 60):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class MergeRefused(GitHostError):
     """GitHub refused to merge: not mergeable (405) or the head moved (409)."""
 
@@ -51,6 +60,8 @@ class PullRequestState:
     base: str = ""  # base branch name; "" when unknown
     merged_at: datetime | None = None  # when GitHub merged it
     draft: bool = False
+    # When anything on the PR last changed (reviews, comments, pushes; not checks). None: unknown.
+    updated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +86,8 @@ class CheckStatus:
     """Check runs and commit statuses of one commit, by name."""
     pending: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
+    # Cancelled or stale, and no other run of that check on the commit ended otherwise.
+    cancelled: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,7 +95,7 @@ class CheckFailure:
     """A failed check run or commit status of a commit, with what it reported (BUILD_SPEC 9,
     "Fixing failing checks")."""
     name: str
-    conclusion: str  # failure, timed_out, cancelled, action_required, error (status) ...
+    conclusion: str  # failure, timed_out, action_required, error (status) ...
     url: str = ""
     output: str = ""  # the check run's title, summary and text, or the status's description
     annotations: tuple[str, ...] = ()  # "path:line: level: message"
@@ -96,7 +109,8 @@ class Comparison:
     ahead_by: int
     behind_by: int
     head_sha: str
-    commits: tuple[tuple[str, str], ...] = ()  # (sha, first line of the message), oldest first
+    # (sha, first line of the message), oldest first; with more than 100 only the newest ones
+    commits: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -178,6 +192,11 @@ class GitHost(Protocol):
         """Short-lived token for one repository that can only read it (scoping chats)."""
         ...
 
+    async def revoke_token(self, token: str) -> None:
+        """End a token from `sandbox_token` or `read_token` before it expires. One that is no
+        longer valid is fine."""
+        ...
+
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         """Open the PR, or return the existing one for the same head. Returns its URL."""
         ...
@@ -191,8 +210,8 @@ class GitHost(Protocol):
         ...
 
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
-        """Review summaries, review comments and conversation comments written after `since`,
-        oldest first, without Taskpod's own comments."""
+        """Review summaries, review comments and conversation comments submitted after `since` by
+        people with write access, oldest first, without Taskpod's own comments."""
         ...
 
     async def comment_on_pull_request(self, repo: str, number: int, body: str, marker: str) -> None:
@@ -236,7 +255,7 @@ class GitHost(Protocol):
         ...
 
     async def failed_checks(self, repo: str, sha: str) -> list[CheckFailure]:
-        """The failed check runs (latest per name) and commit statuses of a commit, with their
+        """The failed check runs (not the cancelled ones) and commit statuses of a commit, with their
         output, annotations and, for GitHub Actions jobs when the App may read Actions, log tails."""
         ...
 
@@ -245,7 +264,8 @@ class GitHost(Protocol):
         ...
 
     async def installed_repos(self) -> list[str]:
-        """owner/name of every repository the App is installed on (bounded)."""
+        """owner/name of every repository the App is installed on (bounded), without those of
+        suspended installations."""
         ...
 
     async def app_info(self) -> AppInfo:

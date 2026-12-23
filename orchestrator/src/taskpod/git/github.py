@@ -7,6 +7,8 @@ reaches a sandbox.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import time
 from datetime import datetime
@@ -16,12 +18,24 @@ import httpx
 import jwt
 
 from taskpod.git.base import (INTAKE_MARKER, REVISION_MARKER, AppInfo, CheckFailure, CheckStatus, Comparison,
-                              Feedback, GitHostError, GitHostUnavailable, Issue, LabelEvent, MergeRefused,
-                              PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
+                              Feedback, GitHostError, GitHostRateLimited, GitHostUnavailable, Issue, LabelEvent,
+                              MergeRefused, PullRequestSpec, PullRequestState, PushRules, Release, valid_ref_name)
+
+log = logging.getLogger("taskpod.github")
 
 # Only feedback from people with write access to the repository reaches the agent: on a public
 # repository anyone can comment, and the run uses the submitter's Claude seat and push token.
+# GitHub is asked for each author's permission (`maintain` reads as `write`, `triage` as `read`).
+WRITE_PERMISSIONS = ("admin", "write")
+# Used only when GitHub does not tell the permission. A member or collaborator may have less than
+# write access, so this is the weaker check.
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
+PERMISSION_SECONDS = 600  # how long an author's permission is reused
+MAX_PERMISSION_LOOKUPS = 50  # per read; past that, authors GitHub does not call members are left out
+# GitHub's tokens last an hour. The orchestrator reuses its own for this long; tokens for sandboxes
+# are never shared or reused.
+TOKEN_SECONDS = 45 * 60
+INSTALLATION_SECONDS = 300  # how long an installation's id and permissions are reused
 MAX_PAGES = 10
 # Check runs and commit statuses are read up to this many pages of 100; past that the rest count
 # as pending, so a merge never goes ahead on checks Taskpod did not see.
@@ -33,9 +47,14 @@ RULES_PROBE_WORK_BRANCH = "claude/taskpod-ruleset-check"
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Check run conclusions that count as passed; anything else that is completed failed.
 PASSED_CONCLUSIONS = ("success", "neutral", "skipped")
+# Not a verdict on the code: a newer run or a person stopped it, or GitHub gave up on it.
+CANCELLED_CONCLUSIONS = ("cancelled", "stale")
 CHECK_OUTPUT_CHARS = 6_000
 LOG_TAIL_LINES = 150
 LOG_TAIL_BYTES = 200_000
+# The code under test decides how long a job log is: stop reading one past these.
+LOG_MAX_BYTES = 100_000_000
+LOG_SECONDS = 60
 _LOG_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z ")
 # A push that changes .github/workflows needs this App permission on top of Contents.
 # Tokens that write commits ask for it whenever the installation has it (WORKFLOWS_IF_GRANTED).
@@ -69,6 +88,20 @@ def _rate_limited(resp: httpx.Response) -> bool:
         or "rate limit" in _message(resp).lower())
 
 
+def _retry_after(resp: httpx.Response) -> float:
+    """Seconds until a rate limit ends, as GitHub reports it: 1 minute to 1 hour, 1 minute if unknown."""
+    headers = resp.headers
+    seconds = 60.0
+    try:
+        if "retry-after" in headers:
+            seconds = float(headers["retry-after"])
+        elif headers.get("x-ratelimit-remaining") == "0" and "x-ratelimit-reset" in headers:
+            seconds = float(headers["x-ratelimit-reset"]) - time.time()
+    except ValueError:
+        pass
+    return min(3600.0, max(60.0, seconds))
+
+
 class GitHubApp:
     def __init__(self, app_id: str, private_key: str, host: str = "github.com",
                  client: httpx.AsyncClient | None = None):
@@ -79,60 +112,98 @@ class GitHubApp:
             timeout=30,
             headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
         )
+        # Caches, to stay within GitHub's rate limits; each entry starts with its end (monotonic).
+        self._installations: dict[str, tuple[float, int, dict]] = {}  # repo -> id, permissions
+        self._tokens: dict[tuple, tuple[float, str]] = {}  # (installation, repo, permissions) -> token
+        self._permissions: dict[tuple[str, str], tuple[float, bool | None]] = {}  # (repo, login) -> can write
+        self._issue_lists: dict[tuple[str, str], tuple[str, list[Issue]]] = {}  # (repo, label) -> ETag, issues
 
     def _app_jwt(self) -> str:
         issued = int(time.time()) - 60
         payload = {"iat": issued, "exp": issued + 540, "iss": self._app_id}
         return jwt.encode(payload, self._private_key, algorithm="RS256")
 
-    async def _request(self, method: str, url: str, token: str, **kwargs) -> httpx.Response:
+    async def _request(self, method: str, url: str, token: str, headers: dict | None = None,
+                       **kwargs) -> httpx.Response:
         try:
             resp = await self._client.request(
-                method, url, headers={"Authorization": f"Bearer {token}"}, **kwargs
+                method, url, headers={**(headers or {}), "Authorization": f"Bearer {token}"}, **kwargs
             )
         except httpx.HTTPError as exc:
             raise GitHostUnavailable(f"{method} {url}: {type(exc).__name__}") from exc
         if resp.status_code >= 500 or _rate_limited(resp):
-            raise GitHostUnavailable(f"{method} {url} (HTTP {resp.status_code}) {_message(resp)}".strip())
+            problem = f"{method} {url} (HTTP {resp.status_code}) {_message(resp)}".strip()
+            if resp.status_code < 500:
+                raise GitHostRateLimited(problem, _retry_after(resp))
+            raise GitHostUnavailable(problem)
+        if resp.status_code == 401:  # e.g. the App was removed: ask for a new token next time
+            self._tokens = {k: v for k, v in self._tokens.items() if v[1] != token}
         return resp
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def _installation(self, repo: str) -> tuple[int, dict]:
+        """The id and permissions of the App's installation on `repo` (cached)."""
+        found = self._installations.get(repo.lower())
+        if found is None or found[0] <= time.monotonic():
+            resp = await self._request("GET", f"/repos/{repo}/installation", self._app_jwt())
+            if resp.status_code == 404:
+                raise GitHostError(f"GitHub App is not installed on {repo}")
+            if resp.status_code != 200:
+                # 401 here usually means the App JWT was rejected, e.g. a clock off by minutes.
+                raise GitHostError(
+                    f"GitHub rejected the App for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
+            found = (time.monotonic() + INSTALLATION_SECONDS, resp.json()["id"], resp.json().get("permissions") or {})
+            self._installations[repo.lower()] = found
+        return found[1], found[2]
+
     async def _installation_token(self, repo: str, permissions: dict[str, str],
-                                  if_granted: dict[str, str] | None = None) -> str:
+                                  if_granted: dict[str, str] | None = None, *, reuse: bool = True) -> str:
         """A token for one repository with `permissions`, plus those of `if_granted` the
-        installation has (GitHub refuses a token that asks for a permission it lacks)."""
+        installation has (GitHub refuses a token that asks for a permission it lacks). `reuse`:
+        an earlier token of this kind will do; never for a token that leaves the orchestrator."""
         _check_repo(repo)
-        app_jwt = self._app_jwt()
-        resp = await self._request("GET", f"/repos/{repo}/installation", app_jwt)
-        if resp.status_code == 404:
-            raise GitHostError(f"GitHub App is not installed on {repo}")
-        if resp.status_code != 200:
-            # 401 here usually means the App JWT was rejected, e.g. a clock off by minutes.
-            raise GitHostError(f"GitHub rejected the App for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
-        installation_id = resp.json()["id"]
-        granted = resp.json().get("permissions") or {}
-        permissions = dict(permissions)
-        for name, level in (if_granted or {}).items():
-            if granted.get(name) == level or (level == "read" and granted.get(name) == "write"):
-                permissions[name] = level
-        resp = await self._request(
-            "POST",
-            f"/app/installations/{installation_id}/access_tokens",
-            app_jwt,
-            json={"repositories": [repo.split("/", 1)[1]], "permissions": permissions},
-        )
-        if resp.status_code != 201:
-            raise GitHostError(
-                f"could not mint installation token for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
-        return resp.json()["token"]
+        while True:
+            cached = repo.lower() in self._installations
+            installation_id, granted = await self._installation(repo)
+            wanted = dict(permissions)
+            for name, level in (if_granted or {}).items():
+                if granted.get(name) == level or (level == "read" and granted.get(name) == "write"):
+                    wanted[name] = level
+            key = (installation_id, repo.lower(), frozenset(wanted.items()))
+            at = time.monotonic()
+            if reuse and key in self._tokens and self._tokens[key][0] > at:
+                return self._tokens[key][1]
+            resp = await self._request(
+                "POST",
+                f"/app/installations/{installation_id}/access_tokens",
+                self._app_jwt(),
+                json={"repositories": [repo.split("/", 1)[1]], "permissions": wanted},
+            )
+            if resp.status_code == 201:
+                token = resp.json()["token"]
+                if reuse:
+                    self._tokens = {k: v for k, v in self._tokens.items() if v[0] > at}
+                    self._tokens[key] = (at + TOKEN_SECONDS, token)
+                return token
+            self._installations.pop(repo.lower(), None)
+            if not cached:
+                raise GitHostError(
+                    f"could not mint installation token for {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
+            # The App may have been installed again or lost a permission since: once more, uncached.
 
     async def sandbox_token(self, repo: str) -> str:
-        return await self._installation_token(repo, {"contents": "write"}, WORKFLOWS_IF_GRANTED)
+        return await self._installation_token(repo, {"contents": "write"}, WORKFLOWS_IF_GRANTED, reuse=False)
 
     async def read_token(self, repo: str) -> str:
-        return await self._installation_token(repo, {"contents": "read"})
+        return await self._installation_token(repo, {"contents": "read"}, reuse=False)
+
+    async def revoke_token(self, token: str) -> None:
+        resp = await self._request("DELETE", "/installation/token", token)
+        if resp.status_code not in (204, 401):  # 401: expired already
+            raise GitHostError(f"could not revoke an installation token (HTTP {resp.status_code}) "
+                               f"{_message(resp)}".strip())
 
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         token = await self._installation_token(
@@ -195,40 +266,68 @@ class GitHubApp:
         mergeable_state = str(data.get("mergeable_state") or "unknown")
         if data.get("mergeable") is None and mergeable_state not in ("draft",):
             mergeable_state = "unknown"  # GitHub computes it in the background after a push
-        merged_at = None
-        if data.get("merged_at"):
-            try:
-                merged_at = datetime.fromisoformat(str(data["merged_at"]).replace("Z", "+00:00"))
-            except ValueError:
-                pass
         return PullRequestState(number=number, state=state, head=head.get("ref", "") if same_repo else "",
                                 url=data.get("html_url", ""), head_sha=str(head.get("sha") or ""),
                                 mergeable_state=mergeable_state,
-                                base=str((data.get("base") or {}).get("ref") or ""), merged_at=merged_at,
-                                draft=bool(data.get("draft")))
+                                base=str((data.get("base") or {}).get("ref") or ""),
+                                merged_at=_time(data.get("merged_at")), draft=bool(data.get("draft")),
+                                updated_at=_time(data.get("updated_at")))
 
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
         token = await self._installation_token(repo, {"pull_requests": "read"})
-        found: list[Feedback | None] = []
-        for r in await self._list(f"/repos/{repo}/pulls/{number}/reviews", token):
+        found: list[tuple[Feedback, str] | None] = []
+        reviews = await self._list(f"/repos/{repo}/pulls/{number}/reviews", token)
+        for r in reviews:
             state = str(r.get("state", "")).lower()
             body = (r.get("body") or "").strip()
             # Pending reviews are not submitted; dismissed ones were set aside by the reviewers.
             if state in ("pending", "dismissed") or (not body and state != "changes_requested"):
                 continue
             found.append(_feedback(r, "review", r.get("submitted_at"), body, state=state))
+        by_id = {r["id"]: r for r in reviews if r.get("id")}
         for c in await self._list(f"/repos/{repo}/pulls/{number}/comments", token):
+            # A comment's created_at is when its draft was written; people see it once its review is
+            # submitted, so that is its time.
+            review = by_id.get(c.get("pull_request_review_id")) or {}
+            if str(review.get("state", "")).lower() == "pending":
+                continue
             # `position` is null once the commented line is no longer in the diff.
             outdated = c.get("position") is None and c.get("subject_type") != "file"
-            found.append(_feedback(c, "review_comment", c.get("created_at"), (c.get("body") or "").strip(),
+            found.append(_feedback(c, "review_comment", review.get("submitted_at") or c.get("created_at"),
+                                   (c.get("body") or "").strip(),
                                    path=c.get("path"), line=c.get("line") or c.get("original_line"),
                                    outdated=outdated))
         for c in await self._list(f"/repos/{repo}/issues/{number}/comments", token):
             found.append(_feedback(c, "comment", c.get("created_at"), (c.get("body") or "").strip()))
-        kept = [f for f in found if f is not None and (f.body or f.kind == "review")]
-        if since is not None:
-            kept = [f for f in kept if f.at > since]
-        return sorted(kept, key=lambda f: f.at)
+        kept = [f for f in found if f is not None and (f[0].body or f[0].kind == "review")
+                and (since is None or f[0].at > since)]
+        return await self._by_writers(repo, kept)
+
+    async def _can_write(self, repo: str, login: str) -> bool | None:
+        """Whether `login` may push to `repo` (cached). None when GitHub does not say, e.g. because
+        the installation may not read permissions."""
+        key = (repo.lower(), login.lower())
+        found = self._permissions.get(key)
+        if found is None or found[0] <= time.monotonic():
+            token = await self._installation_token(repo, {"metadata": "read"})
+            resp = await self._request("GET", f"/repos/{repo}/collaborators/{quote(login, safe='')}/permission", token)
+            can = resp.json().get("permission") in WRITE_PERMISSIONS if resp.status_code == 200 else None
+            now = time.monotonic()
+            self._permissions = {k: v for k, v in self._permissions.items() if v[0] > now}
+            found = self._permissions[key] = (now + PERMISSION_SECONDS, can)
+        return found[1]
+
+    async def _by_writers(self, repo: str, items: list[tuple[Feedback, str]]) -> list[Feedback]:
+        """The (feedback, author association) items whose author has write access, oldest first."""
+        allowed: dict[str, bool] = {}
+        for f, association in sorted(items, key=lambda i: i[1] not in TRUSTED_ASSOCIATIONS):
+            if f.author in allowed:
+                continue
+            trusted = association in TRUSTED_ASSOCIATIONS
+            # Outsiders are asked about too: GitHub reports members who hide their membership so.
+            can = await self._can_write(repo, f.author) if trusted or len(allowed) < MAX_PERMISSION_LOOKUPS else False
+            allowed[f.author] = trusted if can is None else can
+        return sorted((f for f, _ in items if allowed[f.author]), key=lambda f: f.at)
 
     async def comment_on_pull_request(self, repo: str, number: int, body: str, marker: str) -> None:
         token = await self._installation_token(repo, {"pull_requests": "write"})
@@ -246,9 +345,15 @@ class GitHubApp:
     async def labeled_issues(self, repo: str, label: str) -> list[Issue]:
         token = await self._installation_token(repo, {"issues": "read"})
         found: list[Issue] = []
+        # Unchanged since the last poll: GitHub answers 304, which does not count for the rate limit.
+        known = self._issue_lists.pop((repo, label), None)
         for page in range(1, MAX_PAGES + 1):
             resp = await self._request("GET", f"/repos/{repo}/issues", token,
+                                       headers={"If-None-Match": known[0]} if known and page == 1 else None,
                                        params={"labels": label, "state": "open", "per_page": 100, "page": page})
+            if resp.status_code == 304 and known:
+                self._issue_lists[(repo, label)] = known
+                return list(known[1])
             if resp.status_code != 200:
                 raise GitHostError(f"could not list issues of {repo} (HTTP {resp.status_code}) {_message(resp)}".strip())
             batch = resp.json()
@@ -259,6 +364,8 @@ class GitHubApp:
                                    body=str(i.get("body") or ""), url=str(i.get("html_url") or ""),
                                    updated_at=datetime.fromisoformat(str(i["updated_at"]).replace("Z", "+00:00"))))
             if len(batch) < 100:
+                if page == 1 and resp.headers.get("etag"):
+                    self._issue_lists[(repo, label)] = (resp.headers["etag"], list(found))
                 break
         return found
 
@@ -274,8 +381,8 @@ class GitHubApp:
         token = await self._installation_token(repo, {"issues": "read"})
         found = [_feedback(c, "comment", c.get("created_at"), (c.get("body") or "").strip())
                  for c in await self._list(f"/repos/{repo}/issues/{number}/comments", token)]
-        return sorted((f for f in found if f is not None and f.body and INTAKE_MARKER not in f.body),
-                      key=lambda f: f.at)
+        return await self._by_writers(repo, [f for f in found if f is not None and f[0].body
+                                             and INTAKE_MARKER not in f[0].body])
 
     async def comment_on_issue(self, repo: str, number: int, body: str, marker: str) -> bool:
         token = await self._installation_token(repo, {"issues": "read"}, {"issues": "write"})
@@ -350,10 +457,13 @@ class GitHubApp:
         commit = quote(sha, safe="")
         runs, more_runs = await self._all_pages(f"/repos/{repo}/commits/{commit}/check-runs", token, "check_runs",
                                                 f"the checks of {sha[:12]}", {"filter": "latest"})
+        cancelled = [str(r.get("name") or "check") for r in _cancelled(runs)]
         for run in runs:
             name = str(run.get("name") or "check")
             if run.get("status") != "completed":
                 pending.append(name)
+            elif run.get("conclusion") in CANCELLED_CONCLUSIONS:
+                continue
             elif run.get("conclusion") not in PASSED_CONCLUSIONS:
                 failed.append(name)
         statuses, more_statuses = await self._all_pages(f"/repos/{repo}/commits/{commit}/status", token, "statuses",
@@ -366,7 +476,8 @@ class GitHubApp:
                 failed.append(name)
         if more_runs or more_statuses:
             pending.append(TOO_MANY_CHECKS)
-        return CheckStatus(pending=tuple(sorted(set(pending))), failed=tuple(sorted(set(failed))))
+        return CheckStatus(pending=tuple(sorted(set(pending))), failed=tuple(sorted(set(failed))),
+                           cancelled=tuple(sorted(set(cancelled))))
 
     async def failed_checks(self, repo: str, sha: str) -> list[CheckFailure]:
         token = await self._installation_token(repo, {"checks": "read", "statuses": "read"}, {"actions": "read"})
@@ -375,7 +486,8 @@ class GitHubApp:
                                         f"the checks of {sha[:12]}", {"filter": "latest"})
         found: list[CheckFailure] = []
         for run in runs:
-            if run.get("status") != "completed" or run.get("conclusion") in PASSED_CONCLUSIONS:
+            if run.get("status") != "completed" or \
+                    run.get("conclusion") in (*PASSED_CONCLUSIONS, *CANCELLED_CONCLUSIONS):
                 continue
             out = run.get("output") or {}
             text = "\n\n".join(str(out.get(k) or "").strip() for k in ("title", "summary", "text") if out.get(k))
@@ -410,14 +522,9 @@ class GitHubApp:
         location = resp.headers.get("location", "")
         if resp.status_code != 302 or not location.startswith("https://"):
             return ""
-        try:
-            async with httpx.AsyncClient(timeout=30) as plain:
-                log_resp = await plain.get(location)
-        except httpx.HTTPError:
-            return ""
-        if log_resp.status_code != 200:
-            return ""
-        lines = log_resp.text[-LOG_TAIL_BYTES:].splitlines()[-LOG_TAIL_LINES:]
+        async with httpx.AsyncClient(timeout=30) as plain:
+            text = await _read_tail(plain, location)
+        lines = text.splitlines()[-LOG_TAIL_LINES:]
         # Each line starts with an ISO timestamp; drop it.
         return "\n".join(_LOG_TIMESTAMP.sub("", line) for line in lines)
 
@@ -446,15 +553,23 @@ class GitHubApp:
     async def compare(self, repo: str, base: str, head: str) -> Comparison:
         path = f"/repos/{repo}/compare/{_ref(base)}...{_ref(head)}"
         token = await self._installation_token(repo, {"contents": "read"})
-        resp = await self._request(
-            "GET", path, token,
-            params={"per_page": 100})
-        if resp.status_code != 200:
-            raise GitHostError(f"could not compare {base} with {head} (HTTP {resp.status_code}) "
-                               f"{_message(resp)}".strip())
-        data = resp.json()
+
+        async def page(number: int) -> dict:
+            resp = await self._request("GET", path, token, params={"per_page": 100, "page": number})
+            if resp.status_code != 200:
+                raise GitHostError(f"could not compare {base} with {head} (HTTP {resp.status_code}) "
+                                   f"{_message(resp)}".strip())
+            return resp.json()
+
+        data = await page(1)
+        listed = data.get("commits") or []
+        # Oldest first: past 100 commits the newest are on the last pages.
+        last = -(-int(data.get("ahead_by") or 0) // 100)
+        if last > 1:
+            before = listed if last == 2 else (await page(last - 1)).get("commits") or []
+            listed = before + ((await page(last)).get("commits") or [])
         commits = tuple((str(c.get("sha") or ""), str((c.get("commit") or {}).get("message") or "").split("\n", 1)[0])
-                        for c in data.get("commits") or [])
+                        for c in listed)
         try:
             head_sha = await self._commit_sha(repo, head, token)
         except httpx.HTTPError as exc:
@@ -560,27 +675,83 @@ class GitHubApp:
     async def installed_repos(self) -> list[str]:
         app_jwt = self._app_jwt()
         found: list[str] = []
+        read, failed = 0, None
         for inst in await self._list("/app/installations", app_jwt):
-            resp = await self._request("POST", f"/app/installations/{inst['id']}/access_tokens", app_jwt,
+            if inst.get("suspended_at"):  # GitHub lists it but gives no token for it
+                continue
+            try:
+                found += await self._repos_of(inst["id"], app_jwt)
+                read += 1
+            except GitHostUnavailable:
+                raise  # may work in a moment; a partial list would hide repositories until then
+            except GitHostError as exc:  # one broken installation must not hide the others
+                log.warning("reading an installation's repositories failed",
+                            extra={"installation": inst["id"], "error": str(exc)})
+                failed = exc
+        if failed is not None and not read:
+            raise failed
+        return sorted(set(found))
+
+    async def _repos_of(self, installation_id: int, app_jwt: str) -> list[str]:
+        key, at = (installation_id, "", frozenset()), time.monotonic()
+        if key not in self._tokens or self._tokens[key][0] <= at:
+            resp = await self._request("POST", f"/app/installations/{installation_id}/access_tokens", app_jwt,
                                        json={"permissions": {"metadata": "read"}})
             if resp.status_code != 201:
                 raise GitHostError(f"could not mint an installation token (HTTP {resp.status_code}) "
                                    f"{_message(resp)}".strip())
-            repos, _ = await self._all_pages("/installation/repositories", resp.json()["token"], "repositories",
-                                             "the installation's repositories")
-            found += [str(r["full_name"]) for r in repos if isinstance(r, dict) and r.get("full_name")]
-        return sorted(set(found))
+            self._tokens[key] = (at + TOKEN_SECONDS, resp.json()["token"])
+        repos, _ = await self._all_pages("/installation/repositories", self._tokens[key][1], "repositories",
+                                         "the installation's repositories")
+        return [str(r["full_name"]) for r in repos if isinstance(r, dict) and r.get("full_name")]
 
 
-def _feedback(item: dict, kind: str, at: str | None, body: str, **extra) -> Feedback | None:
-    """One feedback item, or None for Taskpod's own comments and for authors without write access."""
-    if REVISION_MARKER in body or item.get("author_association") not in TRUSTED_ASSOCIATIONS:
-        return None
+def _time(value) -> datetime | None:
     try:
-        when = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
     except ValueError:
         return None
-    return Feedback(kind=kind, author=(item.get("user") or {}).get("login", "unknown"), body=body, at=when, **extra)
+
+
+def _cancelled(runs: list[dict]) -> list[dict]:
+    """The cancelled and stale check runs, except those where another run of the same check on the
+    commit ended otherwise, e.g. the run a workflow's concurrency group kept."""
+    def check(run: dict) -> tuple:
+        return (run.get("app") or {}).get("slug"), run.get("name")
+
+    done = [r for r in runs if r.get("status") == "completed"]
+    decided = {check(r) for r in done if r.get("conclusion") not in CANCELLED_CONCLUSIONS}
+    return [r for r in done if r.get("conclusion") in CANCELLED_CONCLUSIONS and check(r) not in decided]
+
+
+async def _read_tail(client: httpx.AsyncClient, url: str) -> str:
+    """The last LOG_TAIL_BYTES of a text file, holding no more than that in memory; "" when it
+    cannot be read. Reading stops at LOG_MAX_BYTES or LOG_SECONDS, with the tail up to there."""
+    tail, size = b"", 0
+    try:
+        async with asyncio.timeout(LOG_SECONDS), client.stream("GET", url) as resp:
+            if resp.status_code != 200:
+                return ""
+            async for chunk in resp.aiter_bytes():
+                size += len(chunk)
+                tail = (tail + chunk[-LOG_TAIL_BYTES:])[-LOG_TAIL_BYTES:]
+                if size >= LOG_MAX_BYTES:
+                    break
+    except httpx.HTTPError:
+        return ""
+    except TimeoutError:
+        pass
+    return tail.decode("utf-8", errors="replace")
+
+
+def _feedback(item: dict, kind: str, at: str | None, body: str, **extra) -> tuple[Feedback, str] | None:
+    """One feedback item with its author's association to the repository, or None for Taskpod's own
+    comments."""
+    when = _time(at)
+    if REVISION_MARKER in body or when is None:
+        return None
+    author = (item.get("user") or {}).get("login") or "unknown"
+    return Feedback(kind=kind, author=author, body=body, at=when, **extra), str(item.get("author_association") or "")
 
 
 def _message(resp: httpx.Response) -> str:

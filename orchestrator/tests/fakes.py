@@ -153,6 +153,8 @@ class FakeGit:
     def __init__(self):
         self._counter = itertools.count(1)
         self.minted: list[str] = []
+        self.revoked: list[str] = []
+        self.updated_ats: dict[int, datetime] = {}  # number -> the PR's updated_at (default unknown)
         self.prs: dict[str, tuple[PullRequestSpec, str]] = {}
         self.fail_pr = False
         self.down = False  # every call for a token, a pull request or a comment gets a 502
@@ -255,6 +257,9 @@ class FakeGit:
         self.minted.append(token)
         return token
 
+    async def revoke_token(self, token: str) -> None:
+        self.revoked.append(token)
+
     async def open_pull_request(self, pr: PullRequestSpec) -> str:
         from taskpod.git.base import GitHostError
 
@@ -285,7 +290,8 @@ class FakeGit:
         return PullRequestState(number=number, state=self.pr_states.get(number, "open"), head=spec.head,
                                 url=f"https://github.com/{repo}/pull/{number}",
                                 head_sha=self.head_shas.get(number, f"{number:040d}"),
-                                mergeable_state=self.mergeable.get(number, "clean"), base=spec.base)
+                                mergeable_state=self.mergeable.get(number, "clean"), base=spec.base,
+                                updated_at=self.updated_ats.get(number))
 
     async def failed_checks(self, repo: str, sha: str):
         self.failed_check_reads.append(sha)
