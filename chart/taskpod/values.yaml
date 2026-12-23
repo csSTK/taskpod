@@ -173,6 +173,8 @@ ingress:
   # With neither tls nor externalTls the install fails: the task page, sign-in and OIDC redirects
   # would use plain http://. Set allowInsecure: true only for test setups (with auth.cookieSecure: false).
   allowInsecure: false
+  # Annotations for the whole site. A rate limit for logins belongs on a second Ingress for /login and
+  # /auth only: README, "Limiting login attempts per address", has examples for ingress-nginx and Traefik.
   annotations: {}
   # Proxies whose X-Forwarded-* headers are trusted (TASKPOD_FORWARDED_ALLOW_IPS): IPs or CIDRs,
   # e.g. the ingress controller's pod CIDR. Empty: only 127.0.0.1; logs then show the ingress's IP.

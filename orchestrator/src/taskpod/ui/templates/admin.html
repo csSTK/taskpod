@@ -17,8 +17,11 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Clear</button></form></div>
         {% endfor %}</td>
       {% if auth_mode == "local" %}<td>{% if u.mfa_enabled_at %}on
-        {% if u.id != user.id %}<form method="post" action="/admin/users/{{ u.id }}/mfa/reset" class="inline" data-confirm="Turn off two-factor authentication for {{ u.subject }}? They can then log in with their password alone.">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Reset</button></form>{% endif %}
+        {% if u.id != user.id %}<details><summary>Reset</summary>
+        <form method="post" action="/admin/users/{{ u.id }}/mfa/reset" data-confirm="Turn off two-factor authentication for {{ u.subject }}? They can then log in with their password alone.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          {% if user.password_hash %}<label>Your own password <input name="own_password" type="password" autocomplete="current-password" required></label>{% endif %}
+          <button type="submit" class="danger">Turn off two-factor</button></form></details>{% endif %}
         {% elif u.password_hash %}off{% endif %}</td>{% endif %}
       <td>{% if u.disabled_at %}disabled
         <form method="post" action="/admin/users/{{ u.id }}/enable" class="inline">
@@ -32,6 +35,7 @@
         <form method="post" action="/admin/users/{{ u.id }}/password" data-confirm="Set a new password for {{ u.subject }}? Their sessions end and their API tokens are deleted.">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <label>New password <input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
+          {% if user.password_hash %}<label>Your own password <input name="own_password" type="password" autocomplete="current-password" required></label>{% endif %}
           <button type="submit">Set password</button></form></details>
         {% endif %}</td></tr>
     {% endfor %}

@@ -10,7 +10,7 @@ license = "Elastic-2.0"
 taskpod = "taskpod_cli.main:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

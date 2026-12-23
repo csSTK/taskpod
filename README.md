@@ -257,7 +257,7 @@ second step for 15 minutes. The JSON login (`POST /auth/local/login`) takes the 
 API tokens are not affected. With `auth.mode: oidc`, your identity provider handles MFA.
 
 A user who lost both their phone and their recovery codes: another admin clicks **Reset** in the
-*Two-factor* column on **Admin**. A locked-out admin runs
+*Two-factor* column on **Admin** and types their own password. A locked-out admin runs
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod reset-mfa admin`.
 
 ### Users who leave, and leaked passwords
@@ -266,7 +266,10 @@ On **Admin**, *Disable* ends a user's sessions, deletes their API tokens, blocks
 keeps their queued tasks from starting; a task that runs at that moment goes on until you cancel it.
 With OIDC, do this too when you remove someone from the identity provider: Taskpod asks it only at
 login, and an API token works without one. *New password* (local accounts) sets a password and ends
-the old sessions and API tokens. The password of `admin` comes from the Secret `taskpod-generated`
+the old sessions and API tokens; the admin types their own password to confirm. Users with a local
+account change their own password under **My token** (current password, new password, and a code if
+two-factor authentication is on). That too ends their other sessions and deletes their API tokens. The
+password of `admin` comes from the Secret `taskpod-generated`
 (or your `secrets.existingSecret`): change it there and restart the orchestrator. *Clear* removes a
 GitHub or Jira account that a user linked by mistake.
 
@@ -274,6 +277,80 @@ GitHub or Jira account that a user linked by mistake.
 once, then make yourself (or someone else) admin with
 `kubectl -n taskpod-system exec deploy/taskpod -c orchestrator -- taskpod set-admin <user id>` with
 the user id (`sub`) of your provider; given an email, it prints the user ids that have it.
+
+### Limiting login attempts per address
+
+Taskpod slows down wrong passwords per user name, but sets no limit per client address: behind an
+ingress it may see one address for everybody. If Taskpod is reachable from the internet, add a limit
+at the ingress for `/login` and `/auth` (password, code and OIDC logins). `ingress.annotations` is
+the wrong place for it: those annotations cover every page, and the live pages send many requests.
+Create a second Ingress for the same host next to the chart's, in Taskpod's namespace. Both examples
+allow 30 requests per minute and address; use your own host, class and TLS Secret.
+
+With [ingress-nginx](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/annotations/#rate-limiting)
+(each controller replica counts on its own; refused requests get a 503 unless the controller's
+`limit-req-status-code` says otherwise):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rpm: "30"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1"
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [taskpod.example.com], secretName: taskpod-tls}]
+  rules:
+    - host: taskpod.example.com
+      http:
+        paths:
+          - {path: /login, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+          - {path: /auth, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+```
+
+With [Traefik](https://doc.traefik.io/traefik/middlewares/http/ratelimit/) (refused requests get a
+429), a Middleware and an Ingress that names it as `<namespace>-<name>@kubernetescrd`:
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+spec:
+  rateLimit:
+    average: 30
+    period: 1m
+    burst: 30
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskpod-login
+  namespace: taskpod-system
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: taskpod-system-taskpod-login@kubernetescrd
+spec:
+  ingressClassName: traefik
+  tls: [{hosts: [taskpod.example.com], secretName: taskpod-tls}]
+  rules:
+    - host: taskpod.example.com
+      http:
+        paths:
+          - {path: /login, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+          - {path: /auth, pathType: Prefix, backend: {service: {name: taskpod, port: {name: http}}}}
+```
+
+If the chart's Ingress has other annotations that your controller needs (for example Traefik's
+`router.entrypoints` or `router.tls`), repeat them here. Check first that the controller sees the
+real client addresses (its access log shows them). Behind a load balancer or a NodePort that hides
+them, all users share one limit: set `externalTrafficPolicy: Local` on the controller's Service or
+use the PROXY protocol, or, when a proxy in front sets `X-Forwarded-For`, let the controller read the
+address from there (ingress-nginx: `use-forwarded-headers`; Traefik: `sourceCriterion.ipStrategy.depth`
+in the Middleware).
 
 ### Command line
 
@@ -486,7 +563,7 @@ there.
   (`Authorization: Bearer tp_...`).
 - **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
   submissions, tokens saved or deleted, cancels, user creation, failed logins, disabled users, password
-  resets and two-factor changes (turned on or off, recovery codes used or renewed, lockouts).
+  changes and resets, and two-factor changes (turned on or off, recovery codes used or renewed, lockouts).
 - **Cleanup:** the reconcile loop removes Jobs and per-task Secrets that no running task owns. It
   cancels tasks that have waited longer than `sandbox.needsInputDays` for answers. It deletes the work
   branches of cancelled, dismissed or failed tasks without a PR after `sandbox.branchRetentionDays`,
@@ -518,6 +595,9 @@ there.
 ```bash
 uv venv -p 3.12 .venv && uv pip install --python .venv -e "orchestrator[dev]"
 
+# To test with the exact packages of the image, install them first:
+# uv pip install --python .venv --require-hashes -r orchestrator/requirements.txt
+
 # Orchestrator: needs a throwaway Postgres
 docker run -d --rm --name taskpod-test-pg -e POSTGRES_USER=taskpod -e POSTGRES_PASSWORD=taskpod \
   -e POSTGRES_DB=taskpod -p 55432:5432 postgres:16
@@ -529,6 +609,12 @@ docker build -t taskpod-runner:dev runner
 docker build -t taskpod-runner-wavework:dev -f runner/Dockerfile.wavework runner
 (cd runner && ../.venv/bin/pytest)
 ```
+
+`orchestrator/requirements.txt` locks the Python packages of the orchestrator image, with hashes; CI
+tests with the same ones. After changing the dependencies in `orchestrator/pyproject.toml`, run the
+`uv pip compile` command at the top of that file in `orchestrator/` (add `--upgrade` to renew all
+versions). Renovate renews it every week. The build backend, hatchling, is pinned in both `pyproject.toml`
+files and locked with the rest.
 
 ### End-to-end on kind
 
