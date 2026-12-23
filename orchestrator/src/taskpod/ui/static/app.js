@@ -1,3 +1,89 @@
+// What was typed into a long form is kept for this browser tab while it is sent (data-draft: the page
+// that shows the form). Normally the answer drops it. When the session had ended, the login page
+// comes instead: after the login the form opens again, filled in. After an error page it is filled in
+// again when the person goes back to the form.
+(function () {
+  const KEY = "taskpod-draft";
+  const user = document.body.dataset.user || "";
+  const path = location.pathname;
+  const read = () => { try { return JSON.parse(sessionStorage.getItem(KEY)); } catch (e) { return null; } };
+  const write = (draft) => { try { sessionStorage.setItem(KEY, JSON.stringify(draft)); } catch (e) { /* full or blocked */ } };
+
+  function restore(draft) {
+    const form = [...document.querySelectorAll("form[data-draft]")].find((f) => f.getAttribute("action") === draft.action);
+    if (!form) return;
+    const left = draft.fields.slice();
+    for (const el of form.elements) {
+      if (!el.name || el.type === "hidden" || el.type === "file" || el.type === "submit") continue;
+      const pick = el.type === "checkbox" || el.type === "radio";
+      const i = left.findIndex(([name, value]) => name === el.name && (!pick || value === el.value));
+      if (pick) el.checked = i >= 0;
+      else if (i >= 0) el.value = left.splice(i, 1)[0][1];
+      const box = el.closest("details");
+      if (box && (pick ? el.checked : el.tagName !== "SELECT" && el.value !== "")) box.open = true;
+    }
+    const note = document.createElement("p");
+    note.className = "notice";
+    note.id = "draft-note";
+    note.setAttribute("role", "status");
+    note.textContent = "This was not sent. What you wrote is filled in again: check it and send it once more."
+      + (form.querySelector("input[type=file]") ? " Attach screenshots again." : "");
+    form.prepend(note);
+  }
+
+  const draft = read();
+  if (draft && path !== "/login" && !path.startsWith("/login/") && path !== "/notice") {
+    sessionStorage.removeItem(KEY);
+    if (document.getElementById("error-page")) write({ ...draft, unsent: "error" });
+    else if (draft.unsent && draft.user === user) {
+      if (path === draft.page) restore(draft);
+      else if (draft.unsent === "login") { write(draft); location.replace(draft.page); }
+    }
+  } else if (draft) {
+    write({ ...draft, unsent: "login" });
+  }
+
+  window.addEventListener("submit", (e) => {
+    const form = e.target;
+    if (e.defaultPrevented || !form.dataset || !form.dataset.draft) return;
+    const fields = [...new FormData(form)].filter(([name, value]) => typeof value === "string"
+      && name !== "csrf_token" && name !== "form_key");
+    write({ user, page: form.dataset.draft, action: form.getAttribute("action"), fields });
+  });
+})();
+
+// One submit per click: the buttons of a form that is being sent are off until the answer comes, or
+// for 15 seconds, in case it never does. The server also knows a form sent twice by its form_key;
+// a page opened again with Back gets a new one.
+(function () {
+  const sent = new Map();  // form -> the buttons turned off
+  function release(form) {
+    (sent.get(form) || []).forEach((b) => { b.disabled = false; });
+    sent.delete(form);
+  }
+  window.addEventListener("submit", (e) => {
+    const form = e.target;
+    if (e.defaultPrevented || form.method !== "post") return;
+    if (sent.has(form)) { e.preventDefault(); return; }
+    sent.set(form, []);
+    setTimeout(() => {  // later: a button turned off now would not be sent with the form
+      const buttons = [...form.elements].filter((b) => b.type === "submit" && !b.disabled);
+      buttons.forEach((b) => { b.disabled = true; });
+      sent.set(form, buttons);
+    }, 0);
+    setTimeout(() => release(form), 15000);
+  });
+  window.addEventListener("pagehide", () => { [...sent.keys()].forEach(release); });
+  window.addEventListener("pageshow", (e) => {
+    const nav = performance.getEntriesByType("navigation")[0];
+    if (!e.persisted && !(nav && nav.type === "back_forward")) return;
+    document.querySelectorAll("input[name=form_key]").forEach((input) => {
+      const b = crypto.getRandomValues(new Uint8Array(16));
+      input.value = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+    });
+  });
+})();
+
 // Task page: the log as CI-style steps. The page streams every event over SSE
 // (/api/tasks/{id}/events) and groups it here: "starting attempt N" opens an attempt,
 // "TASKPOD_STEP <id> <title>" lines (runner and worker, BUILD_SPEC 10.6) open a step, and every
@@ -8,6 +94,7 @@
   const taskId = root.dataset.task;
   const live = root.dataset.live === "yes";
   const planned = JSON.parse(root.dataset.steps || "[]");
+  const ended = JSON.parse(root.dataset.ended || "{}");  // attempt -> { reason, at }, as of page load
   const list = document.getElementById("step-list");
   const attemptsEl = document.getElementById("attempts");
   const attemptTitle = document.getElementById("attempt-title");
@@ -24,6 +111,11 @@
   let shown = null;  // the attempt on screen; null follows the latest
 
   function icon(kind) {
+    if (kind === "ended") {  // over, and the log does not say how
+      const svg = icon("queued");
+      svg.setAttribute("aria-label", "Ended");
+      return svg;
+    }
     const t = document.getElementById("icon-" + kind);
     return t ? t.content.firstElementChild.cloneNode(true) : document.createElement("span");
   }
@@ -76,10 +168,24 @@
   function current(attempt) { return attempt.steps[attempt.steps.length - 1]; }
 
   function newAttempt(n, at) {
+    if (attempts.length) endAttempt(attempts[attempts.length - 1]);
     const attempt = { n, steps: [], status: "running", answered: false };
     attempts.push(attempt);
     newStep(attempt, "setup", "Set up sandbox", at);
     return attempt;
+  }
+
+  // Another attempt follows this one, so it is over, whatever its log says.
+  function endAttempt(attempt) {
+    const step = current(attempt);
+    const info = ended[attempt.n] || {};
+    const status = { ok: "done", needs_input: "needs_input", stopped: "stopped", cancelled: "cancelled" }[info.reason]
+      || (info.reason ? "failed" : "ended");
+    if (attempt.status === "running") attempt.status = status;
+    if (step.status === "running") {
+      step.status = status;
+      step.end = info.at || step.lastAt || step.at;
+    }
   }
 
   function addLine(step, e, text) {
@@ -110,12 +216,14 @@
     let attempt = attempts[attempts.length - 1] || newAttempt(1, e.at);
     if (e.stage === "answers") {
       // Answers arrive after an attempt ended with questions; they belong to that attempt.
+      endAttempt(attempt);
       attempt.answered = true;
       addLine(current(attempt), e, "Your answers were sent; the task runs again.");
       return;
     }
     if (e.stage === "revision") {
       // A revision request comes after a finished attempt; the next attempt carries it out.
+      endAttempt(attempt);
       addLine(current(attempt), e, "Revision requested from the pull request's review; the task runs again.");
       return;
     }
@@ -230,7 +338,45 @@
 
   function stepKind(step) {
     return { running: "running", done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled",
-             needs_input: "needs_input" }[step.status] || "queued";
+             dismissed: "dismissed", ended: "ended", needs_input: "needs_input" }[step.status] || "queued";
+  }
+  function setIcon(el, kind) {
+    if (el.dataset.kind === kind) return;
+    el.dataset.kind = kind;
+    el.replaceChildren(icon(kind));
+  }
+
+  // The steps still to come, one row each, kept across renders.
+  const futures = new Map();
+  function futureStep(p, kind) {
+    let row = futures.get(p.id);
+    if (!row) {
+      const li = document.createElement("li");
+      li.className = "step future";
+      const head = document.createElement("div");
+      head.className = "step-head";
+      const chevron = document.createElement("span");
+      chevron.className = "chevron";
+      const ic = document.createElement("span");
+      ic.className = "step-icon";
+      const name = document.createElement("span");
+      name.className = "step-name";
+      name.textContent = p.title;
+      head.append(chevron, ic, name);
+      li.append(head);
+      row = { li, ic };
+      futures.set(p.id, row);
+    }
+    setIcon(row.ic, kind);
+    return row.li;
+  }
+
+  // Makes `items` the children of `parent` and leaves alone what is already in place: a row that is
+  // taken out and put back loses its scroll position and the keyboard focus.
+  function place(parent, items) {
+    const keep = new Set(items);
+    [...parent.children].forEach((el) => { if (!keep.has(el)) el.remove(); });
+    items.forEach((el, i) => { if (parent.children[i] !== el) parent.insertBefore(el, parent.children[i] || null); });
   }
 
   function render() {
@@ -241,39 +387,26 @@
     // Steps of the attempt, then (latest attempt, still going) the steps still to come.
     const items = attempt.steps.map((s) => s.li);
     const pending = attempt === latest && !TERMINAL.includes(taskStatus) && taskStatus !== "needs_input";
-    const ended = attempt === latest && ["failed", "stopped", "cancelled"].includes(taskStatus);
-    if (pending || ended) {
+    const over = attempt === latest && ["failed", "stopped", "cancelled", "dismissed"].includes(taskStatus);
+    if (pending || over) {
       const seen = new Set(attempt.steps.map((s) => s.id));
-      planned.filter((p) => !seen.has(p.id)).forEach((p) => {
-        const li = document.createElement("li");
-        li.className = "step future";
-        const head = document.createElement("div");
-        head.className = "step-head";
-        const chevron = document.createElement("span");
-        chevron.className = "chevron";
-        const ic = document.createElement("span");
-        ic.className = "step-icon";
-        ic.append(icon(ended ? "skipped" : "queued"));
-        const name = document.createElement("span");
-        name.className = "step-name";
-        name.textContent = p.title;
-        head.append(chevron, ic, name);
-        li.append(head);
-        items.push(li);
-      });
+      planned.filter((p) => !seen.has(p.id)).forEach((p) => items.push(futureStep(p, over ? "skipped" : "queued")));
     }
-    list.replaceChildren(...items);
+    const arrived = attempt.steps.filter((s) => s.open && s.li.parentNode !== list);  // from another attempt
+    place(list, items);
+    arrived.forEach((s) => { s.log.scrollTop = s.log.scrollHeight; });
     const now = Date.now();
     attempt.steps.forEach((s, k) => {
       const kind = stepKind(s);
-      s.ic.replaceChildren(icon(kind));
+      setIcon(s.ic, kind);
       s.li.dataset.status = kind;
       s.head.disabled = s.lines === 0;
       const end = s.end || (attempt.steps[k + 1] && attempt.steps[k + 1].at);
       s.time.textContent = end ? duration(Date.parse(end) - Date.parse(s.at))
         : s.status === "running" ? duration(now - Date.parse(s.at)) : "";
       // Open the step that is running or that stopped the run, unless you chose otherwise.
-      if (!s.toggled) setOpen(s, ["running", "failed", "needs_input"].includes(s.status));
+      const open = s.lines > 0 && ["running", "failed", "needs_input"].includes(s.status);
+      if (!s.toggled && open !== s.open) setOpen(s, open);
     });
     attemptTitle.textContent = root.dataset.pipeline + " · attempt " + attempt.n;
     expandAll.textContent = attempt.steps.some((s) => s.open) ? "Collapse all" : "Expand all";
@@ -281,27 +414,36 @@
   }
 
   function renderAttempts(active) {
-    attemptsEl.replaceChildren(...attempts.slice().reverse().map((a) => {
-      const li = document.createElement("li");
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "attempt";
-      if (a === active) b.setAttribute("aria-current", "true");
-      const kind = { running: "running", done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled",
-                     needs_input: "needs_input" }[a.status] || "running";
-      const label = document.createElement("span");
-      label.textContent = "Attempt " + a.n;
-      const note = document.createElement("span");
-      note.className = "muted";
-      note.textContent = a.paused ? "plan limit" : a.status === "needs_input" ? (a.answered ? "answered" : "questions") : (STATUS_TEXT[a.status] || "");
-      b.append(icon(kind), label, note);
-      b.addEventListener("click", () => {
-        shown = a === attempts[attempts.length - 1] ? null : a;
-        render();
-      });
-      li.append(b);
+    place(attemptsEl, attempts.slice().reverse().map((a) => {
+      if (!a.row) a.row = attemptRow(a);
+      const { li, b, ic, note } = a.row;
+      if (a === active) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
+      setIcon(ic, { running: "running", done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled",
+                    dismissed: "dismissed", ended: "ended", needs_input: "needs_input" }[a.status] || "running");
+      const text = a.paused ? "plan limit" : a.status === "needs_input" ? (a.answered ? "answered" : "questions")
+        : a.status === "ended" ? "Ended" : (STATUS_TEXT[a.status] || "");
+      if (note.textContent !== text) note.textContent = text;
       return li;
     }));
+  }
+  function attemptRow(a) {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "attempt";
+    const ic = document.createElement("span");
+    ic.className = "step-icon";
+    const label = document.createElement("span");
+    label.textContent = "Attempt " + a.n;
+    const note = document.createElement("span");
+    note.className = "muted";
+    b.append(ic, label, note);
+    b.addEventListener("click", () => {
+      shown = a === attempts[attempts.length - 1] ? null : a;
+      render();
+    });
+    li.append(b);
+    return { li, b, ic, note };
   }
 
   function filterRow(row, q) {
@@ -333,8 +475,8 @@
     badge.className = "s-text s-" + status;
     const head = document.getElementById("task-icon");
     if (head) {
-      const kind = { done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled", needs_input: "needs_input",
-                     queued: "queued", waiting: "queued" }[status] || "running";
+      const kind = { done: "done", failed: "failed", stopped: "stopped", cancelled: "cancelled", dismissed: "dismissed",
+                     needs_input: "needs_input", queued: "queued", waiting: "queued" }[status] || "running";
       const svg = icon(kind);
       svg.setAttribute("width", "26");
       svg.setAttribute("height", "26");
@@ -350,27 +492,92 @@
     requestAnimationFrame(() => { pending = false; render(); });
   }
 
-  const source = new EventSource("/api/tasks/" + taskId + "/events");
-  source.addEventListener("line", (msg) => { onLine(JSON.parse(msg.data)); schedule(); });
-  source.addEventListener("waves", (msg) => { setWaves(JSON.parse(msg.data).html); });
-  source.addEventListener("status", (msg) => {
+  // The page may be the answer to a form (a refused revision): never send that form again.
+  function reload() {
+    if (location.pathname === "/tasks/" + taskId) location.reload(); else location.replace("/tasks/" + taskId);
+  }
+
+  const streamNote = document.getElementById("stream-note");
+  let lastId = 0, wait = 1000;
+  function onStatus(msg) {
     const t = JSON.parse(msg.data);
     // Paused for the plan limit, or resumed: the header text and buttons are server-rendered.
     const badge = document.getElementById("task-status");
     if (live && badge && (t.status === "waiting") !== (badge.dataset.status === "waiting")) {
-      window.location.reload();
+      reload();
       return;
     }
     taskStatus = t.display_status || t.status;
     updateHeader(taskStatus);
     schedule();
-  });
-  source.addEventListener("end", () => {
-    source.close();
-    // Summary, PR link and questions are server-rendered: reload once the run settles.
-    if (live) window.location.reload();
-  });
+  }
+  function connect() {
+    const source = new EventSource("/api/tasks/" + taskId + "/events" + (lastId ? "?after=" + lastId : ""));
+    source.addEventListener("open", () => { wait = 1000; streamNote.hidden = true; });
+    source.addEventListener("line", (msg) => {
+      const e = JSON.parse(msg.data);
+      if (e.id <= lastId) return;
+      lastId = e.id;
+      onLine(e);
+      schedule();
+    });
+    source.addEventListener("waves", (msg) => { setWaves(JSON.parse(msg.data).html); });
+    source.addEventListener("status", onStatus);
+    source.addEventListener("end", () => {
+      source.close();
+      // Summary, PR link and questions are server-rendered: reload once the run settles.
+      if (live) reload();
+    });
+    // The browser reconnects after a broken connection, but gives up for good on any answer that is
+    // not the stream: while Taskpod restarts, or once the session has ended.
+    source.addEventListener("error", async () => {
+      streamNote.textContent = "Connection lost. Trying again…";
+      streamNote.hidden = false;
+      if (source.readyState !== EventSource.CLOSED) return;
+      let status = 0;
+      try { status = (await fetch("/api/tasks/" + taskId, { credentials: "same-origin" })).status; } catch (e) { /* down */ }
+      if (status === 401) {
+        const link = document.createElement("a");
+        link.href = "/login";
+        link.textContent = "Log in";
+        streamNote.replaceChildren("Your session ended, so this page no longer updates. ", link, " and open the task again.");
+        return;
+      }
+      if (status === 403 || status === 404) {
+        streamNote.textContent = "This page no longer updates. Reload it.";
+        return;
+      }
+      setTimeout(connect, wait);
+      wait = Math.min(wait * 2, 30000);
+    });
+  }
+  connect();
   setInterval(() => { if (!TERMINAL.includes(taskStatus) && taskStatus !== "needs_input") { render(); tickWaves(); } }, 1000);
+})();
+
+// A merge that was asked for goes on after the run ended, so nothing streams: ask how far it is.
+(function () {
+  const card = document.querySelector("[data-merge-state]");
+  const steps = document.getElementById("steps");
+  if (!card || !steps || steps.dataset.live === "yes") return;  // a live run reloads the page itself
+  const url = "/tasks/" + card.dataset.mergeTask;
+  const timer = setInterval(async () => {
+    let t;
+    try {
+      const resp = await fetch("/api" + url, { credentials: "same-origin" });
+      if (resp.status === 401) { clearInterval(timer); location.href = "/login"; return; }
+      if (!resp.ok) return;
+      t = await resp.json();
+    } catch (e) {
+      return;
+    }
+    if (t.merge_state !== card.dataset.mergeState || t.display_status !== steps.dataset.status) {
+      clearInterval(timer);
+      if (location.pathname === url) location.reload(); else location.replace(url);
+    } else if (t.merge_detail) {
+      document.getElementById("merge-detail").textContent = t.merge_detail;
+    }
+  }, 5000);
 })();
 
 // Planning questions: one question at a time, then a review step. Without JS the form shows
@@ -549,25 +756,24 @@
 
   function box(input) { return input.closest(".shots-input"); }
 
-  function load(file) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("not an image")); };
-      img.src = url;
-    });
-  }
+  // The page's CSP allows images from this server and data: URLs, not blob: URLs. So files are
+  // decoded with createImageBitmap, which loads nothing, and previewed from a data: URL.
+  const dataUrl = (file) => new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
   const blob = (canvas, type, q) => new Promise((resolve) => canvas.toBlob(resolve, type, q));
 
   async function shrink(file, maxBytes) {
     let img;
-    try { img = await load(file); } catch (e) { return file; }  // the server says what is wrong
-    const scale = Math.min(1, LONG_EDGE / Math.max(img.naturalWidth, img.naturalHeight));
+    try { img = await createImageBitmap(file); } catch (e) { return file; }  // the server says what is wrong
+    const scale = Math.min(1, LONG_EDGE / Math.max(img.width, img.height));
     if (scale === 1 && file.size <= maxBytes) return file;
     const canvas = document.createElement("canvas");
-    canvas.width = Math.round(img.naturalWidth * scale);
-    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.width = Math.round(img.width * scale);
+    canvas.height = Math.round(img.height * scale);
     canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
     const base = (file.name || "screenshot").replace(/\.[^.]*$/, "");
     let out = await blob(canvas, "image/png");
@@ -581,21 +787,24 @@
 
   async function prepare(input, files) {
     const el = box(input);
-    const maxFiles = Number(el.dataset.maxFiles), maxBytes = Number(el.dataset.maxBytes);
+    const maxFiles = Number(el.dataset.maxFiles);
     const preview = el.querySelector(".shots-preview");
     busy.add(input);
     preview.textContent = "Preparing screenshots…";
     const images = files.filter((f) => f.type.startsWith("image/")).slice(0, maxFiles);
+    // The chat's screenshots together have a limit too.
+    const maxBytes = Math.min(Number(el.dataset.maxBytes), Math.floor(Number(el.dataset.maxTotal) / (images.length || 1)));
     const ready = [];
     for (const f of images) ready.push(await shrink(f, maxBytes));
     const dt = new DataTransfer();
     ready.forEach((f) => dt.items.add(f));
     input.files = dt.files;
+    const urls = await Promise.all(ready.map(dataUrl));
     preview.textContent = "";
-    ready.forEach((f) => {
+    ready.forEach((f, i) => {
       const li = document.createElement("li");
       const img = document.createElement("img");
-      img.src = URL.createObjectURL(f);
+      img.src = urls[i];
       img.alt = "Screenshot to send: " + f.name;
       li.append(img, Math.round(f.size / 1000) + " KB");
       preview.append(li);
@@ -721,6 +930,16 @@
   });
 })();
 
+// Enter in the template's name saves the template, not the task.
+(function () {
+  const name = document.querySelector("#save-template input[name=template_name]");
+  if (name) name.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    document.getElementById("save-template-button").click();
+  });
+})();
+
 // Forms with data-confirm ask before they submit (inline handlers are blocked by the CSP).
 document.addEventListener("submit", (e) => {
   const msg = e.target.dataset && e.target.dataset.confirm;
@@ -738,7 +957,24 @@ document.addEventListener("submit", (e) => {
   });
 })();
 
-// The list of failed tasks refreshes itself; not while tasks are picked, or the picks would be lost.
-document.addEventListener("htmx:beforeRequest", (e) => {
-  if (e.target.id === "task-list" && e.target.querySelector('input[name="task_id"]:checked')) e.preventDefault();
-});
+// Pages that refresh a part of themselves (Inbox, All tasks, the scoping chat).
+(function () {
+  // Not while tasks are picked, or the picks would be lost.
+  const picked = (el) => el.id === "task-list" && el.querySelector('input[name="task_id"]:checked');
+  document.addEventListener("htmx:beforeRequest", (e) => { if (picked(e.target)) e.preventDefault(); });
+  let unsent = "";
+  document.addEventListener("htmx:beforeSwap", (e) => {
+    const el = e.detail.target;
+    if (!e.detail.shouldSwap || !el.id) return;
+    const fresh = new DOMParser().parseFromString(e.detail.serverResponse, "text/html").getElementById(el.id);
+    // Nothing new: leave the page alone, so focus, selection and a click in progress survive.
+    if (fresh && (picked(el) || fresh.innerHTML === el.innerHTML)) e.detail.shouldSwap = false;
+    const message = el.querySelector("#scope-msg");
+    unsent = message ? message.value : "";
+  });
+  // A message that could not be sent while the agent answers stays in the box.
+  document.addEventListener("htmx:afterSwap", () => {
+    const message = document.getElementById("scope-msg");
+    if (message && unsent && !message.value) message.value = unsent;
+  });
+})();

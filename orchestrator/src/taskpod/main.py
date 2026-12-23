@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from starlette.exceptions import HTTPException
@@ -202,12 +203,14 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
         if request.url.path.startswith(("/api/", "/auth/")):
             return JSONResponse({**exc.details, "code": exc.code, "message": exc.message}, status_code=exc.status)
         if exc.status == 401:
-            return RedirectResponse("/login", status_code=303)
-        return ui.render(request, "error.html", None, status=exc.status, message=exc.message)
+            return _redirect(request, "/login")
+        page = re.match(r"/(?:tasks|scope)/[0-9a-f-]{36}(?=/)", request.url.path)
+        return ui.render(request, "error.html", None, status=exc.status, message=exc.message,
+                         back_to=page.group() if page and exc.status != 404 else None)
 
     @app.exception_handler(ui.Redirect)
     async def redirect(request: Request, exc: ui.Redirect):
-        return RedirectResponse(exc.url, status_code=303)
+        return _redirect(request, exc.url)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError):
@@ -217,8 +220,6 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
 
     @app.get("/metrics")
     async def prometheus_metrics():
-        from fastapi import Response
-
         from taskpod import metrics
         body, content_type = await metrics.render(sessionmaker)
         return Response(body, media_type=content_type)
@@ -244,6 +245,14 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.include_router(ui.router)
     app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "ui" / "static")), name="static")
     return app
+
+
+def _redirect(request: Request, url: str) -> Response:
+    """To another page. A page that refreshes a part of itself (htmx) has to go there as a whole:
+    htmx would follow a 303 and put the other page, or nothing, in that part's place."""
+    if request.headers.get("hx-request") == "true":
+        return Response(status_code=204, headers={"HX-Redirect": url})
+    return RedirectResponse(url, status_code=303)
 
 
 def _egress_warning(report: dict | None) -> str | None:

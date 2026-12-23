@@ -199,7 +199,10 @@ async def test_scope_page_flow_and_task_from_draft(web, cluster, git):
         sc = await s.get(ScopeSession, uuid.UUID(sid))
     assert (task.title, task.prompt, task.repo) == (DRAFT["title"], DRAFT["task_text"], "acme/shop")
     assert sc.task_id == task.id and sc.status == "closed"
-    assert (await c.post(f"/scope/{sid}/task", data={"csrf_token": c.csrf})).status_code == 409
+    again = await c.post(f"/scope/{sid}/task", data={"csrf_token": c.csrf})  # a second click: the same task
+    assert again.status_code == 303 and again.headers["location"] == f"/tasks/{task.id}"
+    async with app.state.sessions() as s:
+        assert len((await s.execute(select(Task))).scalars().all()) == 1
 
 
 async def test_scope_api(web, cluster, git):

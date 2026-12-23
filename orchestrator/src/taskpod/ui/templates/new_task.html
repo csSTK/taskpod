@@ -12,9 +12,12 @@
   {% if not me.has_token %}
   <p class="error" id="no-token">You have no {{ "API key" if credential_kind == "api_key" else "Claude token" }} saved yet. <a href="/token">Save it</a> before you submit a task.</p>
   {% endif %}
+  {# Enter in a text field presses the form's first submit button: this one, not a shortcut below. #}
+  <button type="submit" form="task-form" class="sr-only" tabindex="-1" aria-hidden="true" {% if not me.has_token %}disabled{% endif %}>Submit task</button>
   {% if error %}<p class="error" role="alert">{{ error }}{% if suggestion %} <button type="submit" form="task-form" name="base_branch_fix" value="{{ suggestion }}" class="secondary" id="use-branch">Use <code>{{ suggestion }}</code></button>{% endif %}</p>{% endif %}
-  <form method="post" action="/tasks" class="grid" id="task-form">
+  <form method="post" action="/tasks" class="grid" id="task-form" data-draft="/tasks/new">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="form_key" value="{{ form_key() }}">
     <label class="wide">Task <textarea name="prompt" rows="8" required placeholder="Paste the ticket text or describe the change">{{ form.prompt if form else '' }}</textarea></label>
     {% if templates %}
     <label class="wide">Template
@@ -30,7 +33,7 @@
         {% for r in repos %}<option {% if form and form.repo == r %}selected{% endif %}>{{ r }}</option>{% endfor %}
       </select>
     </label>
-    <label>Base branch <input name="base_branch" value="{{ form.base_branch if form else 'main' }}" required
+    <label>Base branch <input name="base_branch" value="{{ form.base_branch or 'main' if form else 'main' }}" required
       list="task-branches" autocomplete="off" data-branches="task-branches"><datalist id="task-branches"></datalist></label>
     <label>Title <input name="title" value="{{ form.title if form else '' }}" maxlength="300" placeholder="Leave empty to use the first line of the task"></label>
     <label>Ticket key <input name="ticket_key" value="{{ form.ticket_key if form else '' }}" placeholder="SHOP-142" maxlength="100"></label>
@@ -40,16 +43,17 @@
       <summary>Also run in other repositories</summary>
       <p class="muted">Creates the same task in each repository you tick (at most 20), each with its own pull request. A repository without the base branch above uses its default branch.</p>
       <div class="check-grid">
-      {% for r in repos %}<label class="check"><input type="checkbox" name="also_repos" value="{{ r }}">{{ r }}</label>{% endfor %}
+      {% for r in repos %}<label class="check"><input type="checkbox" name="also_repos" value="{{ r }}"{% if form and r in (form.also_repos or []) %} checked{% endif %}>{{ r }}</label>{% endfor %}
       </div>
     </details>
     {% endif %}
     <div class="wide"><button type="submit" {% if not me.has_token %}disabled{% endif %}>Submit task</button>
       <button type="submit" name="hold" value="1" class="secondary" {% if not me.has_token %}disabled{% endif %}>Save for later</button></div>
-    <details class="wide" id="save-template">
+    <details class="wide" id="save-template"{% if template_error %} open{% endif %}>
       <summary>Save as template</summary>
-      <label>Template name <input name="template_name" maxlength="100" placeholder="Bump dependencies"></label>
-      {% if user.is_admin %}<label class="check"><input type="checkbox" name="template_shared">Share with everyone</label>{% endif %}
+      {% if template_error %}<p class="error" role="alert">{{ template_error }}</p>{% endif %}
+      <label>Template name <input name="template_name" value="{{ form.template_name if form else '' }}" maxlength="100" placeholder="Bump dependencies"></label>
+      {% if user.is_admin %}<label class="check"><input type="checkbox" name="template_shared"{% if form and form.template_shared %} checked{% endif %}>Share with everyone</label>{% endif %}
       <button type="submit" formaction="/templates" class="secondary" id="save-template-button">Save template</button>
       <p class="muted">Saves the title, task text, repository and base branch. A template with the same name is replaced.</p>
     </details>

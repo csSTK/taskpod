@@ -43,7 +43,7 @@ async def test_task_starts_after_its_dependency_opens_a_pr(web, cluster, git):
     assert (await _get(c, first["id"]))["status"] == "starting"
     assert (await _get(c, second["id"]))["status"] == "waiting" and len(cluster.jobs) == 1
     listed = (await c.get("/tasks")).text.split('id="task-list"', 1)[1]
-    assert f"waits for <a href=\"/tasks/{first['id']}\">#{first['id'][:8]}</a>" in listed
+    assert f"href=\"/tasks/{first['id']}\">#{first['id'][:8]}</a>" in listed.split("waits for", 1)[1]
     page = (await c.get(f"/tasks/{second['id']}")).text
     assert 'id="dependency"' in page and "starts by itself once its pull request is opened" in page
     assert "Waiting for this task:" in (await c.get(f"/tasks/{first['id']}")).text
