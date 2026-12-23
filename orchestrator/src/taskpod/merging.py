@@ -5,7 +5,13 @@ the pull request: it merges with a merge commit once GitHub reports it mergeable
 passed. When the PR has conflicts with its base branch, or is behind a base branch that must be
 up to date, one more attempt of the task merges the base branch into the PR branch (the runner
 does `git merge`; Claude Code resolves conflicts, if any) and pushes. The PR branch is never
-rebased: Taskpod never force-pushes. After that attempt the loop waits for the checks again.
+rebased: Taskpod never force-pushes.
+
+The head that attempt pushed is read from GitHub. It is merged without another request only when it
+is provably what the admin approved plus the base branch (`unapproved`): one merge commit of the
+approved head and a base commit with the same tree as GitHub's own test merge of those two. In any
+other case (conflicts were resolved, someone pushed, the base moved in between) the merge stops
+until an admin has looked at the new head and asks for the merge at that commit.
 """
 
 from __future__ import annotations
@@ -14,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from taskpod.db.models import MergeState, Task
-from taskpod.git.base import CheckStatus, PullRequestState
+from taskpod.git.base import CheckStatus, Commit, PullRequestState
 
 STAGE = "merge"  # task_events stage of merge progress lines
 # After a merge request, and after the fix attempt pushed, wait this long before merging: GitHub
@@ -80,6 +86,28 @@ def decide(task: Task, pr: PullRequestState, checks: CheckStatus | None, checks_
     if pr.mergeable_state in MERGEABLE:
         return Decision("merge")
     return Decision("wait", f"GitHub reports the pull request as {pr.mergeable_state}.")
+
+
+def note_test_merge(task: Task, pr: PullRequestState, commit: Commit) -> bool:
+    """Keeps GitHub's test merge of the approved head into the base branch, to compare a fix with."""
+    if pr.base != task.base_branch or len(commit.parents) != 2 or commit.parents[1] != task.merge_head_sha:
+        return False  # not computed yet for this head
+    task.merge_test_base, task.merge_test_tree = commit.parents[0], commit.tree
+    return True
+
+
+def unapproved(task: Task, head: Commit) -> str | None:
+    """Why `head`, the pull request's head after a fix, needs an admin's look before it is merged;
+    None when it is the approved head with the base branch merged in and nothing else. Nothing here
+    comes from the sandbox: commits are named by their content, and GitHub made the test merge."""
+    if len(head.parents) != 2 or head.parents[0] != task.merge_head_sha:
+        return f"it is not a single merge of {task.base_branch} into the commit you approved"
+    if not task.merge_test_tree or head.parents[1] != task.merge_test_base:
+        return (f"{task.base_branch} had conflicts with the pull request or moved meanwhile, so Taskpod cannot "
+                "tell that the merge changed nothing else")
+    if head.tree != task.merge_test_tree:
+        return f"its content differs from GitHub's own merge of {task.base_branch}"
+    return None
 
 
 def settling(task: Task, now: datetime) -> bool:

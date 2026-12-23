@@ -53,6 +53,7 @@ class Overview:
     latest_url: str | None = None
     suggested_tag: str = ""
     problem: str | None = None  # why it cannot be released now
+    warning: str | None = None  # the merge App is set up but not used here
 
     @property
     def releasable(self) -> bool:
@@ -63,7 +64,7 @@ class Overview:
                 "to": self.config.to or None, "sha": self.sha or None, "pending": self.pending,
                 "commits": [{"sha": c, "title": t} for c, t in self.commits],
                 "latest_tag": self.latest_tag, "latest_url": self.latest_url,
-                "suggested_tag": self.suggested_tag or None, "problem": self.problem,
+                "suggested_tag": self.suggested_tag or None, "problem": self.problem, "warning": self.warning,
                 "releasable": self.releasable}
 
 
@@ -125,6 +126,7 @@ async def overview(git, repo_name: str, config: ReleaseConfig) -> Overview:
             ov.suggested_tag = next_tag(ov.latest_tag)
     except GitHostError as exc:
         ov.problem = f"Could not read the repository: {exc}"
+    ov.warning = await git.merge_app_warning(repo_name)
     return ov
 
 

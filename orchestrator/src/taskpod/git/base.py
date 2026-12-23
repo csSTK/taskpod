@@ -25,6 +25,10 @@ class GitHostRateLimited(GitHostUnavailable):
         self.retry_after = retry_after
 
 
+class AppNotInstalled(GitHostError):
+    """The GitHub App is not installed on the repository (or its installation is suspended)."""
+
+
 class MergeRefused(GitHostError):
     """GitHub refused to merge: not mergeable (405) or the head moved (409)."""
 
@@ -62,6 +66,25 @@ class PullRequestState:
     draft: bool = False
     # When anything on the PR last changed (reviews, comments, pushes; not checks). None: unknown.
     updated_at: datetime | None = None
+    # GitHub's own test merge of the head into the base; "" when there is none (conflicts) or it is
+    # still being computed.
+    merge_commit_sha: str = ""
+
+
+@dataclass(frozen=True)
+class Commit:
+    sha: str
+    tree: str  # the SHA of its content: equal trees are equal files
+    parents: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RulesetAccess:
+    """An active ruleset of a repository and whether the App that asked may bypass it."""
+    name: str
+    rules: frozenset[str]  # rule types
+    refs: frozenset[str]  # the branches asked about that it covers; "tags" for a ruleset on every tag
+    bypass: str = ""  # always, pull_requests_only, exempt, never; "" when GitHub does not say
 
 
 @dataclass(frozen=True)
@@ -209,6 +232,15 @@ class GitHost(Protocol):
         """State and head branch of one pull request."""
         ...
 
+    async def pull_request_to_merge(self, repo: str, number: int) -> PullRequestState:
+        """`pull_request`, as the App that merges sees it: whether branch rules block the merge can
+        depend on who asks."""
+        ...
+
+    async def commit(self, repo: str, sha: str) -> Commit:
+        """A commit's tree and parents."""
+        ...
+
     async def pull_request_feedback(self, repo: str, number: int, since: datetime | None) -> list[Feedback]:
         """Review summaries, review comments and conversation comments submitted after `since` by
         people with write access, oldest first, without Taskpod's own comments."""
@@ -261,6 +293,22 @@ class GitHost(Protocol):
 
     async def push_rules(self, repo: str) -> PushRules:
         """The branch rules and protection that apply to pushes (read-only calls)."""
+        ...
+
+    async def ruleset_access(self, repo: str, branches: list[str]) -> list[RulesetAccess]:
+        """The active rulesets on `branches` and on every tag, and whether this App bypasses them."""
+        ...
+
+    async def installed_on(self, repo: str) -> bool:
+        """Whether the App can work on `repo`."""
+        ...
+
+    async def merge_app_on(self, repo: str) -> bool:
+        """Whether a separate merge App is set up and installed on `repo`."""
+        ...
+
+    async def merge_app_warning(self, repo: str) -> str | None:
+        """Why merges and releases of `repo` use the main App although a merge App is set up."""
         ...
 
     async def installed_repos(self) -> list[str]:

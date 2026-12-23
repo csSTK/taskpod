@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from taskpod.config import ReleaseConfig, Settings
 from taskpod.git.base import AppInfo
-from taskpod.preflight import BRANCH_RULES_CHECK
+from taskpod.preflight import BRANCH_RULES_CHECK, MERGE_APP_CHECK
 
 log = logging.getLogger("taskpod.repos")
 
@@ -44,6 +44,8 @@ class RepoRow:
     release: ReleaseConfig | None
     ruleset: list[str] | None  # what the last preflight found missing; None: not checked yet
     covered_by: str = ""  # the git.allowedRepos entry that allows it
+    merge_installed: bool | None = None  # like `installed`, for the merge App
+    merge_problems: list[str] | None = None  # like `ruleset`, for the merge App
 
 
 @dataclass
@@ -55,6 +57,8 @@ class Overview:
     owners: list[str]  # owners named in git.allowedRepos, for the install link hint
     error: str | None = None
     checked_at: str | None = None
+    merge_app: AppInfo | None = None
+    merge_error: str | None = None
 
 
 class RepoCatalog:
@@ -67,10 +71,14 @@ class RepoCatalog:
         self._error: str | None = None
         self._app: AppInfo | None = None
         self._lock = asyncio.Lock()
+        merge_app = getattr(git, "merge_app", None)
+        self.merge = RepoCatalog(settings, merge_app) if merge_app is not None else None  # its installations
 
     def reset(self) -> None:
         """Forget what was cached, e.g. after the GitHub App was created."""
         self._installed, self._installed_at, self._failed_at, self._error, self._app = None, 0.0, 0.0, None, None
+        if self.merge is not None:
+            self.merge.reset()
 
     @property
     def exact(self) -> list[str]:
@@ -141,10 +149,15 @@ class RepoCatalog:
     async def overview(self, preflight_report: dict | None, *, refresh: bool = False) -> Overview:
         installed = await self.installed(refresh=refresh)
         on_github = {r.lower() for r in installed or []}
-        checked, checked_at = _ruleset_results(preflight_report)
+        checked, checked_at = _ruleset_results(preflight_report, BRANCH_RULES_CHECK)
+        merge_checked, _ = _ruleset_results(preflight_report, MERGE_APP_CHECK)
+        merge_repos = await self.merge.installed(refresh=refresh) if self.merge is not None else None
+        merge_on = {r.lower() for r in merge_repos or []}
         rows = [RepoRow(name=n, installed=None if installed is None else n.lower() in on_github,
                         pipeline=self.settings.pipeline_for(n), release=self.settings.release_for(n),
-                        ruleset=checked.get(n), covered_by=self.settings.allowed_by(n) or "")
+                        ruleset=checked.get(n), covered_by=self.settings.allowed_by(n) or "",
+                        merge_installed=None if merge_repos is None else n.lower() in merge_on,
+                        merge_problems=merge_checked.get(n))
                 for n in self._names(installed)]
         not_allowed = sorted((r for r in installed or [] if not self.settings.repo_allowed(r)), key=str.lower)
         patterns = [p for p in self.settings.allowed_repos if is_pattern(p)]
@@ -152,17 +165,19 @@ class RepoCatalog:
                          and not is_pattern(p.split("/", 1)[0])})
         return Overview(app=await self.app_info(), rows=rows, not_allowed=not_allowed, patterns=patterns,
                         owners=owners, error=self._error,
-                        checked_at=checked_at)
+                        checked_at=checked_at,
+                        merge_app=await self.merge.app_info() if self.merge is not None else None,
+                        merge_error=self.merge._error if self.merge is not None else None)
 
 
-def _ruleset_results(report: dict | None) -> tuple[dict[str, list[str]], str | None]:
+def _ruleset_results(report: dict | None, name: str) -> tuple[dict[str, list[str]], str | None]:
     for check in (report or {}).get("checks", []):
-        if check.get("name") == BRANCH_RULES_CHECK:
+        if check.get("name") == name:
             return dict(check.get("repos") or {}), (report or {}).get("ran_at")
     return {}, (report or {}).get("ran_at")
 
 
-def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
+def rulesets(settings: Settings, repo: str, app_id: str, merge_app_id: str = "") -> dict[str, dict]:
     """The rulesets that keep the sandbox token on claude/** branches in `repo`, by file name.
 
     `taskpod-sandbox`: every branch except claude/** (and what the pipeline and the release need)
@@ -177,6 +192,13 @@ def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
     `taskpod-release` (promote releases only): the release branch is a fast-forward of a direct
     push, so the App must be able to push it. That is also open to the sandbox token, which is
     the price of one-click promote (README, "Merging and releases").
+
+    `merge_app_id`: the merge App, when it is installed on `repo`. It takes the App's place in every
+    bypass list, so nothing outside claude/** is open to a sandbox token, tag creation included.
+
+    `taskpod-work-branches` (optional, never checked): claude/** branches take no force pushes, so a
+    task cannot rewrite another's branch. Taskpod deletes merged and stale work branches itself, so
+    deletions are blocked only when that is done by the merge App.
     """
     release = settings.release_for(repo)
     exclude = ["refs/heads/claude/**"]
@@ -189,28 +211,40 @@ def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
     if release and release.type == "promote":
         exclude.append(f"refs/heads/{release.to}")
     admin = {"actor_id": REPOSITORY_ADMIN_ROLE, "actor_type": "RepositoryRole", "bypass_mode": "always"}
-    app = int(app_id) if str(app_id).isdigit() else app_id
+    acting = merge_app_id or app_id
+    app = int(acting) if str(acting).isdigit() else acting
+
+    def bypass(mode: str) -> dict:
+        return {"actor_id": app, "actor_type": "Integration", "bypass_mode": mode}
+
     out = {"taskpod-sandbox": {
         "name": "taskpod-sandbox", "target": "branch", "enforcement": "active",
         "conditions": {"ref_name": {"include": ["~ALL"], "exclude": exclude}},
         "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
-        "bypass_actors": [admin, {"actor_id": app, "actor_type": "Integration", "bypass_mode": "pull_request"}],
+        "bypass_actors": [admin, bypass("pull_request")],
     }}
     if release and release.type == "promote":
         out["taskpod-release"] = {
             "name": "taskpod-release", "target": "branch", "enforcement": "active",
             "conditions": {"ref_name": {"include": [f"refs/heads/{release.to}"], "exclude": []}},
             "rules": [{"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
-            "bypass_actors": [admin, {"actor_id": app, "actor_type": "Integration", "bypass_mode": "always"}],
+            "bypass_actors": [admin, bypass("always")],
         }
-    # Tags: no task ever needs one. A `tag` release creates a new tag with the App's token, which
-    # GitHub cannot tell from the sandbox's, so creation stays open there; moving or deleting a
-    # tag is closed everywhere (Taskpod never does either).
-    tag_rules = ["update", "deletion"] if release and release.type == "tag" else ["creation", "update", "deletion"]
+    # Tags: no task ever needs one. A `tag` release creates a new tag. Without a merge App that is
+    # the App's token, which GitHub cannot tell from the sandbox's, so creation stays open there;
+    # moving or deleting a tag is closed everywhere (Taskpod never does either).
+    tag_release = bool(release and release.type == "tag")
+    tag_rules = ["update", "deletion"] if tag_release and not merge_app_id else ["creation", "update", "deletion"]
     out["taskpod-tags"] = {
         "name": "taskpod-tags", "target": "tag", "enforcement": "active",
         "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
         "rules": [{"type": t} for t in tag_rules],
-        "bypass_actors": [admin],
+        "bypass_actors": [admin, bypass("always")] if tag_release and merge_app_id else [admin],
+    }
+    out["taskpod-work-branches"] = {
+        "name": "taskpod-work-branches", "target": "branch", "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["refs/heads/claude/**"], "exclude": []}},
+        "rules": [{"type": "non_fast_forward"}] + ([{"type": "deletion"}] if merge_app_id else []),
+        "bypass_actors": [admin] + ([bypass("always")] if merge_app_id else []),
     }
     return out

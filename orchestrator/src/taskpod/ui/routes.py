@@ -27,7 +27,7 @@ from taskpod.auth import local, mfa, sessions
 from taskpod.db import repo
 from taskpod.db.models import IntakeRecord, MergeState, ScopeSession, ScopeStatus, Task, TaskStatus, User
 from taskpod.git import app_setup
-from taskpod.git.base import pr_number
+from taskpod.git.base import GitHostError, pr_number
 from taskpod.logs import audit
 from taskpod.notice import USAGE_NOTICE
 from taskpod.questions import answers_from_form, parse_questions
@@ -1217,8 +1217,22 @@ async def _render_admin(request: Request, s, user: User, *, refresh: bool = Fals
 def _github_app(request: Request) -> dict:
     git = request.app.state.git
     configured = getattr(git, "configured", True)
+    merge = getattr(git, "merge_app", None)
     return {"configured": configured, "stored": getattr(git, "stored", None),
-            "default_name": app_setup.default_name(_base_url(request))}
+            "default_name": app_setup.default_name(_base_url(request)),
+            "merge": merge and {"configured": merge.configured, "stored": merge.stored,
+                                "default_name": app_setup.default_name(_base_url(request), merge=True)}}
+
+
+def _setup_of(request: Request):
+    """What a setup request is about, by its path: whether it is the merge App, its provider, and
+    how the admin page calls it."""
+    git = request.app.state.git
+    if not request.url.path.startswith("/admin/merge-app"):
+        return False, git, "GitHub App", "github-app"
+    if getattr(git, "merge_app", None) is None:
+        raise ServiceError(404, "not_found", "This Git host has no merge App.")
+    return True, git.merge_app, "merge App", "merge-app"
 
 
 def _base_url(request: Request) -> str:
@@ -1298,36 +1312,47 @@ async def admin_clear_link(request: Request, user_id: str, kind: str):
 
 
 # GitHub App setup (git/app_setup.py): the admin page posts here, this page posts the manifest to
-# GitHub, and GitHub sends the browser back to the callback with a one-time code.
+# GitHub, and GitHub sends the browser back to the callback with a one-time code. The merge App has
+# the same three steps under /admin/merge-app.
 
 @router.post("/admin/github-app")
+@router.post("/admin/merge-app")
 async def admin_github_app_start(request: Request):
     form = await _form(request)
     async with _db(request) as s:
         user = await _admin_session(request, s)
-        if getattr(request.app.state.git, "configured", True):
-            raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
+        merge, git, what, section = _setup_of(request)
+        if getattr(git, "configured", True) or merge and await git.load(force=True):
+            raise ServiceError(409, "app_exists", f"Taskpod already has a {what}.")
         base = _base_url(request)
         try:
             url = app_setup.create_url(request.app.state.settings.git_host, str(form.get("owner", "")),
-                                       app_setup.new_state(request.session))
+                                       app_setup.new_state(request.session, _state_key(merge)))
         except app_setup.SetupError as exc:
-            return await _render_admin(request, s, user, app_error=str(exc), status=422)
-        manifest = app_setup.manifest(base, str(form.get("name", "")), workflows=form.get("workflows") == "on")
+            return await _render_admin(request, s, user, status=422,
+                                       **{"merge_app_error" if merge else "app_error": str(exc)})
+        manifest = app_setup.manifest(base, str(form.get("name", "")), workflows=form.get("workflows") == "on",
+                                      merge=merge)
         return render(request, "github_app.html", user, create_url=url, manifest=manifest,
-                      manifest_json=app_setup.manifest_json(manifest), owner=str(form.get("owner", "")).strip())
+                      manifest_json=app_setup.manifest_json(manifest), owner=str(form.get("owner", "")).strip(),
+                      what=what, section=section)
+
+
+def _state_key(merge: bool) -> str:
+    return app_setup.MERGE_STATE_KEY if merge else app_setup.STATE_KEY
 
 
 @router.get("/admin/github-app/callback")
+@router.get("/admin/merge-app/callback")
 async def admin_github_app_callback(request: Request, code: str = "", state: str = ""):
     async with _db(request) as s:
         user = await page_user(request, s, admin=True)
-    if not app_setup.take_state(request.session, state):
+    merge, git, what, section = _setup_of(request)
+    if not app_setup.take_state(request.session, state, _state_key(merge)):
         raise ServiceError(400, "bad_state", "This link does not belong to a GitHub App you started "
                                              "creating here. Start again from the admin page.")
-    git = request.app.state.git
     if getattr(git, "configured", True):
-        raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
+        raise ServiceError(409, "app_exists", f"Taskpod already has a {what}.")
     try:
         created = await app_setup.convert(request.app.state.settings.git_host, code,
                                           getattr(request.app.state, "github_http", None),
@@ -1338,29 +1363,32 @@ async def admin_github_app_callback(request: Request, code: str = "", state: str
         async with s.begin():
             await git.save(s, app_id=created["app_id"], slug=created["slug"], html_url=created["html_url"],
                            owner=created["owner"], pem=created["pem"], user_id=user.id)
-        audit(log, "github_app_created", user_id=str(user.id), app_id=created["app_id"], slug=created["slug"])
+        audit(log, "merge_app_created" if merge else "github_app_created", user_id=str(user.id), app_id=created["app_id"], slug=created["slug"])
     request.app.state.repos.reset()
-    return back("/admin?app_created=1#github-app")
+    return back(f"/admin?{'merge_app' if merge else 'app'}_created=1#{section}")
 
 
 @router.post("/admin/github-app/forget")
+@router.post("/admin/merge-app/forget")
 async def admin_github_app_forget(request: Request):
     """Drops the App created on this page, so another one can be created."""
     form = await _form(request)
-    git = request.app.state.git
     async with _db(request) as s:
         user = await page_user(request, s, admin=True)
+        merge, git, what, section = _setup_of(request)
         stored = getattr(git, "stored", None)
         if stored is None or stored.source != "database":
-            raise ServiceError(409, "no_stored_app", "There is no GitHub App created on this page to forget. One from "
-                                                     "the Helm values is changed there (git.githubApp).")
+            raise ServiceError(409, "no_stored_app", f"There is no {what} created on this page to forget. One from the "
+                                                     f"Helm values is changed there (git.{'mergeApp' if merge else 'githubApp'}).")
         if form.get("confirm") != "on":
+            error = f"Tick the box to confirm that Taskpod should forget the {what}."
             return await _render_admin(request, s, user, status=422,
-                                       app_error="Tick the box to confirm that Taskpod should forget the GitHub App.")
+                                       **{"merge_app_error" if merge else "app_error": error})
     await git.forget()
     request.app.state.repos.reset()
-    audit(log, "github_app_forgotten", user_id=str(user.id), app_id=stored.app_id, slug=stored.slug)
-    return back("/admin#github-app")
+    audit(log, "merge_app_forgotten" if merge else "github_app_forgotten", user_id=str(user.id),
+          app_id=stored.app_id, slug=stored.slug)
+    return back(f"/admin#{section}")
 
 
 @router.get("/admin/repositories/{owner}/{name}/{ruleset}.json")
@@ -1373,7 +1401,16 @@ async def admin_ruleset(request: Request, owner: str, name: str, ruleset: str):
     app = await request.app.state.repos.app_info()
     if not settings.repo_allowed(repo_name) or app is None:
         raise ServiceError(404, "not_found", "No such repository, or the GitHub App could not be read.")
-    found = repos_mod.rulesets(settings, repo_name, app.id).get(ruleset)
+    # Only a merge App that is installed there may take the App's place: merging would stop otherwise.
+    git, merge_app = request.app.state.git, None
+    try:
+        if await git.merge_app_on(repo_name):
+            merge_app = await request.app.state.repos.merge.app_info()
+            if merge_app is None:
+                raise GitHostError("the merge App could not be read")
+    except GitHostError as exc:
+        raise ServiceError(502, "git_host_error", f"Could not look up the merge App: {exc}. Try again.") from None
+    found = repos_mod.rulesets(settings, repo_name, app.id, merge_app.id if merge_app else "").get(ruleset)
     if found is None:
         raise ServiceError(404, "not_found", "No such ruleset for this repository.")
     return JSONResponse(found, headers={

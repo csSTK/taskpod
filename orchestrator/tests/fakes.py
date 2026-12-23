@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
-from taskpod.git.base import (CheckStatus, Comparison, Feedback, GitHostUnavailable, PullRequestSpec, PullRequestState,
+from taskpod.git.base import (CheckStatus, Commit, Comparison, Feedback, GitHostUnavailable, PullRequestSpec, PullRequestState,
                               PushRules, Release)
 from taskpod.k8s.cluster import SecretInfo
 from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
@@ -195,6 +195,9 @@ class FakeGit:
         self.check_failures: list = []  # what failed_checks reports
         self.failed_check_reads: list[str] = []
         self.head_shas: dict[int, str] = {}  # number -> PR head sha (default f"{number:040d}")
+        self.commits: dict[str, Commit] = {}
+        self.test_merges: dict[int, str] = {}  # number -> GitHub's test merge commit
+        self.ruleset_views: dict[str, list] = {}  # repo -> RulesetAccess, as this App sees them
         self.issues: dict = {}
         self.label_events: dict = {}
         self.issue_comment_list: dict = {}
@@ -291,7 +294,30 @@ class FakeGit:
                                 url=f"https://github.com/{repo}/pull/{number}",
                                 head_sha=self.head_shas.get(number, f"{number:040d}"),
                                 mergeable_state=self.mergeable.get(number, "clean"), base=spec.base,
+                                merge_commit_sha=self.test_merges.get(number, ""),
                                 updated_at=self.updated_ats.get(number))
+
+    async def pull_request_to_merge(self, repo: str, number: int) -> PullRequestState:
+        return await self.pull_request(repo, number)
+
+    async def commit(self, repo: str, sha: str) -> Commit:
+        from taskpod.git.base import GitHostError
+
+        if sha not in self.commits:
+            raise GitHostError(f"could not read commit {sha[:12]} (HTTP 404)")
+        return self.commits[sha]
+
+    async def merge_app_on(self, repo: str) -> bool:
+        return False
+
+    async def merge_app_warning(self, repo: str) -> str | None:
+        return None
+
+    async def installed_on(self, repo: str) -> bool:
+        return repo in self.installed
+
+    async def ruleset_access(self, repo: str, branches: list[str]):
+        return list(self.ruleset_views.get(repo, []))
 
     async def failed_checks(self, repo: str, sha: str):
         self.failed_check_reads.append(sha)

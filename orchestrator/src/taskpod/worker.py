@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from taskpod import (accounts, attachments, early_death, intake, jira, merging, metrics, notifications, partial,
-                     prwatch, revise, scope, usage, vault)
+                     preflight, prwatch, revise, scope, usage, vault)
 from taskpod.config import Settings
 from taskpod.db import repo
 from taskpod.db.models import (FailureReason, MergeState, ScopeMessage, ScopeSession, ScopeStatus, Task, TaskEvent,
@@ -52,6 +52,7 @@ RESULT_FAILURES = {
 IMAGE_ERRORS = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 QUESTIONS_MARKER = "TASKPOD_QUESTIONS "
 ISOLATION_TTL_SECONDS = 600
+RULESETS_SECONDS = 300  # how long git.requireRulesets trusts a complete set of rulesets
 MERGE_POLL_SECONDS = 60  # how often "start after ... is merged" asks the Git host (no webhooks)
 MERGE_ADVANCE_SECONDS = 30  # how often a requested merge reads its pull request and checks
 # Resume this long after the reset time the runner reported, against clock skew.
@@ -217,6 +218,7 @@ class Worker:
         self._branch_rechecks: dict[tuple[uuid.UUID, int, bool], float] = {}
         self._proxy_waits: set[tuple[uuid.UUID, int]] = set()  # tasks told that the egress proxy does not resolve
         self._progress_at = time.monotonic()
+        self._rulesets_ok: dict[str, float] = {}  # repository -> until when its rulesets count as complete
         self.stopping = asyncio.Event()  # set on shutdown: the step under way is the last one
         # Git tokens handed to sandboxes, by Job name, to revoke once the sandbox is gone. In memory:
         # after a restart they just expire (within an hour).
@@ -472,9 +474,7 @@ class Worker:
 
     async def _after_fix(self, s: AsyncSession, task: Task) -> None:
         if task.status == TaskStatus.DONE:
-            task.merge_state = MergeState.FIXED
-            if task.commit_sha:  # Taskpod's own commit: the new head to merge, and nothing else
-                task.merge_head_sha = task.commit_sha
+            task.merge_state = MergeState.FIXED  # merge_head_sha stays the approved head: _check_fix
             await self._merge_event(s, task, f"{task.base_branch} merged into {task.work_branch}; "
                                              "waiting for the checks of the new head")
         elif task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
@@ -490,6 +490,35 @@ class Worker:
         task.merge_detail = Redactor()(detail)[:2000]
         await self._merge_event(s, task, f"merge stopped: {detail}")
         audit(log, "merge_failed", task_id=str(task.id), detail=detail[:300])
+
+    async def _check_fix(self, s: AsyncSession, task: Task, pr) -> bool:
+        """After a fix attempt: whether the pull request's new head may be merged. The attempt ran
+        code from the repository, so the head and what it holds are read from GitHub."""
+        try:
+            head = await self.git.commit(task.repo, pr.head_sha)
+        except GitHostError as exc:
+            task.merge_detail = Redactor()(f"Could not read the new head: {exc}")[:2000]
+            return False
+        why = merging.unapproved(task, head)
+        if why is None:
+            await self._merge_event(s, task, f"the new head {pr.head_sha[:12]} only merges {task.base_branch} "
+                                             f"({task.merge_test_base[:12]}) into the approved commit")
+            task.merge_head_sha = pr.head_sha
+        else:
+            await self._merge_failed(s, task, f"Look at the pull request's new head {pr.head_sha[:12]}, then merge it "
+                                              f"again at that commit: {why}.")
+            task.merge_review_sha = pr.head_sha
+        task.merge_test_base = task.merge_test_tree = None  # for this one head only
+        return why is None
+
+    async def _note_test_merge(self, task: Task, pr=None) -> None:
+        """Best effort: without GitHub's test merge, the fix needs an admin's look."""
+        try:
+            pr = pr or await self.git.pull_request(task.repo, pr_number(task.pr_url))
+            if pr.merge_commit_sha:
+                merging.note_test_merge(task, pr, await self.git.commit(task.repo, pr.merge_commit_sha))
+        except GitHostError as exc:
+            log.warning("reading a test merge failed", extra={"task_id": str(task.id), "error": str(exc)})
 
     async def _advance_merge(self, task_id: uuid.UUID) -> None:
         async with self.sessions() as s, s.begin():
@@ -513,11 +542,14 @@ class Worker:
                 await self._merge_failed(s, task, f"{task.pr_url} is not a pull request URL")
                 return
             try:
-                pr = await self.git.pull_request(task.repo, number)
+                pr = await self.git.pull_request_to_merge(task.repo, number)
             except GitHostError as exc:
                 # Usually passing: keep the message, try again later.
                 task.merge_detail = Redactor()(f"Could not read the pull request: {exc}")[:2000]
                 log.warning("reading a pull request to merge failed", extra={"task_id": str(task.id), "error": str(exc)})
+                return
+            if task.merge_state == MergeState.FIXED and pr.state == "open" and pr.head == task.work_branch \
+                    and pr.head_sha and pr.head_sha != task.merge_head_sha and not await self._check_fix(s, task, pr):
                 return
             checks, checks_error = None, None
             if pr.state == "open" and pr.mergeable_state not in merging.NEEDS_FIX and pr.head_sha:
@@ -540,6 +572,8 @@ class Worker:
                     return
                 task.merge_state = MergeState.FIXING
                 task.merge_detail = decision.detail
+                task.merge_test_base = task.merge_test_tree = None
+                await self._note_test_merge(task, pr)
                 await self._merge_event(s, task, decision.detail)
                 await repo.queue_merge_fix(s, task, decision.detail)
             elif decision.action == "merge":
@@ -556,6 +590,8 @@ class Worker:
                     await self._merge_failed(s, task, str(exc))
                     return
                 await self._merged(s, task, f"Merged pull request #{number} ({merge_sha[:12] or 'merge commit'}).")
+                if warning := await self.git.merge_app_warning(task.repo):
+                    await self._merge_event(s, task, f"warning: {warning}")
                 await self._delete_merged_branch(s, task)
 
     async def _merged(self, s: AsyncSession, task: Task, detail: str) -> None:
@@ -747,6 +783,13 @@ class Worker:
         account, claude_token = chosen
         task.claude_slot = account.slot
         try:
+            if missing := await self._missing_rulesets(task.repo):
+                self._git_retries.pop(key, None)
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL, (
+                    f"{task.repo} lacks the rulesets that keep tasks on claude/** branches: {'; '.join(missing)}. "
+                    "git.requireRulesets is on, so no task starts there. An admin can download the rulesets on the "
+                    "admin page (Repositories) and import them on GitHub; then run the task again."))
+                return
             git_token = await self.git.sandbox_token(task.repo)
         except GitHostError as exc:
             if await self._retry_git(s, task, exc):
@@ -759,6 +802,7 @@ class Worker:
 
         prompt = repo.compose_prompt(task.prompt, await repo.question_rounds(s, task.id))
         if task.merge_state == MergeState.FIXING:  # merges the base branch into the PR branch
+            await self._note_test_merge(task)  # again: the base may have moved while the attempt waited
             prompt = merging.fix_prompt(task, prompt, task.merge_detail or "The pull request cannot be merged")
         elif partial.has_partial_work(task):  # continues on the partial work of an earlier run
             prompt += partial.continue_note(task)
@@ -797,6 +841,19 @@ class Worker:
                              f"job {task.job_name} created, isolation {isolation.mode}{on}", Redactor())
         audit(log, "job_created", task_id=str(task.id), user_id=str(task.user_id),
               repo=task.repo, isolation=isolation.mode)
+
+    async def _missing_rulesets(self, repo_name: str) -> list[str]:
+        """What git.requireRulesets misses in a repository; [] when it is off. A complete answer is
+        reused for RULESETS_SECONDS, a missing ruleset is looked up again for the next task."""
+        if not self.settings.require_rulesets or time.monotonic() < self._rulesets_ok.get(repo_name.lower(), 0):
+            return []
+        release = self.settings.release_for(repo_name)
+        # Tag creation may be open for a `tag` release, also before the merge App's rulesets are imported.
+        missing = preflight.unrestricted(await self.git.push_rules(repo_name),
+                                         tag_release=bool(release and release.type == "tag"))
+        if not missing:
+            self._rulesets_ok[repo_name.lower()] = time.monotonic() + RULESETS_SECONDS
+        return missing
 
     async def _isolation(self) -> Isolation:
         cached = self._isolation_cache
