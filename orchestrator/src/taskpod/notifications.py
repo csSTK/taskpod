@@ -6,7 +6,8 @@ new notable state adds one `notifications` row. Two channels read those rows:
 
 - the browser: an open Taskpod page polls `GET /api/me/notifications` and shows a desktop
   notification for each new row, if the user turned that on in this browser;
-- the user's webhook: the worker POSTs a JSON body to the URL the user saved, with retries.
+- the user's webhook: a loop of its own POSTs a JSON body to the URL the user saved, with retries,
+  so an endpoint that answers slowly never holds up the reconcile loop.
 
 Webhook URLs come from users, so the orchestrator would call whatever they name. Unless
 `notify_allow_private_hosts` is set, only https to public addresses is allowed, and the request
@@ -20,8 +21,10 @@ import ipaddress
 import logging
 import socket
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from urllib.parse import urlsplit
 
 import httpx
@@ -47,12 +50,16 @@ KINDS = {
 WEBHOOK_PURPOSE = "webhook"
 # Wait before each retry after a failed delivery; after the last one the notification is `failed`.
 RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
-TIMEOUT_SECONDS = 5.0
+TIMEOUT_SECONDS = 5.0  # for the DNS lookup, and again for the whole request up to the status line
+LEASE = timedelta(minutes=2)  # how long a delivery that was started is left alone
 SEND_BATCH = 20
 # Finished tasks are compared for this long after they finished (or their merge was asked for);
 # older ones cannot change on their own any more, and a rerun clears `finished_at`.
 SCAN_WINDOW = timedelta(days=7)
 MAX_URL_LENGTH = 2048
+# A lookup blocks its thread for as long as the host's name server likes, even after the deadline.
+# Its own small pool: the default one also runs every Kubernetes call.
+_DNS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="webhook-dns")
 
 
 class WebhookError(Exception):
@@ -151,14 +158,16 @@ class Target:
 
 
 def parse_url(url: str, *, allow_private: bool) -> tuple[str, str, int]:
-    """Scheme, host and port of an acceptable webhook URL, without a DNS lookup."""
+    """Scheme, host (as sent: an internationalized name in its `xn--` form) and port of an
+    acceptable webhook URL, without a DNS lookup."""
     url = (url or "").strip()
     if not url or len(url) > MAX_URL_LENGTH or any(c.isspace() for c in url):
         raise WebhookError("Enter a URL without spaces (at most 2048 characters).")
     try:
         parts = urlsplit(url)
         port = parts.port
-    except ValueError as exc:
+        host = httpx.URL(url).raw_host.decode("ascii")  # what cannot be sent is refused here
+    except (ValueError, httpx.InvalidURL) as exc:
         raise WebhookError("That is not a valid URL.") from exc
     schemes = ("https", "http") if allow_private else ("https",)
     if parts.scheme not in schemes:
@@ -168,7 +177,7 @@ def parse_url(url: str, *, allow_private: bool) -> tuple[str, str, int]:
         raise WebhookError("The URL has no host.")
     if parts.username or parts.password:
         raise WebhookError("Put credentials in the URL path or query, not before the host.")
-    return parts.scheme, parts.hostname.lower(), port or (443 if parts.scheme == "https" else 80)
+    return parts.scheme, host.lower(), port or (443 if parts.scheme == "https" else 80)
 
 
 async def resolve(url: str, *, allow_private: bool) -> Target:
@@ -176,7 +185,11 @@ async def resolve(url: str, *, allow_private: bool) -> Target:
     public (unless allowed): otherwise a name with one public and one private address could pass."""
     _, host, port = parse_url(url, allow_private=allow_private)
     try:
-        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        async with asyncio.timeout(TIMEOUT_SECONDS):
+            infos = await asyncio.get_running_loop().run_in_executor(
+                _DNS, partial(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM))
+    except TimeoutError as exc:
+        raise WebhookError(f"The host {host} could not be resolved in time.") from exc
     except (socket.gaierror, UnicodeError) as exc:
         raise WebhookError(f"The host {host} could not be resolved.") from exc
     ips = [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
@@ -192,23 +205,27 @@ async def post(target: Target, body: dict, transport: httpx.AsyncBaseTransport |
     """POST to the checked address. TLS still verifies the certificate for the URL's host (SNI).
 
     A new client per request: a shared pool keys connections by address, so a connection opened
-    for one host could be reused for another host behind the same address.
+    for one host could be reused for another host behind the same address. Only the status line
+    and headers are read: the body is the receiver's to choose, in size and in speed.
     """
     parts = urlsplit(target.url)
     ip = f"[{target.ip}]" if ":" in target.ip else target.ip
     pinned = parts._replace(netloc=f"{ip}:{target.port}").geturl()
-    host_header = target.host if parts.port is None else f"{target.host}:{parts.port}"
+    host_header = httpx.URL(target.url).netloc.decode("ascii")
     try:
-        async with httpx.AsyncClient(transport=transport) as client:
-            resp = await client.post(pinned, json=body, headers={"Host": host_header, "User-Agent": "Taskpod"},
+        # httpx's timeout is per connect and per read; the outer one bounds the whole request.
+        async with asyncio.timeout(TIMEOUT_SECONDS), httpx.AsyncClient(transport=transport) as client:
+            async with client.stream("POST", pinned, json=body,
+                                     headers={"Host": host_header, "User-Agent": "Taskpod"},
                                      extensions={"sni_hostname": target.host}, timeout=TIMEOUT_SECONDS,
-                                     follow_redirects=False)
-    except httpx.TimeoutException as exc:
+                                     follow_redirects=False) as resp:
+                status = resp.status_code
+    except (TimeoutError, httpx.TimeoutException) as exc:
         raise WebhookError("The webhook did not answer within 5 seconds.") from exc
     except httpx.HTTPError as exc:
         raise WebhookError(f"The webhook could not be reached ({type(exc).__name__}).") from exc
-    if resp.status_code >= 300:
-        raise WebhookError(f"The webhook answered HTTP {resp.status_code}.")
+    if status >= 300:
+        raise WebhookError(f"The webhook answered HTTP {status}.")
 
 
 # Saving and sending
@@ -256,16 +273,23 @@ def payload(n: Notification, task: Task, public_url: str) -> dict:
 
 async def deliver_due(sessions, transport: httpx.AsyncBaseTransport | None, master_key: bytes, public_url: str, at: datetime,
                       *, allow_private: bool) -> int:
-    """Send the pending webhooks that are due. Each is leased (`webhook_next_at` moved ahead)
-    before it is sent, so a second worker or a crash sends it at most once more, after the lease."""
+    """Send the pending webhooks that are due. Each is leased (`webhook_next_at` moved ahead) and its
+    attempt counted before it is sent: after a crash it is sent again once the lease is over, and a
+    delivery that keeps ending the process still runs out of attempts."""
     async with sessions() as s, s.begin():
         rows = (await s.execute(
             select(Notification).where(Notification.webhook_state == WebhookState.PENDING,
                                        Notification.webhook_next_at <= at)
             .order_by(Notification.id).limit(SEND_BATCH).with_for_update(skip_locked=True))).scalars().all()
+        ids = []
         for n in rows:
-            n.webhook_next_at = at + timedelta(minutes=2)
-        ids = [n.id for n in rows]
+            if n.webhook_attempts > len(RETRY_DELAYS):
+                n.webhook_state, n.webhook_next_at = WebhookState.FAILED, None
+                n.webhook_error = "Taskpod was restarted during the last attempt."
+                continue
+            n.webhook_attempts += 1
+            n.webhook_next_at = at + LEASE
+            ids.append(n.id)
     if not ids:
         return 0
     await asyncio.gather(*(_deliver(sessions, transport, master_key, public_url, i, at, allow_private) for i in ids))
@@ -276,6 +300,8 @@ async def _deliver(sessions, transport, master_key: bytes, public_url: str, nid:
                    allow_private: bool) -> None:
     async with sessions() as s:
         n = await s.get(Notification, nid)
+        if n is None:
+            return  # deleted by housekeeping, or with its user
         task = await s.get(Task, n.task_id)
         user = await s.get(User, n.user_id)
         stored = user.notify_webhook if user else None
@@ -288,9 +314,12 @@ async def _deliver(sessions, transport, master_key: bytes, public_url: str, nid:
             await post(await resolve(url, allow_private=allow_private), payload(n, task, public_url), transport)
         except (WebhookError, vault.VaultError) as exc:
             error = str(exc)
+        except Exception as exc:  # whatever it is, it counts as a failed attempt; never log the URL
+            error = f"The webhook could not be called ({type(exc).__name__})."
     async with sessions() as s, s.begin():
         n = await s.get(Notification, nid, with_for_update=True)
-        n.webhook_attempts += 1
+        if n is None:
+            return
         if error is None:
             n.webhook_state = WebhookState.SENT
             n.webhook_error = None

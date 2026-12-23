@@ -187,6 +187,8 @@ class Worker:
         log.info("reconcile loop started", extra={"interval": self.settings.reconcile_interval_seconds})
         # Its own loop (issue intake, watching PRs): a slow Git host or Jira must not delay task steps.
         self._intake_task = asyncio.create_task(self.run_intake_forever())
+        # So must the users' webhook endpoints.
+        self._webhook_task = asyncio.create_task(self.run_webhooks_forever())
         while True:
             try:
                 await self.tick()
@@ -209,6 +211,14 @@ class Worker:
                 except Exception:
                     log.exception("issue intake failed", extra={"source": type(source).__name__})
             await asyncio.sleep(self.settings.intake_poll_seconds)
+
+    async def run_webhooks_forever(self) -> None:
+        while True:
+            try:
+                await self.deliver_webhooks()
+            except Exception:
+                log.exception("webhook delivery failed")
+            await asyncio.sleep(self.settings.reconcile_interval_seconds)
 
     async def tick(self) -> None:
         await self.release_dependents()
@@ -1172,18 +1182,20 @@ class Worker:
         except Exception:
             log.exception("housekeeping failed")
 
-    # Notifications (BUILD_SPEC 15.3): after every step that changes tasks, so they go out in the
-    # same tick.
+    # Notifications (BUILD_SPEC 15.3): recorded after every step that changes tasks, in the same
+    # tick; webhooks are sent from their own loop.
 
     async def notify(self) -> None:
         try:
             async with self.sessions() as s, s.begin():
                 await notifications.scan(s, now())
-            await notifications.deliver_due(self.sessions, self.notify_transport, self.master_key,
-                                            self.settings.public_url, now(),
-                                            allow_private=self.settings.notify_allow_private_hosts)
         except Exception:
             log.exception("notifications failed")
+
+    async def deliver_webhooks(self) -> int:
+        return await notifications.deliver_due(self.sessions, self.notify_transport, self.master_key,
+                                               self.settings.public_url, now(),
+                                               allow_private=self.settings.notify_allow_private_hosts)
 
     async def delete_old_notifications(self) -> int:
         days = self.settings.event_retention_days or 30

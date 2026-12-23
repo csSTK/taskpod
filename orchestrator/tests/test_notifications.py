@@ -1,6 +1,8 @@
 """Notifications (BUILD_SPEC 15.3): state keys, the scan, webhook checks and delivery, API and page."""
 
+import asyncio
 import json
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -165,6 +167,9 @@ async def test_done_task_notifies_once_and_sends_the_webhook(sessions, user, clu
     task_id = await submit(sessions, user)
     await finish(worker, cluster, sessions, task_id)
     await worker.tick()
+    assert rec.requests == []  # not from the reconcile loop
+    await worker.deliver_webhooks()
+    await worker.deliver_webhooks()
 
     [n] = await notes(sessions)
     assert (n.kind, n.webhook_state, n.webhook_attempts) == ("pr_opened", WebhookState.SENT, 1)
@@ -207,13 +212,14 @@ async def test_webhook_retries_then_fails(sessions, user, cluster, git):
     async with sessions() as s, s.begin():
         await s.execute(update(Task).where(Task.id == task_id).values(status=TaskStatus.NEEDS_INPUT))
     await worker.notify()
+    await worker.deliver_webhooks()
     [n] = await notes(sessions)
     assert (n.kind, n.webhook_state, n.webhook_attempts) == ("needs_input", WebhookState.PENDING, 1)
     assert n.webhook_error == "The webhook answered HTTP 500."
     for _ in range(len(notifications.RETRY_DELAYS)):
         async with sessions() as s, s.begin():
             await s.execute(update(Notification).values(webhook_next_at=repo.now() - timedelta(seconds=1)))
-        await worker.notify()
+        await worker.deliver_webhooks()
     [n] = await notes(sessions)
     assert (n.webhook_state, n.webhook_attempts) == (WebhookState.FAILED, 4)
     assert len(rec.requests) == 4
@@ -228,7 +234,7 @@ async def test_webhook_deleted_before_sending(sessions, user, cluster, git):
         await notifications.scan(s, repo.now())
         u = await s.get(User, user.id)
         notifications.delete_webhook(u)
-    await worker.notify()
+    await worker.deliver_webhooks()
     [n] = await notes(sessions)
     assert n.webhook_state == WebhookState.FAILED
 
@@ -302,3 +308,159 @@ async def test_notifications_page_saves_webhook(web, sessions):
     assert r.status_code == 303
     page = await c.get(r.headers["location"])
     assert "Webhook saved" in page.text and "8.8.8.8" in page.text
+
+
+# Endpoints that answer slowly, endlessly or not at all, and restarts
+
+async def serve(handler):
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    return server, await notifications.resolve(f"http://127.0.0.1:{port}/hook", allow_private=True)
+
+
+async def test_post_does_not_read_the_body():
+    async def handler(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+        await writer.drain()
+        await reader.read()  # the body never comes; the client hangs up
+
+    server, target = await serve(handler)
+    started = time.monotonic()
+    await notifications.post(target, {"text": "hi"})
+    assert time.monotonic() - started < 2
+    server.close()
+
+
+async def test_post_has_one_deadline_for_everything(monkeypatch):
+    monkeypatch.setattr(notifications, "TIMEOUT_SECONDS", 0.6)
+
+    async def handler(reader, writer):  # a header every 0.2 s: no single read ever times out
+        writer.write(b"HTTP/1.1 200 OK\r\n")
+        try:
+            for i in range(20):
+                writer.write(b"X-%d: y\r\n" % i)
+                await writer.drain()
+                await asyncio.sleep(0.2)
+        except ConnectionError:
+            pass
+
+    server, target = await serve(handler)
+    started = time.monotonic()
+    with pytest.raises(WebhookError, match="did not answer"):
+        await notifications.post(target, {})
+    assert time.monotonic() - started < 2
+    server.close()
+
+
+async def test_slow_name_server_has_a_deadline(monkeypatch):
+    monkeypatch.setattr(notifications, "TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(notifications.socket, "getaddrinfo", lambda *a, **kw: time.sleep(0.5))
+    with pytest.raises(WebhookError, match="in time"):
+        await notifications.resolve("https://slow.example/x", allow_private=False)
+
+
+async def pending(sessions, user, attempts=0) -> int:
+    task_id = await submit(sessions, user)
+    async with sessions() as s, s.begin():
+        n = Notification(user_id=user.id, task_id=task_id, kind="failed", text="Failed", webhook_attempts=attempts,
+                         webhook_state=WebhookState.PENDING, webhook_next_at=repo.now() - timedelta(seconds=1))
+        s.add(n)
+        await s.flush()
+        return n.id
+
+
+async def test_delivery_cut_off_by_a_restart_is_sent_again_after_its_lease(sessions, user, monkeypatch):
+    await set_webhook(sessions, user)
+    await pending(sessions, user)
+    rec = Recorder()
+
+    async def deliver(at):
+        await notifications.deliver_due(sessions, rec.transport, KEY, "", at, allow_private=True)
+
+    async def killed(*a):
+        raise asyncio.CancelledError
+
+    at = repo.now()
+    with monkeypatch.context() as m:
+        m.setattr(notifications, "_deliver", killed)
+        with pytest.raises(asyncio.CancelledError):
+            await deliver(at)
+    [n] = await notes(sessions)
+    assert (n.webhook_state, n.webhook_attempts) == (WebhookState.PENDING, 1)  # counted before it was sent
+    await deliver(at + timedelta(seconds=30))
+    assert rec.requests == []
+    await deliver(at + timedelta(minutes=3))
+    [n] = await notes(sessions)
+    assert (n.webhook_state, n.webhook_attempts, len(rec.requests)) == (WebhookState.SENT, 2, 1)
+
+
+async def test_delivery_that_keeps_ending_the_process_is_given_up(sessions, user):
+    await set_webhook(sessions, user)
+    await pending(sessions, user, attempts=len(notifications.RETRY_DELAYS) + 1)
+    rec = Recorder()
+    await notifications.deliver_due(sessions, rec.transport, KEY, "", repo.now(), allow_private=True)
+    [n] = await notes(sessions)
+    assert n.webhook_state == WebhookState.FAILED and "restarted" in n.webhook_error and rec.requests == []
+
+
+async def test_any_error_counts_as_a_failed_attempt(sessions, user):
+    await set_webhook(sessions, user)
+    await pending(sessions, user)
+    rec = Recorder(error=RuntimeError("https://h.example/secret"))
+    await notifications.deliver_due(sessions, rec.transport, KEY, "", repo.now(), allow_private=True)
+    [n] = await notes(sessions)
+    assert (n.webhook_state, n.webhook_attempts) == (WebhookState.PENDING, 1)
+    assert n.webhook_error == "The webhook could not be called (RuntimeError)." and n.webhook_next_at > repo.now()
+
+
+async def test_internationalized_and_unsendable_urls():
+    assert notifications.parse_url("https://b\u00fccher.example/hook", allow_private=False)[1] == "xn--bcher-kva.example"
+    for url in ("https://example.com/\x7f", "https://-bad-\u00fc.example/"):
+        with pytest.raises(WebhookError, match="not a valid URL"):
+            notifications.parse_url(url, allow_private=False)
+    rec = Recorder()
+    target = notifications.Target(url="https://b\u00fccher.example:8443/h", host="xn--bcher-kva.example", port=8443,
+                                  ip="203.0.113.7")
+    await notifications.post(target, {}, rec.transport)
+    assert rec.requests[0].headers["host"] == "xn--bcher-kva.example:8443"
+
+
+async def test_revision_after_a_failed_merge_notifies_again(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await finish(worker, cluster, sessions, task_id)
+    async with sessions() as s, s.begin():
+        await s.execute(update(Task).where(Task.id == task_id).values(
+            merge_state=MergeState.FAILED, merge_detail="Checks failed", merge_requested_at=repo.now()))
+    await worker.notify()
+    async with sessions() as s, s.begin():
+        await repo.revise_task(s, await s.get(Task, task_id), "please fix", "revise")
+    t = await load(sessions, task_id)
+    assert (t.merge_state, t.merge_detail) == (None, None)
+    async with sessions() as s, s.begin():
+        await s.execute(update(Task).where(Task.id == task_id).values(status=TaskStatus.NEEDS_INPUT))
+    await worker.notify()
+    assert [n.kind for n in await notes(sessions)] == ["pr_opened", "merge_failed", "needs_input"]
+
+
+async def test_running_worker_sends_webhooks_beside_its_ticks(sessions, user, cluster, git, monkeypatch):
+    worker = Worker(make_settings(notify_allow_private_hosts=True), sessions, cluster, git)
+    rec = Recorder()
+    worker.notify_transport = rec.transport
+    await set_webhook(sessions, user)
+    await pending(sessions, user)
+
+    async def stuck():
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(worker, "tick", stuck)
+    monkeypatch.setattr(worker, "run_intake_forever", stuck)
+    running = asyncio.create_task(worker.run_forever())
+    for _ in range(100):
+        if (await notes(sessions))[0].webhook_state == WebhookState.SENT:
+            break
+        await asyncio.sleep(0.05)
+    for t in (running, worker._webhook_task, worker._intake_task):
+        t.cancel()
+    assert len(rec.requests) == 1
