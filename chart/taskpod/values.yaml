@@ -68,6 +68,14 @@ git:
   githubApp:
     appId: ""
     privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
+  # Optional second App that merges, promotes and releases; sandboxes never get its token (README,
+  # "A separate App for merging"). Empty: create it on the admin page, or go without.
+  mergeApp:
+    appId: ""
+    privateKeySecretRef: ""  # existing Secret in the release namespace with key "private-key"
+  # Start no task in a repository that lacks the rulesets keeping tasks on claude/** branches and off
+  # tags. Import them everywhere first: the preflight names the repositories without them.
+  requireRulesets: false
   repoPipelines: {}      # "owner/name": wavework, or the name of one of the factories below
   # Releases admins can make on the Releases page, per repository. Needs the GitHub App to update
   # the release branch, or to create tags and releases (see README, "Merging and releases").
