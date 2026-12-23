@@ -226,7 +226,7 @@ async def delete_token(s: AsyncSession, cluster, user: User) -> None:
 async def list_accounts(s: AsyncSession, user: User) -> list[dict]:
     """The user's Claude accounts in the order runs use them (taskpod.accounts); never a token."""
     at = repo.now()
-    return [accounts.as_json(a, at) for a in await accounts.pool(s, user.id)]
+    return [accounts.as_json(a, at) for a in await accounts.saved(s, user.id)]
 
 
 async def add_account(s: AsyncSession, cluster, settings: Settings, user: User, token: str,
