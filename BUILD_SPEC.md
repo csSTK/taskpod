@@ -229,6 +229,7 @@ Postgres. All timestamps are UTC.
 | `pr_url` | text, null | |
 | `commit_sha` | text, null | |
 | `depends_on` | uuid, null, fk tasks | "Start after": the task this one waits for (same user and repository). Kept after the task is released |
+| `pr_opened_at` | timestamptz, null | When Taskpod opened the pull request |
 | `gate_failed` | bool | The PR was opened although the agent stopped at its final checks (section 9, "Draft pull requests") |
 | `dismissed_at` | timestamptz, null | When the failed task was dismissed (section 9, "Dismiss"); cleared by a new attempt |
 | `depends_pending` | text, null | `done` or `merged` while the task still waits for `depends_on`; cleared when it is released, started by hand or run again |
@@ -671,7 +672,7 @@ published chart into a local kind cluster for a trial (`--repos`, `--version`, `
 
 ### Dashboard
 
-Page **Team** (`/dashboard`, every user) and `GET /api/dashboard?days=7|30|90` (default 30): the tasks submitted in the period, by everyone. Totals: tasks (done, failed, cancelled, still active), pull requests (merged, closed unmerged, open), merge rate = merged / (merged + closed), median time from submission to the first pull request (the first attempt that ended `ok`) and to the merge, and the sum of Claude Code's API-equivalent cost of all attempts. The same per repository, per week (tasks, PRs opened, merged, cost of attempts ended that week), where tasks came from (form or API, GitHub issues, Jira), batches, automatic revisions and CI fixes, and failure reasons. Per person only for admins (`users` is `null` otherwise). Medians are nearest-rank, as on the admin page.
+Page **Team** (`/dashboard`, every user) and `GET /api/dashboard?days=7|30|90` (default 30): the tasks submitted in the period, by everyone. Totals: tasks (done, failed, cancelled, still active), pull requests (merged, closed unmerged, open), merge rate = merged / (merged + closed), median time from submission to the pull request (`tasks.pr_opened_at`, set when Taskpod opens it, also as a draft) and to the merge, and the sum of Claude Code's API-equivalent cost of all attempts. The same per repository, per week (tasks, PRs opened, merged, cost of attempts ended that week), where tasks came from (form or API, GitHub issues, Jira), batches, automatic revisions and CI fixes, and failure reasons. Per person only for admins (`users` is `null` otherwise). A failed task whose pull request is merged counts as done, as on its page. The weeks start with the one the period begins in. Medians are nearest-rank, as on the admin page.
 
 To know about merges done on GitHub, the PR watcher reads, every 15 minutes per PR and at most 40 per poll, the PRs of `done` tasks of the last 60 days that are not known to be merged or closed, for every user, and records `pr_state` and `merged_at` (GitHub's merge time).
 

@@ -170,6 +170,8 @@ class Task(Base):
     # The pull request was opened although the agent stopped at its final checks (a draft, BUILD_SPEC
     # 9). Cleared by a revision that finishes.
     gate_failed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # When Taskpod opened the pull request (the dashboard's "PRs opened" and time to PR).
+    pr_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ci_fixed_sha: Mapped[str | None] = mapped_column(Text)
     # Tasks submitted together for several repositories share this id (BUILD_SPEC 9, "Batch").
     batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)

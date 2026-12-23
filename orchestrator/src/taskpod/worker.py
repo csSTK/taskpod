@@ -920,6 +920,7 @@ class Worker:
                                    base=task.base_branch, head=task.work_branch, draft=task.gate_failed)
             try:
                 task.pr_url = await self.git.open_pull_request(spec)
+                task.pr_opened_at = now()
             except GitHostError as exc:
                 if await self._retry_git(s, task, exc):
                     return
