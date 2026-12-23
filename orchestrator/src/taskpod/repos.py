@@ -14,7 +14,6 @@ rulesets to import on GitHub (Settings > Rules > Rulesets > Import a ruleset).
 from __future__ import annotations
 
 import asyncio
-import fnmatch
 import logging
 import time
 from dataclasses import dataclass
@@ -107,10 +106,24 @@ class RepoCatalog:
     async def available(self) -> list[str]:
         """The repositories a task can be submitted for: the exact entries of git.allowedRepos and
         the installed repositories a wildcard entry covers. Without wildcards, GitHub is not asked."""
-        found = set(self.exact)
         if any(is_pattern(p) for p in self.settings.allowed_repos):
-            found |= {r for r in await self.installed() or [] if self.settings.repo_allowed(r)}
-        return sorted(found, key=str.lower)
+            return self._names(await self.installed())
+        return sorted(set(self.exact), key=str.lower)
+
+    def _names(self, installed: list[str] | None) -> list[str]:
+        """The exact entries, as configured, and the allowed installed repositories, as GitHub
+        writes them; each repository once."""
+        found = {r.lower(): r for r in installed or [] if self.settings.repo_allowed(r)}
+        found |= {r.lower(): r for r in self.exact}
+        return [found[key] for key in sorted(found)]
+
+    async def canonical(self, name: str) -> str:
+        """The one spelling of an allowed repository's name that tasks are stored with, whatever
+        case it was typed in: as `available` lists it, or as typed when GitHub cannot be asked."""
+        known = {r.lower(): r for r in self.exact}
+        if name.lower() not in known:
+            known = {r.lower(): r for r in await self.available()}
+        return known.get(name.lower(), name)
 
     async def _has_app(self) -> bool:
         """False while no GitHub App is set up (git/app_setup.py): nothing to ask GitHub then."""
@@ -127,12 +140,12 @@ class RepoCatalog:
 
     async def overview(self, preflight_report: dict | None, *, refresh: bool = False) -> Overview:
         installed = await self.installed(refresh=refresh)
-        names = set(self.exact) | {r for r in installed or [] if self.settings.repo_allowed(r)}
+        on_github = {r.lower() for r in installed or []}
         checked, checked_at = _ruleset_results(preflight_report)
-        rows = [RepoRow(name=n, installed=None if installed is None else n in installed,
-                        pipeline=self.settings.pipeline_for(n), release=self.settings.repo_releases.get(n),
-                        ruleset=checked.get(n), covered_by=self._covered_by(n))
-                for n in sorted(names, key=str.lower)]
+        rows = [RepoRow(name=n, installed=None if installed is None else n.lower() in on_github,
+                        pipeline=self.settings.pipeline_for(n), release=self.settings.release_for(n),
+                        ruleset=checked.get(n), covered_by=self.settings.allowed_by(n) or "")
+                for n in self._names(installed)]
         not_allowed = sorted((r for r in installed or [] if not self.settings.repo_allowed(r)), key=str.lower)
         patterns = [p for p in self.settings.allowed_repos if is_pattern(p)]
         owners = sorted({p.split("/", 1)[0] for p in self.settings.allowed_repos if "/" in p
@@ -140,9 +153,6 @@ class RepoCatalog:
         return Overview(app=await self.app_info(), rows=rows, not_allowed=not_allowed, patterns=patterns,
                         owners=owners, error=self._error,
                         checked_at=checked_at)
-
-    def _covered_by(self, repo: str) -> str:
-        return next((p for p in self.settings.allowed_repos if fnmatch.fnmatchcase(repo, p)), "")
 
 
 def _ruleset_results(report: dict | None) -> tuple[dict[str, list[str]], str | None]:
@@ -168,7 +178,7 @@ def rulesets(settings: Settings, repo: str, app_id: str) -> dict[str, dict]:
     push, so the App must be able to push it. That is also open to the sandbox token, which is
     the price of one-click promote (README, "Merging and releases").
     """
-    release = settings.repo_releases.get(repo)
+    release = settings.release_for(repo)
     exclude = ["refs/heads/claude/**"]
     pipeline = settings.pipeline_for(repo)
     if pipeline == "wavework":

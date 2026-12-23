@@ -293,6 +293,7 @@ def probe_checks(results: dict[str, str]) -> list[Check]:
 BRANCH_RULES_CHECK = "branch_ruleset"
 GITHUB_APP_CHECK = "github_app"
 MAX_RULE_REPOS = 30
+MAX_NAMED_REPOS = 5  # in the banner
 # A new branch outside claude/** must be covered by rules that stop the App creating and updating it.
 OUTSIDE_RULES = frozenset({"creation", "update"})
 # The default branch must not take direct pushes: an update restriction or a required pull request.
@@ -309,10 +310,11 @@ BRANCH_RULES_FIX = ("Import the repository's taskpod-sandbox and taskpod-tags ru
 def repos_to_check(settings, installed: list[str] | None) -> list[str]:
     """Allowed repositories: the exact entries of git.allowedRepos and git.repoReleases, and the
     App's installed repositories that match a wildcard entry."""
-    exact = {p for p in settings.allowed_repos if not any(ch in p for ch in "*?[")}
-    exact |= {r for r in settings.repo_releases if settings.repo_allowed(r)}
-    exact |= {r for r in installed or [] if settings.repo_allowed(r)}
-    return sorted(exact)
+    # One spelling per repository, the one the admin page shows (repos.RepoCatalog).
+    names = {r.lower(): r for r in settings.repo_releases if settings.repo_allowed(r)}
+    names |= {r.lower(): r for r in installed or [] if settings.repo_allowed(r)}
+    names |= {p.lower(): p for p in settings.allowed_repos if not any(ch in p for ch in "*?[")}
+    return sorted(names.values())
 
 
 def push_rules_problems(rules, *, tag_release: bool = False) -> list[str]:
@@ -352,7 +354,7 @@ async def check_branch_rulesets(git, settings) -> Check:
     per_repo: dict[str, list[str]] = {}
     for name in repos:
         try:
-            release = settings.repo_releases.get(name)
+            release = settings.release_for(name)
             problems = push_rules_problems(await git.push_rules(name),
                                            tag_release=bool(release and release.type == "tag"))
         except Exception as exc:
@@ -375,6 +377,12 @@ def branch_rules_warning(report: dict | None) -> str | None:
     """Banner text when the last report found repositories without the claude/** ruleset."""
     for check in (report or {}).get("checks", []):
         if check.get("name") == BRANCH_RULES_CHECK and check.get("status") != PASS:
+            bad = [name for name, problems in (check.get("repos") or {}).items() if problems]
+            if bad:
+                more = f" and {len(bad) - MAX_NAMED_REPOS} more" if len(bad) > MAX_NAMED_REPOS else ""
+                return (f"The rulesets that keep the sandbox Git token on claude/** branches are missing or incomplete "
+                        f"in {', '.join(bad[:MAX_NAMED_REPOS])}{more}, so a task there could push to other branches or "
+                        "tags. An admin can download them on the admin page (Repositories).")
             return ("Not every allowed repository has the rulesets that keep the sandbox Git token on claude/** "
                     "branches, so a task could push to other branches or tags. See the preflight report on the admin page.")
     return None
