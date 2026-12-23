@@ -25,6 +25,10 @@ from taskpod.service import ServiceError
 from taskpod.ui import routes as ui
 
 log = logging.getLogger("taskpod.app")
+# Shutdown has to fit in the pod's termination grace period (30 seconds): first open responses get
+# DRAIN_SECONDS (cli.cmd_serve), then the worker this long to finish its step.
+DRAIN_SECONDS = 5
+WORKER_STOP_SECONDS = 20
 ISOLATION_REFRESH_SECONDS = 600
 NO_APP_WARNING = ("Taskpod has no GitHub App yet, so tasks cannot run. An admin can create it on the "
                   "admin page.")
@@ -97,14 +101,22 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
             if settings.auth_mode == "local" and await local.ensure_initial_admin(s, settings.local_admin_password):
                 log.info("admin account created or its password set from the generated Secret")
             await _sync_token_flags(s)
+        worker = worker_task = None
         background = [asyncio.create_task(_refresh_isolation())]
         if run_worker and hasattr(cluster, "run_preflight"):
             background.append(asyncio.create_task(_startup_preflight()))
         if run_worker:
             from taskpod.worker import Worker
-            background.append(asyncio.create_task(Worker(settings, sessionmaker, cluster, git).run_forever()))
+            worker = Worker(settings, sessionmaker, cluster, git)
+            worker_task = asyncio.create_task(worker.run_forever())
+            background.append(worker_task)
         try:
             yield
+            if worker_task is not None:
+                # Let the step under way finish: stopped between a merge on GitHub and the commit
+                # that records it, it would be done twice or lost.
+                worker.stopping.set()
+                await asyncio.wait([worker_task], timeout=WORKER_STOP_SECONDS)
         finally:
             for t in background:
                 t.cancel()
@@ -161,6 +173,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.sessions = sessionmaker
     app.state.cluster = cluster
     app.state.git = git
+    app.state.stopping = lambda: False  # True once the server shuts down (cli.cmd_serve): open logs end
     app.state.repos = RepoCatalog(settings, git)
     app.state.notify_transport = None  # httpx transport for webhook tests; tests replace it
     app.state.isolation_mode = lambda: state["isolation"]

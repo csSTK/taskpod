@@ -7,6 +7,7 @@ one step forward. Nothing needed for correctness is held in memory.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -179,6 +180,7 @@ class Worker:
         self._last_merge_poll = 0.0
         self._last_merge_advance = 0.0
         self._git_retries: dict[tuple[uuid.UUID, int], GitRetry] = {}  # by task and attempt; in memory: a restart tries at once
+        self.stopping = asyncio.Event()  # set on shutdown: the step under way is the last one
         self.notify_transport = None  # httpx transport for webhooks; tests replace it
 
     # Loop
@@ -187,12 +189,16 @@ class Worker:
         log.info("reconcile loop started", extra={"interval": self.settings.reconcile_interval_seconds})
         # Its own loop (issue intake, watching PRs): a slow Git host or Jira must not delay task steps.
         self._intake_task = asyncio.create_task(self.run_intake_forever())
-        while True:
-            try:
-                await self.tick()
-            except Exception:
-                log.exception("reconcile tick failed")
-            await asyncio.sleep(self.settings.reconcile_interval_seconds)
+        try:
+            while not self.stopping.is_set():
+                try:
+                    await self.tick()
+                except Exception:
+                    log.exception("reconcile tick failed")
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.stopping.wait(), self.settings.reconcile_interval_seconds)
+        finally:
+            self._intake_task.cancel()
 
     async def run_intake_forever(self) -> None:
         sources = [prwatch.PRWatch(self.settings, self.sessions, self.git)]
@@ -223,6 +229,8 @@ class Worker:
         for task in pushing:
             await self._guard(task.id, self.open_pull_request)
         await self.reconcile_scopes()
+        if self.stopping.is_set():
+            return
         await self.sweep()
         await self.notify()
         if time.monotonic() - self._last_housekeeping >= self.settings.housekeeping_interval_seconds:
@@ -256,6 +264,8 @@ class Worker:
 
     async def _guard(self, task_id: uuid.UUID, step) -> None:
         """One task's error must not stop the others."""
+        if self.stopping.is_set():
+            return
         try:
             await step(task_id)
         except Exception:

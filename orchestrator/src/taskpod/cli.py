@@ -67,7 +67,7 @@ def cmd_serve(args) -> None:
 
     from taskpod.git.app_setup import AppProvider
     from taskpod.k8s.cluster import Cluster, load_config
-    from taskpod.main import create_app
+    from taskpod.main import DRAIN_SECONDS, create_app
 
     settings = _settings()
     try:
@@ -83,8 +83,13 @@ def cmd_serve(args) -> None:
         Cluster(settings.sandbox_namespace, settings.system_namespace),
         AppProvider(settings, sessionmaker),
     )
-    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True,
-                forwarded_allow_ips=forwarded_allow_ips(os.environ), log_config=None, access_log=False)
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips=forwarded_allow_ips(os.environ),
+        log_config=None, access_log=False, timeout_graceful_shutdown=DRAIN_SECONDS))
+    app.state.stopping = lambda: server.should_exit
+    server.run()
+    if not server.started:
+        sys.exit(3)  # as uvicorn.run does
 
 
 def forwarded_allow_ips(env) -> str:

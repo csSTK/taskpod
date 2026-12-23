@@ -626,7 +626,9 @@ async def task_events(request: Request, task_id: str, after: int = 0):
 async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
     last_status = None
     idle = 0
-    while not await request.is_disconnected():
+    checked = time.monotonic()
+    # On shutdown an open log must not keep the server from stopping; the browser reconnects.
+    while not request.app.state.stopping() and not await request.is_disconnected():
         async with _db(request) as s:
             rows = (await s.execute(
                 select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.id > last_id)
