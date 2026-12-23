@@ -188,10 +188,25 @@ async def reset_password(s: AsyncSession, admin: User, user: User, password: str
         raise AccountError("You cannot reset your own password here.")
     if not user.password_hash:
         raise AccountError(f"{user.subject} has no password.")
+    check_new_password(user, password)
+    user.password_hash = await hash_password_async(password)
+    tokens = await sessions.revoke_access(s, user)
+    audit(log, "password_reset", user_id=str(user.id), by=str(admin.id), api_tokens_deleted=tokens)
+
+
+def check_new_password(user: User, password: str) -> None:
+    """Whether `password` may become the user's password: AccountError if not."""
     if user.subject == "admin":
         raise AccountError("The password of admin comes from the Secret Taskpod was installed with.")
     if len(password) < MIN_PASSWORD:
         raise AccountError(f"Passwords need at least {MIN_PASSWORD} characters.")
+
+
+async def change_password(s: AsyncSession, user: User, password: str) -> None:
+    """A user sets their own new password; the caller has checked the old one (and the code). All
+    their sessions and API tokens end, `user` is read again for a new session."""
+    check_new_password(user, password)
     user.password_hash = await hash_password_async(password)
     tokens = await sessions.revoke_access(s, user)
-    audit(log, "password_reset", user_id=str(user.id), by=str(admin.id), api_tokens_deleted=tokens)
+    await s.refresh(user)
+    audit(log, "password_changed", user_id=str(user.id), api_tokens_deleted=tokens)

@@ -994,6 +994,12 @@ async def _mfa_user(request: Request, s) -> User:
     return user
 
 
+async def _password_right(request: Request, s, user: User, password) -> bool:
+    """Ask a logged-in user for their own password again; wrong ones count and wait as at login."""
+    return await local.authenticate(s, user.subject, str(password or ""), device=sessions.device(request),
+                                    address=sessions.client_address(request)) is not None
+
+
 async def _mfa_error(request: Request, message: str, status: int = 422) -> HTMLResponse:
     async with _db(request) as s:
         user = await page_user(request, s)
@@ -1067,8 +1073,7 @@ async def mfa_disable(request: Request):
     async with _db(request) as s:
         async with s.begin():
             user = await _mfa_user(request, s)
-            if await local.authenticate(s, user.subject, str(form.get("password", "")), device=sessions.device(request),
-                                        address=sessions.client_address(request)) is None:
+            if not await _password_right(request, s, user, form.get("password")):
                 error = "Wrong password."
             else:
                 await mfa.lock(s, user)
@@ -1080,6 +1085,49 @@ async def mfa_disable(request: Request):
     if error:
         return await _mfa_error(request, error)
     return back("/token#mfa")
+
+
+# Own password (auth/local.py)
+
+@router.post("/token/password")
+async def password_change(request: Request):
+    form = await _form(request)
+    new, error, status = str(form.get("new_password", "")), None, 422
+    async with _db(request) as s:
+        try:
+            async with s.begin():
+                user = await page_user(request, s)
+                if sessions.token_auth(request):
+                    raise ServiceError(403, "session_required", "Change your password from a browser session.")
+                if request.app.state.settings.auth_mode != "local" or not user.password_hash:
+                    raise ServiceError(404, "not_found", "Only local accounts have a password.")
+                local.check_new_password(user, new)  # first: a refused one must not use up a code
+                epoch = user.session_epoch
+                if not await _password_right(request, s, user, form.get("current_password")):
+                    error = "Your current password is wrong."
+                else:
+                    await mfa.lock(s, user)
+                    if user.session_epoch != epoch:  # an admin set another password or disabled the user meanwhile
+                        raise Redirect("/login")
+                    try:
+                        if mfa.enabled(user):
+                            mfa.verify(_master_key(request), user, str(form.get("code", "")))
+                    except mfa.MfaError as exc:
+                        error = str(exc)  # commit the failure counter
+                    else:
+                        await local.change_password(s, user, new)
+                        sessions.login(request, user)  # this session goes on, all others ended
+        except local.AccountError as exc:
+            error = str(exc)
+        except ServiceError as exc:
+            if exc.code not in ("too_many_attempts", "busy"):
+                raise
+            error, status = exc.message, exc.status
+    async with _db(request) as s:
+        if error:
+            return await _render_token(request, s, await page_user(request, s), password_error=error, status=status)
+        # Not page_user: the renewed session has a new CSRF token, which this request can't carry.
+        return await _render_token(request, s, await sessions.current_user(request, s), password_changed=True)
 
 
 @router.post("/token/api-tokens/{token_id}/delete")
@@ -1255,30 +1303,48 @@ async def admin_create_user(request: Request):
     return back("/admin")
 
 
-@router.post("/admin/users/{user_id}/mfa/reset")
-async def admin_reset_mfa(request: Request, user_id: str):
-    async with _db(request) as s, s.begin():
-        admin = await _admin_session(request, s)
-        target = await service.get_user(s, user_id)
-        if target.id == admin.id:  # that needs the password and a code
-            raise ServiceError(409, "own_account", "Turn off your own two-factor authentication under My token.")
-        mfa.disable(target, by=admin)
-    return back("/admin")
-
-
-@router.post("/admin/users/{user_id}/password")
-async def admin_reset_password(request: Request, user_id: str):
+async def _change_login(request: Request, change) -> HTMLResponse | RedirectResponse:
+    """Run `change(s, admin, form)`, which weakens or replaces another user's login. A local admin types
+    their own password for it, so an unattended browser is not enough; OIDC admins have none here."""
     form = await _form(request)
+    error, status = None, 422
     async with _db(request) as s:
         try:
             async with s.begin():
                 admin = await _admin_session(request, s)
-                await local.reset_password(s, admin, await service.get_user(s, user_id), str(form.get("password", "")))
+                if request.app.state.settings.auth_mode == "local" and admin.password_hash \
+                        and not await _password_right(request, s, admin, form.get("own_password")):
+                    error = "Your own password is wrong. Nothing was changed."
+                else:
+                    await change(s, admin, form)
         except local.AccountError as exc:
-            async with _db(request) as s2:
-                user = await page_user(request, s2, admin=True)
-                return await _render_admin(request, s2, user, error=str(exc), status=422)
+            error = str(exc)
+        except ServiceError as exc:
+            if exc.code not in ("too_many_attempts", "busy"):
+                raise
+            error, status = exc.message, exc.status
+    if error:
+        async with _db(request) as s:
+            user = await page_user(request, s, admin=True)
+            return await _render_admin(request, s, user, error=error, status=status)
     return back("/admin")
+
+
+@router.post("/admin/users/{user_id}/mfa/reset")
+async def admin_reset_mfa(request: Request, user_id: str):
+    async def change(s, admin: User, form) -> None:
+        target = await service.get_user(s, user_id)
+        if target.id == admin.id:  # that needs the password and a code
+            raise ServiceError(409, "own_account", "Turn off your own two-factor authentication under My token.")
+        mfa.disable(target, by=admin)
+    return await _change_login(request, change)
+
+
+@router.post("/admin/users/{user_id}/password")
+async def admin_reset_password(request: Request, user_id: str):
+    async def change(s, admin: User, form) -> None:
+        await local.reset_password(s, admin, await service.get_user(s, user_id), str(form.get("password", "")))
+    return await _change_login(request, change)
 
 
 @router.post("/admin/users/{user_id}/{action}")

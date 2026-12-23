@@ -2,6 +2,7 @@
 disabled users, admin actions, OIDC errors, the page after login, open logs, shutdown."""
 
 import asyncio
+import dataclasses
 import json
 import logging
 import time
@@ -281,7 +282,8 @@ async def test_an_admin_cannot_reset_their_own_mfa(web):
     admin = await client("root", admin=True)
     await _turn_on(admin)
     root = await get_user(app, "root")
-    assert (await admin.post(f"/admin/users/{root.id}/mfa/reset", headers=csrf(admin))).status_code == 409
+    r = await admin.post(f"/admin/users/{root.id}/mfa/reset", data={"own_password": PASSWORD}, headers=csrf(admin))
+    assert r.status_code == 409
     assert mfa.enabled(await get_user(app, "root"))
     assert "/mfa/reset" not in (await admin.get("/admin")).text
 
@@ -291,14 +293,136 @@ async def test_admin_sets_a_new_password(web):
     admin, c = await client("root", admin=True), await client("ann")
     bearer, ann = await api_token(c), await get_user(app, "ann")
     url = f"/admin/users/{ann.id}/password"
-    r = await admin.post(url, data={"password": "short"}, headers=csrf(admin))
+    new = {"password": "a new long password", "own_password": PASSWORD}
+    for wrong in ("", "wrong password!", "a new long password"):
+        r = await admin.post(url, data={**new, "own_password": wrong}, headers=csrf(admin))
+        assert r.status_code == 422 and "Your own password is wrong" in r.text
+    r = await admin.post(url, data={**new, "password": "short"}, headers=csrf(admin))
     assert r.status_code == 422 and "at least 12" in r.text
     assert (await c.get("/api/me")).status_code == 200
-    assert (await admin.post(url, data={"password": "a new long password"}, headers=csrf(admin))).status_code == 303
+    assert (await admin.post(url, data=new, headers=csrf(admin))).status_code == 303
     assert (await c.get("/api/me")).status_code == 401
     assert (await (await client()).get("/api/me", headers=bearer)).status_code == 401
     assert (await post_login(c, "ann")).status_code == 401
     await login(c, "ann", "a new long password")
+
+
+async def test_wrong_own_passwords_of_an_admin_are_slowed_down(web):
+    client, app, _ = web
+    admin = await client("root", admin=True)
+    await client("ann")
+    url = f"/admin/users/{(await get_user(app, 'ann')).id}/password"
+    data = {"password": "a new long password", "own_password": "wrong password!"}
+    for _ in range(local.FREE_ATTEMPTS):
+        assert (await admin.post(url, data=data, headers=csrf(admin))).status_code == 422
+    r = await admin.post(url, data={**data, "own_password": PASSWORD}, headers=csrf(admin))
+    assert r.status_code == 429 and "Too many wrong passwords" in r.text and 'id="users"' in r.text
+    assert (await post_login(await client(), "ann")).status_code == 200  # unchanged
+
+
+async def test_oidc_admins_have_no_own_password_to_type(sessions, cluster, git):
+    app, _ = app_for(sessions, cluster, git)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as c:
+        await make_user(sessions, "root", admin=True)
+        await make_user(sessions, "ann")
+        await login(c, "root")
+        await c.post("/api/me/accept-notice", headers=csrf(c))
+        app.state.settings = dataclasses.replace(app.state.settings, auth_mode="oidc")
+        ann = await get_user(app, "ann")
+        assert (await c.post(f"/admin/users/{ann.id}/mfa/reset", headers=csrf(c))).status_code == 303
+        assert 'id="password"' not in (await c.get("/token")).text
+        r = await c.post("/token/password", data={"current_password": PASSWORD, "new_password": NEW}, headers=csrf(c))
+        assert r.status_code == 404
+
+
+# Changing one's own password
+
+NEW = "another long password"
+
+
+def change(c, current=PASSWORD, new=NEW, **extra):
+    return c.post("/token/password", data={"current_password": current, "new_password": new, **extra}, headers=csrf(c))
+
+
+async def test_a_user_changes_their_own_password(web, caplog):
+    client, app, _ = web
+    c, other = await client("ann"), await client()
+    await login(other, "ann")
+    bearer = await api_token(c)
+    page = (await c.get("/token")).text
+    assert 'action="/token/password"' in page and "deletes all your API tokens" in page
+    for r, text in ((await change(c, current="wrong password!"), "current password is wrong"),
+                    (await change(c, new="short"), "at least 12")):
+        assert r.status_code == 422 and text in r.text
+    assert (await other.get("/api/me")).status_code == 200
+    script = await client()
+    r = await script.post("/token/password", data={"current_password": PASSWORD, "new_password": NEW}, headers=bearer)
+    assert r.status_code == 403
+    assert (await script.get("/api/me", headers=bearer)).status_code == 200
+
+    with caplog.at_level(logging.INFO, logger="taskpod.auth"):
+        r = await change(c)
+    assert r.status_code == 200 and 'id="password-changed"' in r.text
+    assert [x.api_tokens_deleted for x in caplog.records if x.message == "password_changed"] == [1]
+    c.csrf = _csrf_of(r.text)
+    assert (await c.get("/api/me")).status_code == 200  # this session goes on, with a CSRF token that works
+    assert (await c.put("/api/me/token", json={"token": CLAUDE_TOKEN}, headers=csrf(c))).status_code == 200
+    assert (await other.get("/api/me")).status_code == 401
+    assert (await script.get("/api/me", headers=bearer)).status_code == 401
+    assert (await post_login(other, "ann")).status_code == 401
+    await login(other, "ann", NEW)
+
+
+async def test_changing_the_password_needs_a_code_with_two_factor_on(web):
+    client, app, _ = web
+    c = await client("ann")
+    _, codes = await _turn_on(c)
+    assert 'name="code"' in (await c.get("/token")).text.split('action="/token/password"')[1].split("</form>")[0]
+    for code in ("", "aaaaa-aaaaa"):
+        r = await change(c, code=code)
+        assert r.status_code == 422 and "code is not right" in r.text
+    assert (await get_user(app, "ann")).mfa_failures == 2
+    assert (await change(c, new="short", code=codes[0])).status_code == 422
+    assert mfa.recovery_left(await get_user(app, "ann")) == mfa.RECOVERY_COUNT  # not used up
+    assert (await change(c, code=codes[0])).status_code == 200
+    assert (await post_login(await client(), "ann", NEW, totp=codes[1])).status_code == 200
+
+
+async def test_wrong_current_passwords_are_slowed_down(web):
+    client, *_ = web
+    c = await client("ann")
+    for _ in range(local.FREE_ATTEMPTS):
+        assert (await change(c, current="wrong password!")).status_code == 422
+    r = await change(c)
+    assert r.status_code == 429 and "Too many wrong passwords" in r.text and 'action="/token/password"' in r.text
+
+
+async def test_the_password_of_admin_only_comes_from_the_secret(web):
+    client, *_ = web
+    c = await client("admin", admin=True)
+    page = (await c.get("/token")).text
+    assert 'action="/token/password"' not in page and "comes from the Secret" in page
+    r = await change(c)
+    assert r.status_code == 422 and "comes from the Secret" in r.text
+    assert (await post_login(await client(), "admin")).status_code == 200
+
+
+async def test_a_password_set_by_an_admin_wins_over_a_change_under_way(web, monkeypatch):
+    client, app, _ = web
+    admin, c = await client("root", admin=True), await client("ann")
+    url = f"/admin/users/{(await get_user(app, 'ann')).id}/password"
+    lock = mfa.lock
+
+    async def late(s, user):  # the admin is faster, after the old password was checked
+        r = await admin.post(url, data={"password": "set by the admin", "own_password": PASSWORD}, headers=csrf(admin))
+        assert r.status_code == 303
+        await lock(s, user)
+    monkeypatch.setattr(mfa, "lock", late)
+    r = await change(c)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    monkeypatch.setattr(mfa, "lock", lock)
+    assert (await post_login(await client(), "ann", NEW)).status_code == 401
+    assert (await post_login(await client(), "ann", "set by the admin")).status_code == 200
 
 
 async def test_admin_clears_a_wrong_link(web, caplog):
