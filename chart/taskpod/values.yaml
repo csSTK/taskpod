@@ -85,7 +85,8 @@ git:
 sandbox:
   namespace: taskpod-sandbox
   runtimeClass: auto     # auto | <RuntimeClass name> | none
-  timeoutSeconds: 3600
+  timeoutSeconds: 3600       # per task, from the start of its container
+  startTimeoutSeconds: 1800  # how long a pod may take to start (scheduling, image pull) before the task fails
   maxTurns: 80
   maxParallelPerUser: 2
   waveworkTimeoutSeconds: 3600

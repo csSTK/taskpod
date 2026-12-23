@@ -6,22 +6,25 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace as NS
 
 import httpx
 import pytest
 from kubernetes import client as k8s
-from sqlalchemy import text
+from kubernetes.client.rest import ApiException
+from sqlalchemy import select, text
 
 from conftest import make_settings
 from fakes import utcnow
-from taskpod import main, preflight, worker as worker_mod
+from taskpod import main, preflight, service, worker as worker_mod
 from taskpod.config import Settings
+from taskpod.db.models import ScopeMessage, ScopeSession, User
 from taskpod.git.github import GitHubApp, api_base_for
 from taskpod.k8s import cluster as cluster_mod
 from taskpod.k8s import jobs
-from taskpod.k8s.watch import PodState, pod_state_from
+from taskpod.k8s.watch import PodState, job_state_from, pod_state_from
 from taskpod.worker import Worker
 from test_sec_jobs import PROXY, REQUIRED_ENV
 from test_web import SECRET
@@ -156,6 +159,150 @@ async def test_a_pod_that_does_not_start_says_why(sessions, user, cluster, git):
     task = await load(sessions, task_id)
     assert (task.status, task.failure_reason) == ("failed", "pod_error")
     assert "not seen running" in task.failure_detail and "Insufficient cpu" in task.failure_detail
+
+
+# The time limit counts from the container's start
+
+def _older_release(job):
+    """As a Job created before time limits counted from the container's start."""
+    job.state = replace(job.state, time_limit_seconds=None, deadline_seconds=3600)
+
+
+def _age(job, seconds):
+    job.state = replace(job.state, started_at=utcnow() - timedelta(seconds=seconds))
+
+
+def _run(cluster, name, *, waited):
+    cluster.start_pod(name)
+    job = cluster.jobs[name]
+    job.pod = replace(job.pod, started_at=job.state.started_at + timedelta(seconds=waited))
+
+
+async def test_the_deadline_counts_from_the_containers_start(sessions, user, cluster, git, monkeypatch):
+    worker = Worker(make_settings(task_timeout_seconds=3600), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    assert cluster.jobs[name].state.deadline_seconds == 1800 + 3600
+    _age(cluster.jobs[name], 1500)
+    cluster.jobs[name].pod = _pending(name, age=1500)
+    await worker.tick()
+    assert cluster.deadlines_set == []
+    _run(cluster, name, waited=1400)
+
+    async def refused(*args):
+        raise ApiException(status=403)
+    with monkeypatch.context() as m:
+        m.setattr(cluster, "set_job_deadline", refused)
+        await worker.tick()
+    assert (await load(sessions, task_id)).status == "running"  # goes on with the first deadline
+    await worker.tick()
+    await worker.tick()
+    assert cluster.deadlines_set == [(name, 1400 + 3600)]
+
+
+async def test_a_pod_that_uses_up_its_time_to_start_fails_with_the_reason(sessions, user, cluster, git):
+    worker = Worker(make_settings(start_timeout_seconds=1800), sessions, cluster, git)
+    pending, no_pod = await submit(sessions, user), await submit(sessions, user)
+    await worker.tick()
+    names = {t: (await load(sessions, t)).job_name for t in (pending, no_pod)}
+    cluster.jobs[names[pending]].pod = _pending(names[pending], age=1700)
+    for name in names.values():
+        _age(cluster.jobs[name], 1700)
+    await worker.tick()
+    assert {(await load(sessions, t)).status for t in names} == {"starting"}
+    for name in names.values():
+        _age(cluster.jobs[name], 1801)
+    await worker.tick()
+    for t, reason in ((pending, "Unschedulable: 0/3 nodes are available"), (no_pod, "created no pod")):
+        task = await load(sessions, t)
+        assert (task.status, task.failure_reason) == ("failed", "pod_error")
+        assert "did not start within 1800 seconds" in task.failure_detail and reason in task.failure_detail
+    assert cluster.jobs == {}
+
+
+async def test_a_started_pod_is_not_held_to_the_time_to_start(sessions, user, cluster, git):
+    # Seen for the first time long after its start, e.g. after an outage of the orchestrator.
+    worker = Worker(make_settings(task_timeout_seconds=3600), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    _age(cluster.jobs[name], 3000)
+    _run(cluster, name, waited=2400)
+    await worker.tick()
+    assert (await load(sessions, task_id)).status == "running"
+    assert cluster.deadlines_set == [(name, 2400 + 3600)]
+
+
+async def test_jobs_of_an_older_release_keep_their_deadline(sessions, user, cluster, git):
+    worker = Worker(make_settings(), sessions, cluster, git)
+    task_id = await submit(sessions, user)
+    await worker.tick()
+    name = (await load(sessions, task_id)).job_name
+    job = cluster.jobs[name]
+    _older_release(job)
+    _age(job, 3000)
+    job.pod = _pending(name, age=3000)
+    await worker.tick()
+    assert (await load(sessions, task_id)).status == "starting"
+    _run(cluster, name, waited=3000)
+    await worker.tick()
+    assert (await load(sessions, task_id)).status == "running" and cluster.deadlines_set == []
+
+
+def test_job_state_has_its_times():
+    created, started = utcnow() - timedelta(seconds=5), utcnow()
+
+    def obj(annotations, start_time):
+        return NS(metadata=NS(name="j", uid="u", annotations=annotations, creation_timestamp=created),
+                  spec=NS(active_deadline_seconds=5400), status=NS(conditions=None, start_time=start_time))
+    job = job_state_from(obj({jobs.ANNOTATION_TIME_LIMIT: "3600"}, started))
+    assert (job.started_at, job.deadline_seconds, job.time_limit_seconds) == (started, 5400, 3600)
+    job = job_state_from(obj(None, None))
+    assert (job.started_at, job.time_limit_seconds) == (created, None)
+
+
+async def test_the_deadline_is_patched_on_the_job():
+    calls = []
+    cluster = cluster_mod.Cluster.__new__(cluster_mod.Cluster)
+    cluster.sandbox_ns = "sandbox"
+    cluster._batch = NS(patch_namespaced_job=lambda *args, **kw: calls.append(args))
+    await cluster.set_job_deadline("j", 5000)
+    assert calls == [("j", "sandbox", {"spec": {"activeDeadlineSeconds": 5000}})]
+
+
+async def test_chat_turns_have_the_same_limits(sessions, user, cluster, git):
+    worker = Worker(make_settings(scope_timeout_seconds=900), sessions, cluster, git)
+
+    async def turn():
+        async with sessions() as s, s.begin():
+            owner = await s.get(User, user.id)
+            owner.accepted_notice_at = utcnow()
+            sc = await service.create_scope(s, make_settings(), owner, repo_name="acme/shop",
+                                             message="Plan the next step.", base_branch="main")
+        await worker.tick()
+        async with sessions() as s:
+            return sc.id, (await s.get(ScopeSession, sc.id)).job_name
+
+    async def state(sid):
+        async with sessions() as s:
+            errors = (await s.execute(select(ScopeMessage.text).where(
+                ScopeMessage.session_id == sid, ScopeMessage.role == "error"))).scalars().all()
+            return (await s.get(ScopeSession, sid)).status, errors
+
+    sid, name = await turn()
+    cluster.jobs[name].pod = _pending(name)
+    _age(cluster.jobs[name], 1000)  # longer than the turn's time limit
+    await worker.tick()
+    assert (await state(sid)) == ("running", [])
+    _run(cluster, name, waited=990)
+    await worker.tick()
+    assert cluster.deadlines_set == [(name, 990 + 900)]
+    cluster.jobs[name].pod = _pending(name)
+    _age(cluster.jobs[name], 1801)
+    await worker.tick()
+    status, [error] = await state(sid)
+    assert status == "idle" and "did not start within 1800 seconds" in error and "Insufficient cpu" in error
 
 
 # The egress proxy's address

@@ -27,6 +27,9 @@ LABEL_USER = "taskpod/user-id"
 LABEL_ATTEMPT = "taskpod/attempt"
 LABEL_KIND = "taskpod/kind"
 ANNOTATION_GIT_TOKEN_MINTED = "taskpod/git-token-minted-at"
+# On the Job: its time limit, counted from the start of the runner container. A Job without it
+# (created by an older release) has its limit counted from its creation.
+ANNOTATION_TIME_LIMIT = "taskpod/time-limit-seconds"
 
 CONTAINER = "runner"
 RUNNER_UID = 10001
@@ -221,6 +224,7 @@ def _merge_fix(task: Task) -> bool:
 def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
                  attachments: Sequence[Mounted] = ()) -> dict:
     name = sandbox_name(task)
+    time_limit = settings.timeout_for(task.pipeline)
     image = settings.image_for(task.repo, task.pipeline)
 
     # The Claude credential is a mounted file, not an environment variable (TASKPOD_MODEL_AUTH says
@@ -276,9 +280,12 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
         if factory.manifest is not None:
             plain["TASKPOD_FACTORY_MANIFEST"] = json.dumps(factory.manifest, separators=(",", ":"))
     if task.pipeline != "scope":
-        # Partial work (BUILD_SPEC 10.3): the runner stops the agent shortly before the Job's
-        # deadline, so it can still push the agent's work.
-        plain["TASKPOD_DEADLINE"] = str(int(time.time()) + settings.timeout_for(task.pipeline))
+        # Partial work (BUILD_SPEC 10.3): the runner stops the agent shortly before its time limit
+        # ends, so it can still push the agent's work. The limit counts from the runner's start.
+        # Runner images that do not know TASKPOD_TIME_LIMIT_SECONDS use TASKPOD_DEADLINE, which
+        # must not be later than the Job's deadline: counted from now, it never is.
+        plain["TASKPOD_TIME_LIMIT_SECONDS"] = str(time_limit)
+        plain["TASKPOD_DEADLINE"] = str(int(time.time()) + time_limit)
         if getattr(task, "pr_url", None):
             # A revision works on an open PR's branch: unfinished WIP commits must not land there.
             plain["TASKPOD_SAVE_PARTIAL"] = "0"
@@ -364,10 +371,13 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": name, "namespace": settings.sandbox_namespace, "labels": labels(task)},
+        "metadata": {"name": name, "namespace": settings.sandbox_namespace, "labels": labels(task),
+                     "annotations": {ANNOTATION_TIME_LIMIT: str(time_limit)}},
         "spec": {
             "backoffLimit": 0,
-            "activeDeadlineSeconds": settings.timeout_for(task.pipeline),
+            # The outer bound. Once the container runs, the loop sets it to the container's start
+            # plus the time limit (Worker._set_deadline).
+            "activeDeadlineSeconds": settings.start_timeout_seconds + time_limit,
             "ttlSecondsAfterFinished": JOB_TTL_SECONDS,
             "template": {"metadata": {"labels": labels(task)}, "spec": pod_spec},
         },

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from taskpod.k8s.jobs import ANNOTATION_TIME_LIMIT
 from taskpod.redact import clean_text
 
 
@@ -15,6 +16,9 @@ class JobState:
     failed_reason: str | None = None  # e.g. "DeadlineExceeded", "BackoffLimitExceeded"
     succeeded: bool = False
     failed_at: datetime | None = None  # when it got its failed_reason
+    started_at: datetime | None = None  # when the Job controller took it up: its deadline counts from here
+    deadline_seconds: int | None = None  # spec.activeDeadlineSeconds
+    time_limit_seconds: int | None = None  # from the container's start; None: a Job of an older release
 
 
 @dataclass(frozen=True)
@@ -62,8 +66,12 @@ def job_state_from(obj) -> JobState:
             failed_at = getattr(cond, "last_transition_time", None)
         elif cond.type == "Complete":
             succeeded = True
+    limit = (obj.metadata.annotations or {}).get(ANNOTATION_TIME_LIMIT, "")
     return JobState(name=obj.metadata.name, uid=obj.metadata.uid, failed_reason=failed_reason,
-                    succeeded=succeeded, failed_at=failed_at)
+                    succeeded=succeeded, failed_at=failed_at,
+                    started_at=(obj.status.start_time if obj.status else None) or obj.metadata.creation_timestamp,
+                    deadline_seconds=obj.spec.active_deadline_seconds,
+                    time_limit_seconds=int(limit) if limit.isdigit() else None)
 
 
 def pod_state_from(obj, container: str) -> PodState:

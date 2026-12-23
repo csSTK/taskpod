@@ -124,7 +124,7 @@ def test_job_manifest_follows_spec():
     assert m["metadata"]["name"] == "taskpod-task-12345678-2"
     spec = m["spec"]
     assert spec["backoffLimit"] == 0
-    assert spec["activeDeadlineSeconds"] == 3600
+    assert spec["activeDeadlineSeconds"] == 1800 + 3600
     assert spec["ttlSecondsAfterFinished"] == 86400  # longer than an outage of the orchestrator
     pod = spec["template"]["spec"]
     assert pod["restartPolicy"] == "Never"
@@ -164,7 +164,12 @@ def _env(manifest: dict) -> dict:
 
 def test_job_manifest_deadline_and_partial_work():
     before = int(time.time())
-    env = _env(jobs.job_manifest(_task(), make_settings(task_timeout_seconds=1800), runtime_class=None))
+    manifest = jobs.job_manifest(_task(), make_settings(task_timeout_seconds=1800, start_timeout_seconds=600),
+                                 runtime_class=None)
+    env = _env(manifest)
+    assert manifest["spec"]["activeDeadlineSeconds"] == 2400
+    assert env["TASKPOD_TIME_LIMIT_SECONDS"] == manifest["metadata"]["annotations"][jobs.ANNOTATION_TIME_LIMIT] == "1800"
+    # For runner images that only know this one: never later than the Job's deadline.
     assert before + 1800 <= int(env["TASKPOD_DEADLINE"]) <= int(time.time()) + 1800
     assert "TASKPOD_CONTINUE_BRANCH" not in env and "TASKPOD_SAVE_PARTIAL" not in env
     # Continuing on partial work uses the same variable as a revision.

@@ -93,6 +93,7 @@ spec:
             {{- end }}
             - {name: TASKPOD_TASK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.timeoutSeconds | quote }}}
             - {name: TASKPOD_WAVEWORK_TIMEOUT_SECONDS, value: {{ .Values.sandbox.waveworkTimeoutSeconds | quote }}}
+            - {name: TASKPOD_START_TIMEOUT_SECONDS, value: {{ .Values.sandbox.startTimeoutSeconds | quote }}}
             - {name: TASKPOD_MAX_TURNS, value: {{ .Values.sandbox.maxTurns | quote }}}
             - {name: TASKPOD_SCOPE_TIMEOUT_SECONDS, value: {{ .Values.sandbox.scopeTimeoutSeconds | quote }}}
             - {name: TASKPOD_SCOPE_MAX_TURNS, value: {{ .Values.sandbox.scopeMaxTurns | quote }}}

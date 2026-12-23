@@ -159,7 +159,8 @@ All orchestrator settings come from environment variables, set by the chart.
 | `TASKPOD_SANDBOX_NAMESPACE` | Namespace for Jobs | `taskpod-sandbox` |
 | `TASKPOD_RUNNER_IMAGE` | Runner image reference | from chart |
 | `TASKPOD_RUNTIME_CLASS` | `auto`, a RuntimeClass name, or `none` | `auto` |
-| `TASKPOD_TASK_TIMEOUT_SECONDS` | Hard limit per task | `3600` |
+| `TASKPOD_TASK_TIMEOUT_SECONDS` | Hard limit per task, from the start of its container | `3600` |
+| `TASKPOD_START_TIMEOUT_SECONDS` | How long a pod may take to start before its task fails | `1800` |
 | `TASKPOD_MAX_TURNS` | Max agent turns per task | `80` |
 | `TASKPOD_MAX_PARALLEL_PER_USER` | Running tasks per user | `2` |
 | `TASKPOD_EGRESS_PROXY_URL` | Proxy URL injected into sandboxes | from chart |
@@ -442,7 +443,7 @@ Toolchain images, published with every release from `runner/images/<name>/Docker
 
 One Job per attempt in `taskpod-sandbox`, name `taskpod-task-<short id>-<attempt>`, so a requeued task never collides with its earlier Job and runs stay distinct in logs.
 
-- `backoffLimit: 0`, `activeDeadlineSeconds`: the timeout of the task's pipeline (`TASKPOD_TASK_TIMEOUT_SECONDS` for `plain`, `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` for `wavework`), `ttlSecondsAfterFinished: 86400` (a finished Job keeps its result through an outage of the orchestrator; normally the loop deletes it within seconds). The limit counts from the Job's creation. A pod that has not started after 2 minutes gets a line with the reason in the task's log; one never seen running by the limit fails the task with `pod_error`, not `timeout`.
+- `backoffLimit: 0`, `activeDeadlineSeconds`: `TASKPOD_START_TIMEOUT_SECONDS` plus the timeout of the task's pipeline (`TASKPOD_TASK_TIMEOUT_SECONDS` for `plain`, `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` for `wavework`), `ttlSecondsAfterFinished: 86400` (a finished Job keeps its result through an outage of the orchestrator; normally the loop deletes it within seconds). The time limit counts from the start of the runner container: once the loop sees it run, it patches `activeDeadlineSeconds` to the time the pod waited plus the timeout (the timeout is kept in the Job annotation `taskpod/time-limit-seconds`; a Job without it keeps its deadline). A pod that has not started after 2 minutes gets a line with the reason in the task's log; one that has not started within `TASKPOD_START_TIMEOUT_SECONDS` fails the task with `pod_error` and that reason.
 - `restartPolicy: Never`, `automountServiceAccountToken: false`.
 - `runtimeClassName`: per section 12.
 - Security context: `runAsNonRoot: true`, `runAsUser: 10001`, `allowPrivilegeEscalation: false`, drop all capabilities, `seccompProfile: RuntimeDefault`.
@@ -459,7 +460,7 @@ Environment, from a per-task Secret with the same name as the Job that has an `o
 | `HTTPS_PROXY`, `HTTP_PROXY` | `TASKPOD_EGRESS_PROXY_URL` |
 | `NO_PROXY` | `localhost,127.0.0.1,::1` |
 
-Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_CONTINUE_BRANCH` (only when `tasks.continue_branch` is set), `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`, `TASKPOD_DEADLINE` (Unix time at which `activeDeadlineSeconds` ends), `TASKPOD_SAVE_PARTIAL=0` for a task with a PR (a revision), and `TASKPOD_MERGE_BASE=1` with `TASKPOD_PIPELINE=plain` for a merge fix attempt (section 9).
+Plain environment (not secret): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (verify both names against the current Claude Code settings reference), `TASKPOD_PIPELINE`, `TASKPOD_REPO`, `TASKPOD_GIT_HOST`, `TASKPOD_BASE_BRANCH`, `TASKPOD_WORK_BRANCH`, `TASKPOD_CONTINUE_BRANCH` (only when `tasks.continue_branch` is set), `TASKPOD_MAX_TURNS`, `TASKPOD_TITLE`, `TASKPOD_GIT_AUTHOR_NAME`, `TASKPOD_GIT_AUTHOR_EMAIL`, `TASKPOD_TIME_LIMIT_SECONDS` (the timeout; the runner counts it from its own start), `TASKPOD_DEADLINE` (Job creation plus the timeout as a Unix time, for runner images that do not know the former), `TASKPOD_SAVE_PARTIAL=0` for a task with a PR (a revision), and `TASKPOD_MERGE_BASE=1` with `TASKPOD_PIPELINE=plain` for a merge fix attempt (section 9).
 
 `terminationGracePeriodSeconds: 20`: enough for the runner to push partial work on SIGTERM (section 10.3), short enough that a cancelled task's pod is gone within 30 seconds.
 
@@ -516,7 +517,7 @@ Additional entrypoint rules:
 - Write the stream-JSON output to a file and derive the result code from the final result event (its subtype and error text) with `jq`, not from the exit code. Capture a real sample of each failure during M1 and keep the samples as test fixtures.
 - The termination message is limited to 4096 bytes by Kubernetes. Truncate the summary by bytes, not characters.
 - Partial work. Once the agent has started, every failure keeps its work: commit the whole working tree as `WIP (taskpod): <TASKPOD_TITLE>` (body: the reason, "No pull request was opened", the `Task:` trailer; commit hooks skipped) and push it to `TASKPOD_WORK_BRANCH`, never to any other branch and never with force. No PR is opened. Write the result before the push, so it survives a kill during the push. Skipped when `TASKPOD_SAVE_PARTIAL=0`.
-- Time limit. Stop the agent `TASKPOD_SAVE_RESERVE_SECONDS` (default 120) before `TASKPOD_DEADLINE`, save the partial work and exit with `timeout`, so the work is saved before the Job deadline kills the pod.
+- Time limit. Stop the agent `TASKPOD_SAVE_RESERVE_SECONDS` (default 120) before the time limit ends (`TASKPOD_TIME_LIMIT_SECONDS` after the runner's start, which replaces `TASKPOD_DEADLINE`; without it `TASKPOD_DEADLINE` counts), save the partial work and exit with `timeout`, so the work is saved before the Job deadline kills the pod.
 - SIGTERM (deadline, cancel, node drain): stop the agent, save the partial work with one push attempt of at most 10 seconds, write the result (`timeout` near the deadline, otherwise `error`) and exit within the termination grace period. Long steps run in the background with `wait`, so the handler starts at once. Once the finished work is pushed, `ok` is written before anything else happens (the bead push, `factory_after_push`), and a SIGTERM no longer changes it.
 - Network limits. A Git call that hears nothing from the remote for `TASKPOD_GIT_STALL_SECONDS` (default 300) is given up and counts as a failed try; one that still moves may take `TASKPOD_GIT_TIMEOUT_SECONDS` (default 3600), never past `TASKPOD_DEADLINE` minus 30 seconds. One try of the bead push takes at most 5 minutes.
 - Git LFS and submodules are not supported: LFS files stay pointers and submodule directories stay empty. The runner logs a warning and tells the agent when a repository uses them. An image with `git-lfs` configured (`filter.lfs.clean`) gets no LFS warning.
@@ -696,7 +697,7 @@ Saved task forms (`task_templates`: owner, name unique per owner, title, prompt,
 
 A user can talk the next task through with an agent before the task exists (page **Scope**). The agent reads the repository and keeps a task draft up to date: title, scope, out of scope, decisions, open questions and the full task text. **Create task** turns the draft (optionally edited) into a normal task and closes the chat. A chat can be closed at any time, also while the agent answers: its sandbox is then deleted and the answer dropped. It offers "Start after" and the overlap warning like the task form. The aim is a task text complete enough that the run does not stop with questions.
 
-- **One Job per agent turn.** Sending a message queues a turn. The worker runs it like a task with pipeline `scope`: Job `taskpod-scope-<id>-<turn>`, the submitter's Claude token, the plain runner image, the same isolation, egress proxy and Pod Security settings, `activeDeadlineSeconds` = `TASKPOD_SCOPE_TIMEOUT_SECONDS` (900) and `--max-turns` = `TASKPOD_SCOPE_MAX_TURNS` (40). The Job and its Secret are deleted when the turn ends.
+- **One Job per agent turn.** Sending a message queues a turn. The worker runs it like a task with pipeline `scope`: Job `taskpod-scope-<id>-<turn>`, the submitter's Claude token, the plain runner image, the same isolation, egress proxy and Pod Security settings, a time limit of `TASKPOD_SCOPE_TIMEOUT_SECONDS` (900) with the same time to start as a task and `--max-turns` = `TASKPOD_SCOPE_MAX_TURNS` (40). The Job and its Secret are deleted when the turn ends.
 - **Read-only.** The Git token is an installation token with `contents: read` only. The runner clones the base branch, disables the edit tools (`Edit`, `Write`, `NotebookEdit`, `AskUserQuestion`) and never pushes.
 - **Stateless sandbox.** Each turn's prompt holds the instructions, the whole conversation and the current draft. Of a conversation over 300,000 bytes it holds the first message and the newest ones, and says how many are left out. The agent ends its final message with one line `TASKPOD_SCOPE {"reply", "options", "draft"}`, which the runner prints and the worker reads from the pod log. Without a readable marker, the final message becomes the reply and the draft stays as it was. A draft holds up to 100,000 characters of task text (as a task's prompt does) and 12 entries per list; when more was sent, an `error` message in the chat names what was cut.
 - **Limits.** One running turn per user (`scope_max_parallel_per_user`, 1); further turns wait as `queued`. A failed turn (timeout, rejected token, plan limit, clone failure, a sandbox the cluster refuses) becomes an error message in the chat; the user can send again.
@@ -780,6 +781,7 @@ sandbox:
   namespace: taskpod-sandbox
   runtimeClass: auto
   timeoutSeconds: 3600
+  startTimeoutSeconds: 1800
   maxTurns: 80
   maxParallelPerUser: 2
   waveworkTimeoutSeconds: 3600
