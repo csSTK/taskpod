@@ -142,13 +142,13 @@ def resources_from(settings: Settings) -> dict:
 
 # The egress proxy's address, resolved by the orchestrator: sandboxes get no DNS (the
 # NetworkPolicy admits only the proxy, so DNS lookups cannot carry data out), so the proxy's
-# host name reaches them as a hostAliases entry. Cached; a Service keeps its ClusterIP. A failed
-# lookup is cached briefly, and a lookup that hangs is given up after a few seconds, so Job
-# creation never waits long on DNS.
+# host name reaches them as a hostAliases entry. Cached; a Service keeps its ClusterIP, so
+# after a failed lookup the last known address stays in use. A failure is cached briefly, and a
+# lookup that hangs is given up after a few seconds, so Job creation never waits long on DNS.
 PROXY_ADDRESS_TTL_SECONDS = 300
 PROXY_ADDRESS_FAILED_TTL_SECONDS = 30
 PROXY_RESOLVE_TIMEOUT_SECONDS = 3
-_proxy_address_cache: dict[str, tuple[float, str | None]] = {}
+_proxy_address_cache: dict[str, tuple[float, bool, str | None]] = {}  # host -> (looked up at, failed, address)
 _resolver_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="taskpod-resolve")
 
 
@@ -174,8 +174,8 @@ def _resolve_with_timeout(host: str) -> str | None:
 
 def proxy_host_aliases(proxy_url: str) -> list[dict]:
     """A hostAliases entry that maps the proxy URL's host name to its address, or [] for no
-    proxy, an IP literal, or a name that does not resolve (then the pod needs cluster DNS:
-    fine with egress.networkPolicies off, a failing task with them on, so it is logged)."""
+    proxy, an IP literal, or a name that never resolved (then the pod needs cluster DNS:
+    fine with egress.networkPolicies off; with them on see proxy_unresolved)."""
     host = urlparse(proxy_url).hostname if proxy_url else None
     if not host:
         return []
@@ -186,19 +186,29 @@ def proxy_host_aliases(proxy_url: str) -> list[dict]:
         pass
     now = time.monotonic()
     cached = _proxy_address_cache.get(host)
-    if cached is not None:
-        ttl = PROXY_ADDRESS_TTL_SECONDS if cached[1] else PROXY_ADDRESS_FAILED_TTL_SECONDS
-        if now - cached[0] > ttl:
-            cached = None
-    if cached is None:
-        cached = (now, _resolve_with_timeout(host))
-        _proxy_address_cache[host] = cached
-        if cached[1] is None:
-            log.warning("egress proxy %s does not resolve; task pods need cluster DNS to reach it", host)
-    address = cached[1]
-    if address is None:
+    if cached is None or now - cached[0] > (PROXY_ADDRESS_FAILED_TTL_SECONDS if cached[1] else PROXY_ADDRESS_TTL_SECONDS):
+        address = _resolve_with_timeout(host)
+        failed = address is None
+        if failed:
+            address = cached[2] if cached else None
+            log.warning("egress proxy %s does not resolve; %s", host,
+                        f"using its last address {address}" if address else "task pods need cluster DNS to reach it")
+        cached = _proxy_address_cache[host] = (now, failed, address)
+    if cached[2] is None:
         return []
-    return [{"ip": address, "hostnames": [host]}]
+    return [{"ip": cached[2], "hostnames": [host]}]
+
+
+def proxy_unresolved(settings: Settings) -> bool:
+    """Whether a task pod could not reach the egress proxy now: its name does not resolve here, and
+    the NetworkPolicies keep the pod from asking DNS itself."""
+    if not settings.network_policies or not settings.egress_proxy_url:
+        return False
+    try:
+        ipaddress.ip_address(urlparse(settings.egress_proxy_url).hostname or "")
+        return False
+    except ValueError:
+        return not proxy_host_aliases(settings.egress_proxy_url)
 
 
 def _merge_fix(task: Task) -> bool:

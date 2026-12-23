@@ -325,6 +325,7 @@ class Settings:
     github_app_private_key: str
     allowed_repos: tuple[str, ...]
     runner_image: str
+    git_api_host: str = ""  # the API's host where it differs from git_host ("": see git.github.api_base_for)
     model_auth: str = "subscription"
     git_provider: str = "github"
     system_namespace: str = "taskpod-system"
@@ -340,6 +341,8 @@ class Settings:
     max_parallel_per_user: int = 2
     wavework_max_parallel_per_user: int = 1
     egress_proxy_url: str = ""
+    # egress.networkPolicies: sandboxes have no DNS, so a task pod needs the proxy's address.
+    network_policies: bool = False
     image_pull_secrets: list[str] = field(default_factory=list)
     pipeline_default: str = "plain"
     repo_pipelines: dict[str, str] = field(default_factory=dict)
@@ -445,6 +448,7 @@ class Settings:
             database_url=_required(env, "TASKPOD_DATABASE_URL"),
             master_key=_required(env, "TASKPOD_MASTER_KEY"),
             git_host=env.get("TASKPOD_GIT_HOST", "github.com") or "github.com",
+            git_api_host=env.get("TASKPOD_GIT_API_HOST", "").strip(),
             github_app_id=github_app_id,
             github_app_private_key=github_app_key,
             allowed_repos=allowed_repos,
@@ -463,6 +467,7 @@ class Settings:
             max_parallel_per_user=_int(env, "TASKPOD_MAX_PARALLEL_PER_USER", 2),
             wavework_max_parallel_per_user=_int(env, "TASKPOD_WAVEWORK_MAX_PARALLEL_PER_USER", 1),
             egress_proxy_url=env.get("TASKPOD_EGRESS_PROXY_URL", ""),
+            network_policies=_bool(env, "TASKPOD_NETWORK_POLICIES", False),
             image_pull_secrets=pull_secret_names(env.get("TASKPOD_IMAGE_PULL_SECRETS", "")),
             pipeline_default=pipeline_default,
             repo_pipelines=repo_pipelines,
@@ -503,7 +508,7 @@ class Settings:
                 for repo, repo_vars in _json_object(env, "TASKPOD_SANDBOX_REPO_ENV").items()
             },
             branch_retention_days=_int(env, "TASKPOD_BRANCH_RETENTION_DAYS", 7),
-            event_retention_days=_int(env, "TASKPOD_EVENT_RETENTION_DAYS", 30),
+            event_retention_days=_int(env, "TASKPOD_EVENT_RETENTION_DAYS", 30, minimum=0),
             needs_input_days=_int(env, "TASKPOD_NEEDS_INPUT_DAYS", 14),
             housekeeping_interval_seconds=_int(env, "TASKPOD_HOUSEKEEPING_INTERVAL_SECONDS", 300),
             plan_limit_retry_seconds=_int(env, "TASKPOD_PLAN_LIMIT_RETRY_SECONDS", 3600),

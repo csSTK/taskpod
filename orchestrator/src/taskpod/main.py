@@ -26,6 +26,8 @@ from taskpod.ui import routes as ui
 
 log = logging.getLogger("taskpod.app")
 ISOLATION_REFRESH_SECONDS = 600
+# The startup preflight, and again when its probe pod did not report (e.g. a slow first image pull).
+PREFLIGHT_DELAYS = (10, 300, 900)
 NO_APP_WARNING = ("Taskpod has no GitHub App yet, so tasks cannot run. An admin can create it on the "
                   "admin page.")
 # The largest request a client may send. The largest real one is a chat message with
@@ -89,7 +91,7 @@ async def _plain(send, status: int, body: bytes) -> None:
 def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: bool | None = None) -> FastAPI:
     settings.require_web()
     run_worker = settings.run_worker if start_worker is None else start_worker
-    state: dict = {"isolation": None, "preflight": None}
+    state: dict = {"isolation": None, "preflight": None, "worker": None}
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -102,7 +104,8 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
             background.append(asyncio.create_task(_startup_preflight()))
         if run_worker:
             from taskpod.worker import Worker
-            background.append(asyncio.create_task(Worker(settings, sessionmaker, cluster, git).run_forever()))
+            state["worker"] = Worker(settings, sessionmaker, cluster, git)
+            background.append(asyncio.create_task(state["worker"].run_forever()))
         try:
             yield
         finally:
@@ -149,12 +152,16 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     async def _startup_preflight():
         # The full preflight (sandbox access, NetworkPolicy, egress proxy) needs the installed
         # chart, so it runs once the orchestrator is up, and again on demand from the admin page.
-        await asyncio.sleep(10)
-        try:
-            state["preflight"] = await cluster.run_preflight(git=git, settings=settings)
-            log.info("preflight finished", extra={"ok": state["preflight"]["ok"]})
-        except Exception:
-            log.exception("preflight failed to run")
+        for delay in PREFLIGHT_DELAYS:
+            await asyncio.sleep(delay)
+            try:
+                state["preflight"] = await cluster.run_preflight(git=git, settings=settings)
+                log.info("preflight finished", extra={"ok": state["preflight"]["ok"]})
+            except Exception:
+                log.exception("preflight failed to run")
+                continue
+            if preflight.networkpolicy_status(state["preflight"]) != preflight.UNKNOWN:
+                return
 
     app = FastAPI(title="Taskpod", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
@@ -225,6 +232,10 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
 
     @app.get("/healthz")
     async def healthz():
+        # Only a stuck reconcile loop: a restart helps there, but not when Postgres or GitHub is down.
+        if state["worker"] is not None and state["worker"].stalled:
+            log.error("the reconcile loop is stuck")
+            return JSONResponse({"ok": False, "message": "the reconcile loop is stuck"}, status_code=503)
         return {"ok": True}
 
     @app.get("/readyz")
@@ -247,10 +258,11 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
 
 
 def _egress_warning(report: dict | None) -> str | None:
-    if not report:
-        return None
-    for check in report.get("checks", []):
-        if check.get("name") == "networkpolicy_enforced" and check.get("status") != "pass":
-            return ("This cluster does not enforce NetworkPolicy. Sandboxes use the egress proxy, "
-                    "but a pod could bypass it.")
+    status = preflight.networkpolicy_status(report)
+    if status == preflight.UNKNOWN:
+        return ("The preflight could not check whether this cluster enforces NetworkPolicy: its probe pod did not "
+                "report. An admin can see why and run it again on the admin page.")
+    if status not in (None, preflight.PASS):
+        return ("This cluster does not enforce NetworkPolicy. Sandboxes use the egress proxy, "
+                "but a pod could bypass it.")
     return None

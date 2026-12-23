@@ -96,7 +96,9 @@ Install-time checks stop the install with a message that names the check and the
 missing values, a GitHub App ID without its key Secret, a missing default StorageClass and an unknown ingress
 class. A pre-install hook also checks the Kubernetes version, DNS for the Git host, and outbound
 HTTPS to `api.anthropic.com`. The orchestrator then runs the full preflight, which adds sandbox
-permissions, NetworkPolicy enforcement and the egress proxy. The results appear on the Admin page.
+permissions, NetworkPolicy enforcement and the egress proxy. For the last two it starts a short pod in
+the sandbox namespace, in the RuntimeClass tasks get; when that pod does not report, NetworkPolicy
+enforcement shows as `unknown` and the check runs again twice. The results appear on the Admin page.
 
 An ingress without `ingress.tls` is refused, because sign-in and saved tokens would cross the network
 unencrypted. If TLS ends in front of the ingress (for example at a load balancer), set
@@ -432,6 +434,13 @@ them out.
   suspiciously, the user should revoke the token and save a new one.
 - **The Git token is narrower:** one repository, `contents: write` only, refreshed only while the
   task runs, expiring within an hour, and limited by the `claude/**` ruleset.
+- **Your repository's CI is outside the sandbox.** A push to `claude/**` or its pull request starts
+  the repository's own workflows. They run the branch's code (tests, package scripts, Makefiles) on
+  GitHub's runners, where the egress allowlist does not apply, with whatever secrets those jobs get. This holds
+  without the App's Workflows permission too. For such branches, keep CI free of secrets and give
+  its `GITHUB_TOKEN` read-only permissions; put jobs that need secrets behind an
+  [environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+  with required reviewers, or run them only on your base branches (`on.push.branches`).
 - Only let Taskpod work on repositories, issues and inputs whose authors you trust as much as the
   people who submit tasks.
 
@@ -453,7 +462,15 @@ there.
   the tasks themselves stay.
 - **Upgrades:** `helm upgrade` keeps the generated master key, session secret and passwords, so saved
   tokens and sessions keep working. With GitOps, use `secrets.existingSecret` (see
-  [Generated secrets](#generated-secrets-helm-template-and-gitops)).
+  [Generated secrets](#generated-secrets-helm-template-and-gitops)). Running tasks go on during an
+  upgrade. The egress proxy and Postgres restart only when an upgrade changes them (a new image, or
+  another allowlist). When the proxy restarts, open connections of running tasks get two minutes to finish.
+- **Rollback:** `helm rollback` works across database migrations: an older version that finds a newer
+  schema leaves it as it is and starts. This needs a target version newer than 0.2.18. 0.2.18 and older stop in
+  the `migrate` init container (`Can't locate revision`) when a later version has migrated the
+  database; go forward to a fixed version instead, or restore a database backup from before the upgrade.
+- **Health:** `/readyz` fails while Postgres cannot be reached. `/healthz` (the liveness probe) fails
+  when the reconcile loop has hung for 30 minutes, so Kubernetes restarts the orchestrator.
 - **Uninstall:** `helm uninstall taskpod -n taskpod-system` removes everything, including users'
   token Secrets, except the Postgres volume claim and the Secret `taskpod-generated`. To delete
   them too, run `kubectl -n taskpod-system delete pvc -l app.kubernetes.io/component=postgres` and

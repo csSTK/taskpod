@@ -31,6 +31,8 @@ class PodState:
     # ephemeral-storage." Set when the kubelet ended the whole pod, not just the container.
     reason: str | None = None
     message: str | None = None
+    created_at: datetime | None = None
+    pending_message: str | None = None  # not scheduled: the scheduler's message; waiting_reason has its reason
 
     def pod_note(self) -> str:
         """" Pod <reason>: <message>." for failure details, "" when Kubernetes gave no reason."""
@@ -62,7 +64,8 @@ def job_state_from(obj) -> JobState:
 
 def pod_state_from(obj, container: str) -> PodState:
     status = obj.status
-    pod = {"reason": getattr(status, "reason", None) or None, "message": getattr(status, "message", None) or None}
+    pod = {"reason": getattr(status, "reason", None) or None, "message": getattr(status, "message", None) or None,
+           "created_at": getattr(obj.metadata, "creation_timestamp", None)}
     for cs in status.container_statuses or []:
         if cs.name != container:
             continue
@@ -84,6 +87,10 @@ def pod_state_from(obj, container: str) -> PodState:
         if state and state.waiting:
             return PodState(name=obj.metadata.name, phase=status.phase, waiting_reason=state.waiting.reason,
                             **pod)
+    for cond in getattr(status, "conditions", None) or []:
+        if cond.type == "PodScheduled" and cond.status == "False":
+            return PodState(name=obj.metadata.name, phase=status.phase or "Pending",
+                            waiting_reason=cond.reason or "Unschedulable", pending_message=cond.message, **pod)
     return PodState(name=obj.metadata.name, phase=status.phase or "Pending", **pod)
 
 

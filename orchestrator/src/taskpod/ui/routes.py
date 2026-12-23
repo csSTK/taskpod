@@ -1164,7 +1164,8 @@ async def admin_github_app_callback(request: Request, code: str = "", state: str
                 raise ServiceError(409, "app_exists", "Taskpod already has a GitHub App.")
             try:
                 created = await app_setup.convert(request.app.state.settings.git_host, code,
-                                                  getattr(request.app.state, "github_http", None))
+                                                  getattr(request.app.state, "github_http", None),
+                                                  api_host=request.app.state.settings.git_api_host)
             except app_setup.SetupError as exc:
                 raise ServiceError(502, "app_setup_failed", str(exc)) from None
             await git.save(s, app_id=created["app_id"], slug=created["slug"], html_url=created["html_url"],

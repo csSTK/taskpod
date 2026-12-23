@@ -21,7 +21,7 @@ PEM = "-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n-----END PRIVATE KEY-----\n"
 
 
 def fake_factory(created: list):
-    def factory(app_id, key, host):
+    def factory(app_id, key, host, *, api_host):
         git = FakeGit()
         created.append((app_id, key, host, git))
         return git

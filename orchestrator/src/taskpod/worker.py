@@ -58,6 +58,9 @@ PLAN_LIMIT_MARGIN = timedelta(seconds=60)
 PLAN_LIMIT_MAX_WAIT = timedelta(days=8)
 GIT_RETRY_SECONDS = 1800  # how long a task step waits for a Git host that is down
 GIT_RETRY_MAX_PAUSE = 300
+STALL_SECONDS = 1800  # the loop counts as stuck after this long without finishing any step (healthz)
+PENDING_NOTE_SECONDS = 120  # a pod that has not started by then gets a line in the task's log
+PENDING_EVENT = "the sandbox pod has not started yet"  # task_events line prefix
 SWITCH_EVENT = "plan limit of Claude account"  # a run moved on to the user's next account
 
 STAGE_RUNNER = "runner"
@@ -179,6 +182,8 @@ class Worker:
         self._last_merge_poll = 0.0
         self._last_merge_advance = 0.0
         self._git_retries: dict[tuple[uuid.UUID, int], GitRetry] = {}  # by task and attempt; in memory: a restart tries at once
+        self._proxy_waits: set[tuple[uuid.UUID, int]] = set()  # tasks told that the egress proxy does not resolve
+        self._progress_at = time.monotonic()
         self.notify_transport = None  # httpx transport for webhooks; tests replace it
 
     # Loop
@@ -192,7 +197,18 @@ class Worker:
                 await self.tick()
             except Exception:
                 log.exception("reconcile tick failed")
+            self._progress()
             await asyncio.sleep(self.settings.reconcile_interval_seconds)
+
+    def _progress(self) -> None:
+        """Called after every step of a tick, so a long tick that still gets on never looks stuck."""
+        self._progress_at = time.monotonic()
+
+    @property
+    def stalled(self) -> bool:
+        """Whether the loop hangs in one step. Every outside call has a timeout, so a single step
+        takes minutes at worst; /healthz fails then and the kubelet restarts the pod."""
+        return time.monotonic() - self._progress_at > STALL_SECONDS
 
     async def run_intake_forever(self) -> None:
         sources = [prwatch.PRWatch(self.settings, self.sessions, self.git)]
@@ -260,6 +276,7 @@ class Worker:
             await step(task_id)
         except Exception:
             log.exception("reconcile step failed", extra={"task_id": str(task_id), "step": step.__name__})
+        self._progress()
 
     # Step 0: waiting -> queued, for tasks that start after another task (BUILD_SPEC 9). Only
     # tasks with a pending dependency: other `waiting` tasks are left alone.
@@ -292,6 +309,7 @@ class Worker:
                     except GitHostError as exc:
                         log.warning("checking a pull request failed", extra={"pr_url": pr_url, "error": str(exc)})
                         merged[pr_url] = False
+                    self._progress()
                 if not merged[pr_url]:
                     continue
             ready.append(task_id)
@@ -521,6 +539,8 @@ class Worker:
                     task.status = TaskStatus.RUNNING
                     await usage.pod_started(s, task, pod.started_at or now())
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "running", Redactor())
+                elif task.status == TaskStatus.STARTING:
+                    await self._note_pending(s, task, pod)
 
             if job.failed_reason == "DeadlineExceeded":
                 # The runner saves partial work on SIGTERM: read its result while the pod is there.
@@ -533,6 +553,11 @@ class Worker:
                     return  # still within its termination grace period
                 saved = await self._check_partial_branch(s, task)
                 timeout = self.settings.timeout_for(task.pipeline)
+                if task.status == TaskStatus.STARTING and not saved:  # never seen running
+                    await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
+                                       f"The sandbox pod was not seen running within the time limit of {timeout} seconds."
+                                       f"{await self._last_pending_note(s, task)}")
+                    return
                 await self._time_limit(s, task, saved, f"The task ran longer than {timeout} seconds")
                 return
             if pod is not None and pod.terminated:
@@ -550,10 +575,38 @@ class Worker:
 
             await self._refresh_git_token(task)
 
+    async def _note_pending(self, s: AsyncSession, task: Task, pod) -> None:
+        """Says in the task's log why its pod does not start; again only when the reason changes."""
+        if (pod.started or pod.terminated or pod.created_at is None or pod.waiting_reason in IMAGE_ERRORS
+                or now() < pod.created_at + timedelta(seconds=PENDING_NOTE_SECONDS)):
+            return
+        line = f"{PENDING_EVENT} ({pod.waiting_reason or pod.phase})"
+        last = await self._last_pending(s, task, pod.created_at)
+        if last is None or not last.startswith(line):
+            message = f": {pod.pending_message[:300]}" if pod.pending_message else ""
+            await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, line + message, Redactor())
+
+    async def _last_pending(self, s: AsyncSession, task: Task, since: datetime | None) -> str | None:
+        return await s.scalar(select(TaskEvent.line).where(
+            TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR, TaskEvent.at >= since,
+            TaskEvent.line.startswith(PENDING_EVENT)).order_by(TaskEvent.id.desc()).limit(1))
+
+    async def _last_pending_note(self, s: AsyncSession, task: Task) -> str:
+        since = now() - timedelta(seconds=self.settings.timeout_for(task.pipeline))  # this attempt's Job
+        line = await self._last_pending(s, task, since)
+        return f" Last state:{line.removeprefix(PENDING_EVENT)}" if line else ""
+
     async def _create_job(self, s: AsyncSession, task: Task) -> None:
         if self._waits_for_git(task):
             return
         settings = self.settings
+        if jobs.proxy_unresolved(settings):  # the pod could not even clone: try again next tick
+            if (task.id, task.attempt) not in self._proxy_waits:
+                self._proxy_waits.add((task.id, task.attempt))
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "waiting: the egress proxy's name does not "
+                                     "resolve (cluster DNS). The sandbox starts when it does", Redactor())
+            return
+        self._proxy_waits.discard((task.id, task.attempt))
         if task.pipeline == "wavework" and not settings.image_for(task.repo, "wavework"):
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
                                "No runner image is configured for the wavework pipeline")
@@ -980,6 +1033,8 @@ class Worker:
                 await self._end_scope_turn(s, sc, error=f"The runner image could not be pulled: {pod.waiting_reason}")
 
     async def _start_scope_turn(self, s: AsyncSession, sc: ScopeSession) -> None:
+        if jobs.proxy_unresolved(self.settings):
+            return  # as for tasks: stays queued, tried again next tick
         try:
             isolation = await self._isolation()
         except RuntimeClassMissing as exc:
@@ -1154,10 +1209,11 @@ class Worker:
         for name, _task_id in await self.cluster.list_task_jobs():
             if name not in live:
                 await self.cluster.delete_job(name)
+                self._progress()
         for secret in await self.cluster.list_task_secrets():
             if secret.name not in live:
                 await self.cluster.delete_secret(secret.name)
-
+                self._progress()
 
     # Housekeeping (BUILD_SPEC 9): expire unanswered questions, delete stale work branches and
     # old log lines.
@@ -1223,6 +1279,7 @@ class Worker:
                                    ended < cutoff).order_by(ended))).scalars().all()
         tried = 0
         for task in tasks:
+            self._progress()
             if tried >= 50:
                 break
             try:
@@ -1277,6 +1334,7 @@ class Worker:
                 deleted = (await s.execute(delete(TaskEvent).where(TaskEvent.id.in_(old))
                                            .execution_options(synchronize_session=False))).rowcount
             total += deleted
+            self._progress()
             if deleted < batch:
                 break
         if total:

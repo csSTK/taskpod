@@ -44,8 +44,16 @@ WORKFLOWS_HINT = (" If the change touches .github/workflows, the GitHub App also
                   "Workflows: read and write permission.")
 
 
-def api_base_for(host: str) -> str:
-    return "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
+def api_base_for(host: str, api_host: str = "") -> str:
+    """The REST API's base URL. `api_host` (git.apiHost) is for an API on another host than the
+    Git host. GitHub Enterprise Cloud (`<name>.ghe.com`) serves it at `api.<name>.ghe.com` without
+    a path; GitHub Enterprise Server under `/api/v3`."""
+    if host == "github.com":
+        return "https://api.github.com"
+    api_host = api_host or host
+    if api_host.startswith("api.") and api_host.endswith(".ghe.com"):
+        return f"https://{api_host}"
+    return f"https://{api_host}/api/v3"
 
 
 def _check_repo(repo: str) -> None:
@@ -71,11 +79,11 @@ def _rate_limited(resp: httpx.Response) -> bool:
 
 class GitHubApp:
     def __init__(self, app_id: str, private_key: str, host: str = "github.com",
-                 client: httpx.AsyncClient | None = None):
+                 client: httpx.AsyncClient | None = None, api_host: str = ""):
         self._app_id = app_id
         self._private_key = private_key
         self._client = client or httpx.AsyncClient(
-            base_url=api_base_for(host),
+            base_url=api_base_for(host, api_host),
             timeout=30,
             headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
         )

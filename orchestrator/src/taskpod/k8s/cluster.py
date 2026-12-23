@@ -21,6 +21,12 @@ from taskpod.k8s.watch import JobState, LogLine, PodState, job_state_from, parse
 
 # pod_logs(since=…) reads this much further back, for clock skew between the orchestrator and the node.
 LOG_SINCE_MARGIN_SECONDS = 60
+# The Kubernetes client waits forever by default, so a connection that died without a reset would
+# stop the reconcile loop. REQUEST_TIMEOUT: connecting, and each wait for data. CALL_TIMEOUT_SECONDS:
+# the whole call, with the client's own retries of reads. Both are far above what a slow API
+# server needs; after a timeout the next tick tries again.
+REQUEST_TIMEOUT = (10, 45)
+CALL_TIMEOUT_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -47,7 +53,10 @@ class Cluster:
         self._node = client.NodeV1Api()
 
     async def _call(self, fn, *args, **kwargs):
-        return await asyncio.to_thread(partial(fn, *args, **kwargs))
+        return await self._in_thread(partial(fn, *args, _request_timeout=REQUEST_TIMEOUT, **kwargs))
+
+    async def _in_thread(self, fn, *args):
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args), CALL_TIMEOUT_SECONDS)
 
     # Per-task Secrets and Jobs, sandbox namespace
 
@@ -203,12 +212,12 @@ class Cluster:
 
     async def read_preflight_report(self) -> dict | None:
         from taskpod import preflight
-        return await asyncio.to_thread(preflight.read_report, self.system_ns)
+        return await self._in_thread(preflight.read_report, self.system_ns)
 
     async def run_preflight(self, *, git=None, settings=None) -> dict:
         from taskpod import preflight
         report = await preflight.run_async("full", git=git, settings=settings)
-        await asyncio.to_thread(preflight.write_report, report, self.system_ns)
+        await self._in_thread(preflight.write_report, report, self.system_ns)
         return report
 
     # Isolation

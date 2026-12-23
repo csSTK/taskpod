@@ -88,7 +88,7 @@ Chosen for v1: **Python 3.12**.
 
 - Web framework: FastAPI, served by uvicorn.
 - Kubernetes: official `kubernetes` Python client (async variant acceptable).
-- Database: Postgres 16 via SQLAlchemy 2 (async) and Alembic migrations.
+- Database: Postgres 16 via SQLAlchemy 2 (async) and Alembic migrations. Migrations only add (tables, and columns that are nullable or have a server default), so the previous release runs on the newer schema; `taskpod migrate` leaves a schema newer than its own as it is.
 - Auth: Authlib for OIDC; `argon2-cffi` for local account passwords.
 - Encryption: `cryptography` (AES-256-GCM).
 - Git host API: `httpx`; GitHub first, behind a small interface so GitLab can follow.
@@ -151,6 +151,8 @@ All orchestrator settings come from environment variables, set by the chart.
 | `TASKPOD_MODEL_AUTH` | `subscription`, `api_key`, `bedrock`, `vertex` | `subscription` |
 | `TASKPOD_GIT_PROVIDER` | `github` (v1) | `github` |
 | `TASKPOD_GIT_HOST` | Host name of the Git server | `github.com` |
+| `TASKPOD_GIT_API_HOST` | Host of its API if different (`git.apiHost`); `api.<name>.ghe.com` is used without a path, others under `/api/v3` | the Git host |
+| `TASKPOD_NETWORK_POLICIES` | The chart's `egress.networkPolicies`: sandboxes have no DNS, so no Job is created while the egress proxy's name does not resolve | `false` |
 | `TASKPOD_GITHUB_APP_ID` | GitHub App used for all Git access (with `TASKPOD_GITHUB_APP_PRIVATE_KEY`); without both, the App created on the admin page (table `github_app`) | optional |
 | `TASKPOD_GITHUB_APP_PRIVATE_KEY` | Private key of that App | required |
 | `TASKPOD_ALLOWED_REPOS` | Comma-separated `owner/name` patterns | required |
@@ -282,7 +284,7 @@ JSON over HTTPS. Session cookie auth for the UI; the same endpoints back the pag
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /healthz`, `GET /readyz` | Liveness and readiness |
+| `GET /healthz`, `GET /readyz` | Liveness (503 when the reconcile loop has finished no step for 30 minutes) and readiness (Postgres) |
 | `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` | OIDC flow |
 | `POST /auth/local/login` | Local mode login |
 | `GET /api/me` | Current user, `has_token`, `token_expires_at`, notice state |
@@ -434,7 +436,7 @@ Toolchain images, published with every release from `runner/images/<name>/Docker
 
 One Job per attempt in `taskpod-sandbox`, name `taskpod-task-<short id>-<attempt>`, so a requeued task never collides with its earlier Job and runs stay distinct in logs.
 
-- `backoffLimit: 0`, `activeDeadlineSeconds`: the timeout of the task's pipeline (`TASKPOD_TASK_TIMEOUT_SECONDS` for `plain`, `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` for `wavework`), `ttlSecondsAfterFinished: 600`.
+- `backoffLimit: 0`, `activeDeadlineSeconds`: the timeout of the task's pipeline (`TASKPOD_TASK_TIMEOUT_SECONDS` for `plain`, `TASKPOD_WAVEWORK_TIMEOUT_SECONDS` for `wavework`), `ttlSecondsAfterFinished: 600`. The limit counts from the Job's creation. A pod that has not started after 2 minutes gets a line with the reason in the task's log; one never seen running by the limit fails the task with `pod_error`, not `timeout`.
 - `restartPolicy: Never`, `automountServiceAccountToken: false`.
 - `runtimeClassName`: per section 12.
 - Security context: `runAsNonRoot: true`, `runAsUser: 10001`, `allowPrivilegeEscalation: false`, drop all capabilities, `seccompProfile: RuntimeDefault`.
@@ -804,7 +806,7 @@ Runs as a `pre-install` and `pre-upgrade` hook and on demand from the admin page
 | Kubernetes version >= 1.27 | fail |
 | Can create Jobs and Secrets in the sandbox namespace | fail |
 | RuntimeClass for Kata or gVisor present | warn |
-| NetworkPolicy enforced (start two pods, verify a denied connection is blocked) | warn |
+| NetworkPolicy enforced (a probe pod in the sandbox, in the tasks' RuntimeClass, verifies that a denied connection is blocked) | warn; `unknown` when the pod does not report |
 | Default StorageClass present when `postgres.bundled` | fail |
 | DNS resolves the Git host from inside the cluster | fail |
 | Egress proxy reaches `api.anthropic.com:443` | fail |
