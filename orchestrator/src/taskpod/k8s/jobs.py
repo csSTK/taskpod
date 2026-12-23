@@ -34,6 +34,9 @@ GIT_TOKEN_DIR = "/secrets/git"
 CLAUDE_TOKEN_DIR = "/secrets/claude"
 PROMPT_DIR = "/task"
 TERMINATION_GRACE_SECONDS = 20
+# The loop deletes finished Jobs itself. Until it has read one, the Job holds the only copy of the
+# result, so this must outlast an outage of the orchestrator.
+JOB_TTL_SECONDS = 86400
 
 
 @dataclass(frozen=True)
@@ -365,7 +368,7 @@ def job_manifest(task: Task, settings: Settings, *, runtime_class: str | None,
         "spec": {
             "backoffLimit": 0,
             "activeDeadlineSeconds": settings.timeout_for(task.pipeline),
-            "ttlSecondsAfterFinished": 600,
+            "ttlSecondsAfterFinished": JOB_TTL_SECONDS,
             "template": {"metadata": {"labels": labels(task)}, "spec": pod_spec},
         },
     }

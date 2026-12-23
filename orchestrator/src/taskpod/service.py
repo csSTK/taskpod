@@ -583,6 +583,16 @@ async def dependency_of(s: AsyncSession, task: Task) -> Task | None:
     return await s.get(Task, task.depends_on) if task.depends_on else None
 
 
+def dependency_lost(dep: Task) -> bool:
+    """Whether tasks that wait for `dep` would wait in vain (Worker.cancel_orphaned_dependents). Once
+    it has a pull request, a failed or cancelled later attempt does not matter: that can be merged."""
+    if dep.status not in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+        return False
+    if dep.pr_url:
+        return dep.pr_state == "closed"
+    return dep.status == TaskStatus.CANCELLED or dep.dismissed or dep.failure_reason not in FailureReason.SOFT
+
+
 async def dependents_of(s: AsyncSession, task: Task) -> list[Task]:
     """Tasks that still wait for this one."""
     rows = await s.execute(select(Task).where(Task.depends_on == task.id, Task.depends_pending.is_not(None),
@@ -727,8 +737,7 @@ async def rerun_task(s: AsyncSession, settings: Settings, user: User, task_id: s
         return task
     # Cancelled because the task before it failed: wait for that one again, unless it is still failed.
     dep = await dependency_of(s, task) if task.depends_pending else None
-    if dep is None or dep.status == TaskStatus.CANCELLED or (
-            dep.status == TaskStatus.FAILED and (dep.dismissed or dep.failure_reason not in FailureReason.SOFT)):
+    if dep is not None and dependency_lost(dep):
         dep = None
     keep = partial.can_continue(task) and not fresh
     await repo.rerun_task(s, task, keep_branch=keep)

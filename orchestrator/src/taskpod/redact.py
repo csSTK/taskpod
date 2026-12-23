@@ -29,3 +29,11 @@ class Redactor:
 
 
 redact = Redactor()
+
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def clean_text(text: str) -> str:
+    """Text from a sandbox without what Postgres and UTF-8 refuse: NUL and lone surrogates (JSON may
+    hold both as escapes)."""
+    return _UNSTORABLE.sub("", text)

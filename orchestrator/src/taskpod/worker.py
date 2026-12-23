@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from kubernetes.client.rest import ApiException
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -29,7 +30,7 @@ from taskpod.git.base import GitHost, GitHostError, GitHostUnavailable, MergeRef
 from taskpod.k8s import jobs
 from taskpod.k8s.runtime import Isolation, RuntimeClassMissing, select_isolation
 from taskpod.logs import audit
-from taskpod.redact import Redactor
+from taskpod.redact import Redactor, clean_text
 
 log = logging.getLogger("taskpod.worker")
 
@@ -54,13 +55,20 @@ MERGE_POLL_SECONDS = 60  # how often "start after ... is merged" asks the Git ho
 MERGE_ADVANCE_SECONDS = 30  # how often a requested merge reads its pull request and checks
 # Resume this long after the reset time the runner reported, against clock skew.
 PLAN_LIMIT_MARGIN = timedelta(seconds=60)
-# A reported reset further away than this is not trusted (the weekly limit resets within 7 days).
-PLAN_LIMIT_MAX_WAIT = timedelta(days=8)
+# A reported reset further away than this is not trusted (the weekly limit resets within 7 days; the
+# hour is for clock skew).
+PLAN_LIMIT_MAX_WAIT = timedelta(days=7, hours=1)
 GIT_RETRY_SECONDS = 1800  # how long a task step waits for a Git host that is down
 GIT_RETRY_MAX_PAUSE = 300
 STALL_SECONDS = 1800  # the loop counts as stuck after this long without finishing any step (healthz)
 PENDING_NOTE_SECONDS = 120  # a pod that has not started by then gets a line in the task's log
 PENDING_EVENT = "the sandbox pod has not started yet"  # task_events line prefix
+LOG_RETRY_SECONDS = 300  # how long the result of an ended pod waits for its unreadable log
+MAX_LOG_LINE = 100_000
+MAX_QUESTIONS_LINE = 500_000
+BRANCH_LOOKUPS = 50  # stale work branches looked at per housekeeping run
+BRANCH_KEPT_RECHECK_SECONDS = 86400  # a kept branch may have been merged by hand meanwhile
+BRANCH_ERROR_RECHECK_SECONDS = 3600
 SWITCH_EVENT = "plan limit of Claude account"  # a run moved on to the user's next account
 
 STAGE_RUNNER = "runner"
@@ -82,6 +90,8 @@ class RunnerResult:
     usage: usage.Usage | None = None  # turns, tokens and API-equivalent cost of the attempt
 
 
+_COMMIT = re.compile(r"[0-9A-Za-z]{1,64}")
+
 # The first line of a stopped run's summary (runner: needs_first).
 _NEEDS = re.compile(r"\ATASKPOD_NEEDS\s+(\w+)\s*:\s*(\S.*)(?:\n+|\Z)")
 NEEDS_LABELS = {"decision": "Needs your decision", "environment": "The sandbox cannot do this",
@@ -102,7 +112,7 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
         return None
     try:
         data = json.loads(message)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # also a number with too many digits, or too deep nesting
         return None
     if not isinstance(data, dict) or not isinstance(data.get("result"), str):
         return None
@@ -112,10 +122,13 @@ def parse_termination_message(message: str | None) -> RunnerResult | None:
     except (OverflowError, OSError, ValueError):
         resets_at = None
     partial_branch = data.get("partial_branch")
+    result, commit = clean_text(data["result"])[:100], data.get("commit")
     needs, summary = None, data.get("summary")
-    if data["result"] == "stopped" and isinstance(summary, str):
+    summary = clean_text(summary) if isinstance(summary, str) else None
+    if result == "stopped":
         needs, summary = split_needs(summary)
-    return RunnerResult(result=data["result"], commit=data.get("commit"), summary=summary, needs=needs,
+    return RunnerResult(result=result, summary=summary, needs=needs,
+                        commit=commit if isinstance(commit, str) and _COMMIT.fullmatch(commit) else None,
                         resets_at=resets_at, implemented=data.get("implemented") is True,
                         partial_branch=partial_branch if isinstance(partial_branch, str) else None,
                         usage=usage.parse_usage(data.get("usage")))
@@ -163,11 +176,26 @@ def _restarts(job_name: str | None, base: str) -> int:
 
 
 @dataclass
-class GitRetry:
-    """A task step that waits for the Git host to work again."""
+class Retry:
+    """A step that waits for the Git host, or for Kubernetes, to work again."""
     since: float
     tries: int = 0
     next_at: float = 0.0
+
+
+def _kube_message(exc: ApiException) -> str:
+    """What the Kubernetes API says about a failed call."""
+    try:
+        message = json.loads(exc.body)["message"]
+    except (TypeError, ValueError, KeyError):
+        message = exc.reason
+    return f"HTTP {exc.status}: {str(message)[:1000]}"
+
+
+def _kube_refused(exc: ApiException) -> bool:
+    """Whether Kubernetes refused an object for good (invalid, or a policy forbids it), so that the
+    same request cannot work later. A used-up quota gets free again."""
+    return exc.status in (400, 403, 413, 422) and "exceeded quota" not in _kube_message(exc)
 
 
 class Worker:
@@ -178,10 +206,13 @@ class Worker:
         self.git = git
         self.master_key = vault.load_master_key(settings.master_key)
         self._isolation_cache: tuple[float, list[tuple[str, str]]] | None = None
-        self._last_housekeeping = 0.0
         self._last_merge_poll = 0.0
         self._last_merge_advance = 0.0
-        self._git_retries: dict[tuple[uuid.UUID, int], GitRetry] = {}  # by task and attempt; in memory: a restart tries at once
+        # By task and attempt (or chat and turn); in memory: a restart tries at once.
+        self._git_retries: dict[tuple[uuid.UUID, int], Retry] = {}
+        self._kube_retries: dict[tuple[uuid.UUID, int], Retry] = {}
+        # When to look at a stale work branch again, by task, attempt and whether it is dismissed.
+        self._branch_rechecks: dict[tuple[uuid.UUID, int, bool], float] = {}
         self._proxy_waits: set[tuple[uuid.UUID, int]] = set()  # tasks told that the egress proxy does not resolve
         self._progress_at = time.monotonic()
         self.notify_transport = None  # httpx transport for webhooks; tests replace it
@@ -192,6 +223,7 @@ class Worker:
         log.info("reconcile loop started", extra={"interval": self.settings.reconcile_interval_seconds})
         # Its own loop (issue intake, watching PRs): a slow Git host or Jira must not delay task steps.
         self._intake_task = asyncio.create_task(self.run_intake_forever())
+        self._housekeeping_task = asyncio.create_task(self.run_housekeeping_forever())
         while True:
             try:
                 await self.tick()
@@ -226,6 +258,12 @@ class Worker:
                     log.exception("issue intake failed", extra={"source": type(source).__name__})
             await asyncio.sleep(self.settings.intake_poll_seconds)
 
+    async def run_housekeeping_forever(self) -> None:
+        """Its own loop too: it asks the Git host about every stale work branch."""
+        while True:
+            await self.housekeeping()
+            await asyncio.sleep(self.settings.housekeeping_interval_seconds)
+
     async def tick(self) -> None:
         await self.release_dependents()
         await self.advance_merges()
@@ -241,9 +279,6 @@ class Worker:
         await self.reconcile_scopes()
         await self.sweep()
         await self.notify()
-        if time.monotonic() - self._last_housekeeping >= self.settings.housekeeping_interval_seconds:
-            self._last_housekeeping = time.monotonic()
-            await self.housekeeping()
 
     # A Git host that is down for a moment must not fail a task (BUILD_SPEC 9, "Git host outage").
 
@@ -257,7 +292,7 @@ class Worker:
             self._git_retries.pop((task.id, task.attempt), None)
             return False
         at = time.monotonic()
-        retry = self._git_retries.setdefault((task.id, task.attempt), GitRetry(since=at))
+        retry = self._git_retries.setdefault((task.id, task.attempt), Retry(since=at))
         if at - retry.since >= GIT_RETRY_SECONDS:
             del self._git_retries[(task.id, task.attempt)]
             return False
@@ -269,6 +304,30 @@ class Worker:
         retry.next_at = at + min(GIT_RETRY_MAX_PAUSE, 10 * 2 ** retry.tries)
         retry.tries += 1
         return True
+
+    # Kubernetes may refuse a sandbox's Secret or Job for good, or only for now (BUILD_SPEC 9).
+
+    def _waits_for_kube(self, key: tuple[uuid.UUID, int]) -> bool:
+        retry = self._kube_retries.get(key)
+        return retry is not None and time.monotonic() < retry.next_at
+
+    def _retry_kube(self, key: tuple[uuid.UUID, int], exc: ApiException) -> Retry:
+        """Plans the next try to create the sandbox."""
+        at = time.monotonic()
+        retry = self._kube_retries.setdefault(key, Retry(since=at))
+        retry.next_at = at + min(GIT_RETRY_MAX_PAUSE, 10 * 2 ** min(retry.tries, 10))
+        retry.tries += 1
+        log.warning("creating a sandbox failed, trying again", extra={"id": str(key[0]), "error": _kube_message(exc)})
+        return retry
+
+    async def _create_sandbox(self, secret: dict, manifest: dict) -> None:
+        await self.cluster.create_secret(secret)
+        try:
+            await self.cluster.create_job(manifest)
+        except ApiException as exc:
+            if 400 <= (exc.status or 0) < 500:  # not created: the next try brings its own tokens
+                await self.cluster.delete_secret(secret["metadata"]["name"])
+            raise
 
     async def _guard(self, task_id: uuid.UUID, step) -> None:
         """One task's error must not stop the others."""
@@ -291,9 +350,10 @@ class Worker:
                 select(Task.id, Task.depends_pending, dep.repo, dep.pr_url)
                 .join(dep, dep.id == Task.depends_on)
                 .where(Task.status == TaskStatus.WAITING, Task.depends_pending.is_not(None),
-                       # A revision that stopped leaves its pull request open: it can still be merged.
+                       # A revision, CI fix or merge fix that failed or was cancelled leaves the pull
+                       # request open: it can still be merged.
                        or_(dep.status == TaskStatus.DONE,
-                           and_(dep.status == TaskStatus.FAILED, dep.failure_reason.in_(FailureReason.SOFT),
+                           and_(dep.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)),
                                 dep.pr_url.is_not(None)))))).all()
         if poll_merges and any(pending == "merged" for _, pending, _, _ in rows):
             self._last_merge_poll = time.monotonic()
@@ -320,27 +380,35 @@ class Worker:
                 if task is None or task.status != TaskStatus.WAITING or not task.depends_pending:
                     continue  # changed meanwhile (started by hand, cancelled, dependency removed)
                 what = "merged its pull request" if task.depends_pending == "merged" else "opened its pull request"
-                task.status = TaskStatus.QUEUED
                 task.depends_pending = None
-                await usage.mark_queued(s, task, now())
-                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
-                                     f"queued: task {task.depends_on.hex[:8]} {what}", Redactor())
+                if task.resume_at is not None:
+                    # Paused by the plan limit when it was set to wait: its next attempt starts at the
+                    # reset (resume_after_plan_limit), in this tick if that has passed.
+                    line = f"task {task.depends_on.hex[:8]} {what}; resumes once the plan limit resets"
+                else:
+                    task.status = TaskStatus.QUEUED
+                    await usage.mark_queued(s, task, now())
+                    line = f"queued: task {task.depends_on.hex[:8]} {what}"
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, line, Redactor())
                 audit(log, "task_released", task_id=str(task.id), depends_on=str(task.depends_on))
 
     async def cancel_orphaned_dependents(self) -> None:
         """Cancels `waiting` tasks whose dependency failed or was cancelled: they would never start.
         A dependency that only stopped (FailureReason.SOFT) is usually continued, so its dependents
-        keep waiting until it is done, or is dismissed or cancelled.
+        keep waiting until it is done, or is dismissed or cancelled. One that has a pull request only
+        failed at a later attempt: its dependents wait for the pull request, unless that was closed.
+        The same rule as service.dependency_lost.
         Like any cancelled task without a PR they can run again, e.g. after the dependency did."""
         dep = aliased(Task)
         async with self.sessions() as s, s.begin():
             rows = (await s.execute(
                 select(Task, dep.status).join(dep, dep.id == Task.depends_on)
                 .where(Task.status == TaskStatus.WAITING, Task.depends_pending.is_not(None),
-                       or_(dep.status == TaskStatus.CANCELLED,
-                           and_(dep.status == TaskStatus.FAILED,
-                                or_(dep.failure_reason.is_(None), dep.failure_reason.not_in(FailureReason.SOFT),
-                                    dep.dismissed_at.is_not(None)))))
+                       dep.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)),
+                       or_(dep.pr_state == "closed",
+                           and_(dep.pr_url.is_(None),
+                                or_(dep.status == TaskStatus.CANCELLED, dep.failure_reason.is_(None),
+                                    dep.failure_reason.not_in(FailureReason.SOFT), dep.dismissed_at.is_not(None)))))
                 .with_for_update(of=Task, skip_locked=True))).all()
             for task, dep_status in rows:
                 detail = (f"Task {task.depends_on.hex[:8]}, which this task was set to start after, "
@@ -524,34 +592,40 @@ class Worker:
                 return
             job = await self.cluster.get_job(task.job_name)
             if job is None:
-                if task.status == TaskStatus.STARTING:
+                # A Job that was created and is gone may have run, and pushed: never run it again.
+                if task.status == TaskStatus.STARTING and await repo.job_created_event(s, task) is None:
                     if not await self._restart_backoff(s, task):
                         await self._create_job(s, task)
-                else:
+                elif await self._check_partial_branch(s, task) is not None:
                     await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                        "The Job disappeared while the task was running")
                 return
 
             pod = await self.cluster.get_pod(task.job_name)
             if pod is not None:
-                await self._stream_logs(s, task, pod.name)
+                logs_read = await self._stream_logs(s, task, pod.name)
                 if task.status == TaskStatus.STARTING and pod.started:
                     task.status = TaskStatus.RUNNING
                     await usage.pod_started(s, task, pod.started_at or now())
                     await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "running", Redactor())
-                elif task.status == TaskStatus.STARTING:
+                if task.status == TaskStatus.STARTING:
                     await self._note_pending(s, task, pod)
+                if not logs_read and self._log_may_return(pod):
+                    return  # the sandbox, and its log with it, is deleted once the result is handled
 
             if job.failed_reason == "DeadlineExceeded":
                 # The runner saves partial work on SIGTERM: read its result while the pod is there.
                 if pod is not None and pod.terminated and parse_termination_message(pod.termination_message):
                     await self._handle_result(s, task, pod, timed_out=True)
                     return
-                grace_ends = (task.started_at or now()) + timedelta(
-                    seconds=self.settings.timeout_for(task.pipeline) + jobs.TERMINATION_GRACE_SECONDS + 60)
+                grace_ends = job.failed_at or (task.started_at or now()) + timedelta(
+                    seconds=self.settings.timeout_for(task.pipeline))
+                grace_ends += timedelta(seconds=jobs.TERMINATION_GRACE_SECONDS + 60)
                 if pod is not None and not pod.terminated and now() < grace_ends:
                     return  # still within its termination grace period
                 saved = await self._check_partial_branch(s, task)
+                if saved is None:
+                    return
                 timeout = self.settings.timeout_for(task.pipeline)
                 if task.status == TaskStatus.STARTING and not saved:  # never seen running
                     await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
@@ -564,6 +638,9 @@ class Worker:
                 await self._handle_result(s, task, pod)
                 return
             if job.failed_reason:
+                # E.g. a drained node: the pod may have pushed its work before it was removed.
+                if await self._check_partial_branch(s, task) is None:
+                    return
                 note = pod.pod_note() if pod is not None else ""
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                    f"The Job failed: {job.failed_reason}.{note}")
@@ -597,16 +674,21 @@ class Worker:
         return f" Last state:{line.removeprefix(PENDING_EVENT)}" if line else ""
 
     async def _create_job(self, s: AsyncSession, task: Task) -> None:
-        if self._waits_for_git(task):
+        key = (task.id, task.attempt)
+        if self._waits_for_git(task) or self._waits_for_kube(key):
             return
         settings = self.settings
+        if not settings.repo_allowed(task.repo):  # removed from the values while the task waited
+            await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
+                               f"{task.repo} is no longer an allowed repository (git.allowedRepos in the Helm values)")
+            return
         if jobs.proxy_unresolved(settings):  # the pod could not even clone: try again next tick
-            if (task.id, task.attempt) not in self._proxy_waits:
-                self._proxy_waits.add((task.id, task.attempt))
+            if key not in self._proxy_waits:
+                self._proxy_waits.add(key)
                 await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, "waiting: the egress proxy's name does not "
                                      "resolve (cluster DNS). The sandbox starts when it does", Redactor())
             return
-        self._proxy_waits.discard((task.id, task.attempt))
+        self._proxy_waits.discard(key)
         if task.pipeline == "wavework" and not settings.image_for(task.repo, "wavework"):
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
                                "No runner image is configured for the wavework pipeline")
@@ -661,8 +743,19 @@ class Worker:
         manifest = jobs.job_manifest(task, settings, runtime_class=isolation.runtime_class, attachments=shots)
         del claude_token, git_token
 
-        await self.cluster.create_secret(secret)
-        await self.cluster.create_job(manifest)
+        try:
+            await self._create_sandbox(secret, manifest)
+        except ApiException as exc:
+            if _kube_refused(exc):
+                self._kube_retries.pop(key, None)
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.INTERNAL,
+                                   f"Kubernetes refused the task's sandbox ({_kube_message(exc)})")
+            elif self._retry_kube(key, exc).tries == 1:
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                     f"Kubernetes did not create the sandbox, trying again until it does "
+                                     f"({_kube_message(exc)})", Redactor())
+            return
+        self._kube_retries.pop(key, None)
         job = await self.cluster.get_job(task.job_name)
         if job is not None:
             await self.cluster.set_secret_owner(task.job_name, job)
@@ -680,24 +773,42 @@ class Worker:
             self._isolation_cache = cached
         return select_isolation(self.settings.runtime_class, cached[1])
 
-    async def _stream_logs(self, s: AsyncSession, task: Task, pod_name: str) -> None:
-        """Stores the runner's new log lines. Reads only from the last stored line on; lines at
-        exactly that time may be new too (several lines share a timestamp at microsecond
-        precision), so the first as many of them as are stored already are skipped."""
-        last = await repo.last_event_time(s, task.id, STAGE_RUNNER)
-        stored_at_last = 0
-        if last is not None:
-            stored_at_last = await s.scalar(select(func.count()).select_from(TaskEvent).where(
-                TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_RUNNER, TaskEvent.at == last))
+    async def _pod_logs(self, pod_name: str, since: datetime | None = None) -> list | None:
+        """The pod's log lines, or None when they cannot be read, e.g. because its node is down. That
+        must not stop the task's other steps."""
+        try:
+            return await self.cluster.pod_logs(pod_name, since=since)
+        except Exception as exc:
+            log.warning("reading a pod log failed",
+                        extra={"pod": pod_name, "error": f"{type(exc).__name__}: {exc}"[:500]})
+            return None
+
+    def _log_may_return(self, pod) -> bool:
+        """Whether an ended pod's unreadable log is worth waiting for a little longer."""
+        return (pod.terminated and pod.finished_at is not None
+                and now() < pod.finished_at + timedelta(seconds=LOG_RETRY_SECONDS))
+
+    async def _stream_logs(self, s: AsyncSession, task: Task, pod_name: str) -> bool:
+        """Stores the runner's new log lines; False when the log cannot be read. Reads only from the
+        last stored line of this Job on; lines at exactly that time may be new too (several lines
+        share a timestamp at microsecond precision), so the first as many of them as are stored
+        already are skipped."""
+        job_event = await repo.job_created_event(s, task) or 0
+        last, stored_at_last = await repo.last_event_time(s, task.id, STAGE_RUNNER, job_event)
+        lines = await self._pod_logs(pod_name, since=last)
+        if lines is None:
+            return False
         redactor = Redactor()
-        for line in await self.cluster.pod_logs(pod_name, since=last):
+        for line in lines:
             if last is not None:
                 if line.at < last:
                     continue
                 if line.at == last and stored_at_last > 0:
                     stored_at_last -= 1
                     continue
-            await repo.add_event(s, task.id, STAGE_RUNNER, line.text, redactor, at=line.at)
+            text = line.text if len(line.text) <= MAX_LOG_LINE else line.text[:MAX_LOG_LINE] + " [cut]"
+            await repo.add_event(s, task.id, STAGE_RUNNER, text, redactor, at=line.at)
+        return True
 
     async def _handle_result(self, s: AsyncSession, task: Task, pod, *, timed_out: bool = False) -> None:
         result = parse_termination_message(pod.termination_message)
@@ -709,7 +820,8 @@ class Worker:
                 return
             if await self._restart_early_death(s, task, pod, None):
                 return
-            await self._check_partial_branch(s, task)
+            if await self._check_partial_branch(s, task) is None:
+                return
             reason = pod.terminated_reason or "no result"
             await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                f"The runner ended without a result ({reason}, exit code {pod.exit_code})."
@@ -754,7 +866,7 @@ class Worker:
                 "opening a draft pull request", Redactor())
             await self._to_pushing(s, task)
         elif result.result == "needs_input":
-            questions = await self._read_questions(task.id, pod.name)
+            questions = await self._read_questions(task.id, pod)
             task.questions = questions
             await repo.add_event(s, task.id, "questions", questions or "", Redactor())
             await self._finish(s, task, TaskStatus.NEEDS_INPUT, None, None)
@@ -782,7 +894,6 @@ class Worker:
         # The task page shows the rest as its own step (BUILD_SPEC 10.6).
         step = "Update pull request" if task.pr_url else "Open pull request"
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"TASKPOD_STEP pr {step}", Redactor())
-        await self._delete_sandbox(task)
 
     async def _unmerged_earlier_work(self, task: Task) -> str | None:
         """For a run that continued the task's own partial work (no pull request yet): the head of
@@ -805,7 +916,10 @@ class Worker:
     async def _early_death(self, pod, result: RunnerResult | None) -> str | None:
         if result is not None and result.result != "error" and pod.terminated_reason not in early_death.START_FAILURES:
             return None  # a real result: no need to read the log
-        lines = [line.text for line in await self.cluster.pod_logs(pod.name)]
+        log_lines = await self._pod_logs(pod.name)
+        if log_lines is None and pod.terminated_reason not in early_death.START_FAILURES:
+            return None  # the agent may have started, and pushed
+        lines = [line.text for line in log_lines or []]
         return early_death.early_death(pod, result and result.result, result and result.summary,
                                        result and result.partial_branch, lines)
 
@@ -819,7 +933,6 @@ class Worker:
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"the sandbox died at start again ({why}); no restart after {done}", Redactor())
             return False
-        await self._delete_sandbox(task)
         n = done + 1
         task.job_name = f"{base}-r{n}"
         task.status = TaskStatus.STARTING
@@ -910,14 +1023,20 @@ class Worker:
         await repo.resume_task(s, task, "time limit reached", "timeout_resume")
         audit(log, "task_timeout_resumed", task_id=str(task.id), user_id=str(task.user_id), resume=done + 1)
 
-    async def _check_partial_branch(self, s: AsyncSession, task: Task) -> bool:
-        """A pod that ended without a readable result may still have pushed partial work. Returns
-        whether it did; False too when the branch already held an earlier run's work."""
+    async def _check_partial_branch(self, s: AsyncSession, task: Task) -> bool | None:
+        """A pod that ended without a readable result may still have pushed its work. Returns
+        whether it did; False too when the branch already held an earlier run's work. None: the Git
+        host does not work right now, so the caller leaves the task as it is and asks again later."""
         if partial.has_partial_work(task) or task.pr_url:
             return False
+        if self._waits_for_git(task):
+            return None
         try:
             exists = await self.git.branch_exists(task.repo, task.work_branch)
+            self._git_retries.pop((task.id, task.attempt), None)
         except GitHostError as exc:
+            if await self._retry_git(s, task, exc):
+                return None
             log.warning("checking the work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
             return False
         if not exists or not partial.accept_partial_branch(task, task.work_branch):
@@ -925,10 +1044,13 @@ class Worker:
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, f"partial work found on {task.work_branch}", Redactor())
         return True
 
-    async def _read_questions(self, task_id: uuid.UUID, pod_name: str) -> str | None:
-        for line in reversed(await self.cluster.pod_logs(pod_name)):
+    async def _read_questions(self, task_id: uuid.UUID, pod) -> str | None:
+        lines = await self._pod_logs(pod.name)
+        if lines is None and self._log_may_return(pod):
+            raise RuntimeError("the questions cannot be read right now")  # the next tick tries again
+        for line in reversed(lines or []):
             if line.text.startswith(QUESTIONS_MARKER):
-                return line.text[len(QUESTIONS_MARKER):]
+                return clean_text(line.text[len(QUESTIONS_MARKER):])[:MAX_QUESTIONS_LINE]
         log.warning("needs_input without a questions marker", extra={"task_id": str(task_id)})
         return None
 
@@ -1012,7 +1134,7 @@ class Worker:
                     return
                 running = await s.scalar(select(func.count()).select_from(ScopeSession).where(
                     ScopeSession.user_id == sc.user_id, ScopeSession.status == ScopeStatus.RUNNING))
-                if running < self.settings.scope_max_parallel_per_user:
+                if running < self.settings.scope_max_parallel_per_user and not self._waits_for_kube((sc.id, sc.turn)):
                     await self._start_scope_turn(s, sc)
                 return
             job = await self.cluster.get_job(sc.job_name)
@@ -1033,6 +1155,9 @@ class Worker:
                 await self._end_scope_turn(s, sc, error=f"The runner image could not be pulled: {pod.waiting_reason}")
 
     async def _start_scope_turn(self, s: AsyncSession, sc: ScopeSession) -> None:
+        if not self.settings.repo_allowed(sc.repo):
+            await self._end_scope_turn(s, sc, error=f"{sc.repo} is no longer an allowed repository.")
+            return
         if jobs.proxy_unresolved(self.settings):
             return  # as for tasks: stays queued, tried again next tick
         try:
@@ -1064,6 +1189,7 @@ class Worker:
             paths.setdefault(m.message_id, []).append(m.path)
         prompt = scope.compose_prompt(sc.repo, sc.base_branch,
                                       [(r, t, paths.get(i, [])) for i, r, t in messages], draft)
+        key = (sc.id, sc.turn)
         sc.turn += 1
         run = scope.ScopeRun(id=sc.id, user_id=sc.user_id, repo=sc.repo, base_branch=sc.base_branch, attempt=sc.turn)
         secret = jobs.task_secret(run, self.settings, claude_token=claude_token, git_token=git_token,
@@ -1071,8 +1197,17 @@ class Worker:
         manifest = jobs.job_manifest(run, self.settings, runtime_class=isolation.runtime_class, attachments=shots)
         del claude_token, git_token
         sc.job_name = jobs.job_name(run)
-        await self.cluster.create_secret(secret)
-        await self.cluster.create_job(manifest)
+        try:
+            await self._create_sandbox(secret, manifest)
+        except ApiException as exc:
+            if _kube_refused(exc) or time.monotonic() - self._retry_kube(key, exc).since >= GIT_RETRY_SECONDS:
+                self._kube_retries.pop(key, None)
+                await self._end_scope_turn(s, sc, error=(
+                    f"Kubernetes did not create the agent's sandbox ({_kube_message(exc)})."))
+            else:
+                sc.turn -= 1  # still queued: the same turn again later
+            return
+        self._kube_retries.pop(key, None)
         job = await self.cluster.get_job(sc.job_name)
         if job is not None:
             await self.cluster.set_secret_owner(sc.job_name, job)
@@ -1109,7 +1244,12 @@ class Worker:
                        "max_turns": "The agent used up its turns before answering. Ask a narrower question."}
             await self._end_scope_turn(s, sc, error=reasons.get(result.result) or (result.summary or result.result))
             return
-        lines = [line.text for line in await self.cluster.pod_logs(pod.name)]
+        log_lines = await self._pod_logs(pod.name)
+        if log_lines is None:
+            if not self._log_may_return(pod):
+                await self._end_scope_turn(s, sc, error="The agent's answer could not be read. Send your message again.")
+            return
+        lines = [clean_text(line.text) for line in log_lines]
         turn = scope.parse_turn(lines, result.summary)
         tools = [line[len("tool: "):] for line in lines if line.startswith("tool: ")][-40:]
         redact = Redactor()
@@ -1141,9 +1281,6 @@ class Worker:
         if done >= early_death.MAX_RESTARTS:
             return False
         n = done + 1
-        if sc.job_name:
-            await self.cluster.delete_job(sc.job_name)
-            await self.cluster.delete_secret(sc.job_name)
         s.add(ScopeMessage(session_id=sc.id, role="restart", at=now(), text=(
             f"Sandbox restarted: {why}. Starting a new one in {early_death.backoff(n)} s "
             f"(restart {n} of {early_death.MAX_RESTARTS}).")))
@@ -1160,14 +1297,12 @@ class Worker:
     async def _end_scope_turn(self, s: AsyncSession, sc: ScopeSession, *, error: str | None = None) -> None:
         if error:
             s.add(ScopeMessage(session_id=sc.id, role="error", text=Redactor()(error)[:4000]))
-        if sc.job_name:
-            await self.cluster.delete_job(sc.job_name)
-            await self.cluster.delete_secret(sc.job_name)
         sc.status = ScopeStatus.IDLE
         sc.updated_at = now()
         audit(log, "scope_turn_ended", scope_id=str(sc.id), user_id=str(sc.user_id), error=bool(error))
 
-    # Step 6: clean up
+    # Step 6: clean up. The steps above never delete a sandbox themselves: it holds the only copy of
+    # the result until their transaction is committed. sweep() deletes it later in the same tick.
 
     async def _finish(self, s: AsyncSession, task: Task, status: str, reason: str | None,
                       detail: str | None) -> None:
@@ -1188,45 +1323,39 @@ class Worker:
         line = status if reason is None else f"{status}: {reason}"
         await repo.add_event(s, task.id, STAGE_ORCHESTRATOR, line, Redactor())
         audit(log, "task_" + status, task_id=str(task.id), user_id=str(task.user_id), reason=reason)
-        await self._delete_sandbox(task)
-
-    async def _delete_sandbox(self, task: Task) -> None:
-        if task.job_name:
-            await self.cluster.delete_job(task.job_name)
-            await self.cluster.delete_secret(task.job_name)
 
     async def sweep(self) -> None:
         """Delete Jobs and Secrets that no task in `starting` or `running` owns.
 
-        Covers a crash between a status change and its cleanup, and per-task Secrets left
-        behind for any other reason. A Secret of a task that is still `starting` or
-        `running` is never deleted, whatever its age (BUILD_SPEC section 11).
+        This is how every ended sandbox is removed, once its result is committed. It also covers
+        cancelled tasks, crashes, and per-task Secrets left behind for any other reason. A Secret
+        of a task that is still `starting` or `running` is never deleted, whatever its age
+        (BUILD_SPEC section 11).
         """
         async with self.sessions() as s:
             live = {t.job_name for t in await repo.tasks_in(s, TaskStatus.WITH_POD)}
             live |= set((await s.execute(select(ScopeSession.job_name).where(
                 ScopeSession.status == ScopeStatus.RUNNING))).scalars())
-        for name, _task_id in await self.cluster.list_task_jobs():
-            if name not in live:
-                await self.cluster.delete_job(name)
+        stale = [(self.cluster.delete_job, name) for name, _ in await self.cluster.list_task_jobs() if name not in live]
+        stale += [(self.cluster.delete_secret, secret.name) for secret in await self.cluster.list_task_secrets()
+                  if secret.name not in live]
+        for remove, name in stale:
+            try:
+                await remove(name)
                 self._progress()
-        for secret in await self.cluster.list_task_secrets():
-            if secret.name not in live:
-                await self.cluster.delete_secret(secret.name)
-                self._progress()
+            except Exception:  # the next tick tries again; the others must not wait for it
+                log.exception("deleting a finished sandbox failed", extra={"job": name})
 
     # Housekeeping (BUILD_SPEC 9): expire unanswered questions, delete stale work branches and
     # old log lines.
 
     async def housekeeping(self) -> None:
-        try:
-            await self.expire_needs_input()
-            await self.delete_stale_screenshots()
-            await self.delete_stale_branches()
-            await self.delete_old_events()
-            await self.delete_old_notifications()
-        except Exception:
-            log.exception("housekeeping failed")
+        for step in (self.expire_needs_input, self.delete_stale_screenshots, self.delete_old_events,
+                     self.delete_old_notifications, self.delete_stale_branches):
+            try:
+                await step()
+            except Exception:
+                log.exception("housekeeping failed", extra={"step": step.__name__})
 
     # Notifications (BUILD_SPEC 15.3): after every step that changes tasks, so they go out in the
     # same tick.
@@ -1267,36 +1396,55 @@ class Worker:
             return await attachments.delete_stale(s, now(), failed_days=self.settings.branch_retention_days,
                                                   idle_days=self.settings.needs_input_days)
 
+    def _stale_branches(self):
+        """The tasks whose work branch may be deleted, longest ended first."""
+        cutoff = now() - timedelta(days=self.settings.branch_retention_days)
+        ended = func.coalesce(Task.dismissed_at, Task.finished_at)
+        return select(Task).where(Task.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)),
+                                  Task.pr_url.is_(None), Task.branch_deleted_at.is_(None),
+                                  ended < cutoff).order_by(ended)
+
     async def delete_stale_branches(self) -> None:
         """Only branches recorded in `tasks`, of failed or cancelled tasks without a PR. A failed
         task's branch with commits its base lacks is kept until the task is dismissed."""
-        cutoff = now() - timedelta(days=self.settings.branch_retention_days)
-        ended = func.coalesce(Task.dismissed_at, Task.finished_at)
         async with self.sessions() as s:
-            tasks = (await s.execute(
-                select(Task).where(Task.status.in_((TaskStatus.FAILED, TaskStatus.CANCELLED)),
-                                   Task.pr_url.is_(None), Task.branch_deleted_at.is_(None),
-                                   ended < cutoff).order_by(ended))).scalars().all()
+            tasks = (await s.execute(self._stale_branches())).scalars().all()
+        at = time.monotonic()
+        self._branch_rechecks = {k: due for k, due in self._branch_rechecks.items() if due > at}
         tried = 0
         for task in tasks:
             self._progress()
-            if tried >= 50:
-                break
-            try:
-                if task.status == TaskStatus.FAILED and not task.dismissed and await self._keeps_unmerged_work(task):
-                    continue
-                tried += 1
-                deleted = await self.git.delete_branch(task.repo, task.work_branch)
-            except GitHostError as exc:
-                log.warning("deleting a work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
+            key = (task.id, task.attempt, task.dismissed)
+            if key in self._branch_rechecks:
                 continue
-            async with self.sessions() as s, s.begin():
-                t = await s.get(Task, task.id)
-                t.branch_deleted_at = now()
-                if deleted:
-                    await repo.add_event(s, t.id, STAGE_ORCHESTRATOR,
-                                         f"deleted work branch {t.work_branch}", Redactor())
-                    audit(log, "branch_deleted", task_id=str(t.id), branch=t.work_branch)
+            if tried >= BRANCH_LOOKUPS:
+                break
+            tried += 1
+            try:
+                keep_open = task.status == TaskStatus.FAILED and not task.dismissed
+                if keep_open and await self._keeps_unmerged_work(task):
+                    self._branch_rechecks[key] = at + BRANCH_KEPT_RECHECK_SECONDS
+                    continue
+                await self._delete_stale_branch(task)
+            except GitHostError as exc:
+                self._branch_rechecks[key] = at + BRANCH_ERROR_RECHECK_SECONDS
+                log.warning("deleting a work branch failed", extra={"task_id": str(task.id), "error": str(exc)})
+
+    async def _delete_stale_branch(self, seen: Task) -> None:
+        """Deletes the branch under the task's row lock: the user may have continued or restored the
+        task since the list was read, and must not do so while the branch goes away."""
+        async with self.sessions() as s, s.begin():
+            task = (await s.execute(self._stale_branches().where(Task.id == seen.id)
+                                    .with_for_update(skip_locked=True))).scalar_one_or_none()
+            if task is None or (task.status, task.dismissed, task.work_branch) != (
+                    seen.status, seen.dismissed, seen.work_branch):
+                return
+            deleted = await self.git.delete_branch(task.repo, task.work_branch)
+            task.branch_deleted_at = now()
+            if deleted:
+                await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
+                                     f"deleted work branch {task.work_branch}", Redactor())
+                audit(log, "branch_deleted", task_id=str(task.id), branch=task.work_branch)
 
     async def _keeps_unmerged_work(self, task: Task) -> bool:
         """Whether the failed task's branch holds commits that are nowhere else. The task then offers

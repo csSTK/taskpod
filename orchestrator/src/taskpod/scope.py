@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from taskpod import attachments
 from taskpod.questions import MAX_LABEL, MAX_TEXT
+from taskpod.redact import clean_text
 
 MARKER = "TASKPOD_SCOPE "
 MAX_ITEMS = 12
@@ -50,7 +51,7 @@ class ScopeRun:
 def _text(value: object, limit: int = MAX_TEXT) -> str:
     if value is None or isinstance(value, (dict, list)):
         return ""
-    return str(value).strip()[:limit]
+    return clean_text(str(value)).strip()[:limit]
 
 
 def _list(value: object) -> list[str]:
@@ -99,14 +100,14 @@ def parse_turn(lines: list[str], summary: str | None) -> AgentTurn:
         if line.startswith(MARKER):
             try:
                 data = json.loads(line[len(MARKER):])
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 break
             if isinstance(data, dict):
                 reply = _text(data.get("reply"), MAX_MESSAGE) or "(no reply text)"
                 draft = normalize_draft(data["draft"]) if isinstance(data.get("draft"), dict) else None
                 return AgentTurn(reply, normalize_options(data.get("options")), draft)
             break
-    text = (summary or "").strip()
+    text = clean_text(summary or "").strip()
     # A summary still holding an unreadable marker line: show the text before it.
     text = text.split("\n" + MARKER.strip(), 1)[0].strip()
     return AgentTurn(text[:MAX_MESSAGE] or "The agent ended without a reply.", [], None)

@@ -125,7 +125,7 @@ def test_job_manifest_follows_spec():
     spec = m["spec"]
     assert spec["backoffLimit"] == 0
     assert spec["activeDeadlineSeconds"] == 3600
-    assert spec["ttlSecondsAfterFinished"] == 600
+    assert spec["ttlSecondsAfterFinished"] == 86400  # longer than an outage of the orchestrator
     pod = spec["template"]["spec"]
     assert pod["restartPolicy"] == "Never"
     assert pod["terminationGracePeriodSeconds"] == 20  # room to push partial work on SIGTERM
