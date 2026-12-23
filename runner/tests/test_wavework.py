@@ -95,6 +95,19 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
 
 
 @needs_image
+@pytest.mark.parametrize("push, pulls", [
+    ("behind", ["bd dolt pull"]),
+    ("conflict", ["bd dolt pull", "bd dolt pull --strategy theirs"]),
+])
+def test_beads_pushed_by_someone_else_are_merged_first(sandbox, push, pulls):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, extra_env={"FAKE_BD_PUSH": push})
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert bd_calls(sandbox)[-len(pulls) - 2:] == ["bd dolt push", *pulls, "bd dolt push"]
+    assert "bd dolt push failed" not in proc.stdout
+
+
+@needs_image
 def test_steps_are_announced_in_order(sandbox):
     install_wavework(sandbox)
     proc, result = run(sandbox)

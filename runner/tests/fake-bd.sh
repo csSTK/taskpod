@@ -34,5 +34,12 @@ case "$1" in
              done
              jq -c '.status = "closed"' "$store/$2.json" > "$store/$2.next" && mv "$store/$2.next" "$store/$2.json" ;;
   dolt)      [ "${FAKE_BD_PUSH:-}" != hang ] || { touch /out/claude-started; sleep 600; }
-             [ "$2" = push ] && echo "Push complete." ;;
+             # FAKE_BD_PUSH=behind: someone else pushed first, so a pull has to come before the push.
+             # FAKE_BD_PUSH=conflict: and that pull needs a strategy.
+             case "$2:${FAKE_BD_PUSH:-}" in
+               push:behind|push:conflict) [ -f /out/bd-pulled ] || { echo "hint: 'dolt pull ...') before pushing again."; exit 1; } ;;
+               pull:conflict) [ "${3:-}" = --strategy ] || { echo "Error: merge conflicts in issues require operator resolution"; exit 1; } ;;
+             esac
+             [ "$2" != pull ] || touch /out/bd-pulled
+             echo "$2 complete." ;;
 esac

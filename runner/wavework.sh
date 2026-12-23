@@ -30,6 +30,22 @@ bd_quiet() {
   return "$status"
 }
 
+# push_beads: publishes the beads. Another task or a person may have pushed theirs since this run
+# fetched them; the push is refused until those are merged in. bd merges most of it by itself. It
+# gives up where both sides changed, for example, the notes of one bead; then the version already
+# published wins, so that the rest of this run's changes are not lost with it.
+push_beads_once() {
+  bd_quiet dolt push && return 0
+  log "beads not pushed; merging the published ones first"
+  if ! bd_quiet dolt pull; then
+    grep -qi 'conflict' "$WORKDIR/bd.out" || return 1
+    log "warning: a bead was changed here and elsewhere; keeping the published version of it"
+    bd_quiet dolt pull --strategy theirs || return 1
+  fi
+  bd_quiet dolt push
+}
+push_beads() { BD_TIMEOUT=300 RETRY_ATTEMPTS=6 retry push_beads_once; }  # 6 tries, 75 s of pauses
+
 # wave_beads <epic>: prints the epic and its children (title, status, blocking dependencies) as
 # TASKPOD_WAVEWORK lines for the task page's wave view (BUILD_SPEC 10.6). Best effort: never fails.
 wave_beads() {
@@ -215,7 +231,7 @@ stop_run() {
       IMPLEMENTED=1
       log "every task of ${epic} is committed on ${TASKPOD_WORK_BRANCH}; only the final checks are open"
       write_result stopped "$commit" "$summary"
-      BD_TIMEOUT=300 RETRY_ATTEMPTS=6 retry bd_quiet dolt push || log "warning: bd dolt push failed"
+      push_beads || log "warning: bd dolt push failed"
       finish stopped "$commit" "$summary"
     fi
   fi
@@ -418,7 +434,7 @@ answer instead of an option."
   # shellcheck disable=SC2034  # read by on_term in entrypoint.sh
   RESULT_FINAL=ok
   log "pushing beads"
-  if ! BD_TIMEOUT=300 RETRY_ATTEMPTS=6 retry bd_quiet dolt push; then  # 6 tries, 75 s of pauses
+  if ! push_beads; then
     log "warning: bd dolt push failed; the code is pushed, the beads are not"
   fi
 

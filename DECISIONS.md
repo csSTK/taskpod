@@ -1022,6 +1022,9 @@ Decided with the project owner:
 - wavework closes beads before the PR is reviewed. That is accepted for now.
 - On failure or `needs_input`, beads are not pushed.
 - A failed `bd dolt push` only logs a warning, because the code is already pushed.
+- A push that is refused because someone else pushed first pulls and pushes again (2026-12-23). `bd dolt pull`
+  merges most changes itself. Where it gives up (both sides changed a bead's notes), the published version wins
+  (`--strategy theirs`): a run must not overwrite what others already see, and its other changes still get through.
 
 What this needs from GitHub: the App needs write access to `refs/dolt/data` and
 `__dolt_remote_info__`. The planned ruleset that limits the App to `claude/**` has to allow
