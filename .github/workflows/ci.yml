@@ -42,7 +42,7 @@ jobs:
         with:
           python-version: "3.12"
       # First the locked packages, the same ones the image gets; the second step only adds the test tools.
-      - run: pip install --require-hashes --only-binary=:all: -r orchestrator/requirements.txt
+      - run: "pip install --require-hashes --only-binary=:all: -r orchestrator/requirements.txt"
       - run: pip install -e "orchestrator[dev]" -e cli pyflakes
       - run: pip check
       - run: python -m pyflakes orchestrator cli runner/tests tests
