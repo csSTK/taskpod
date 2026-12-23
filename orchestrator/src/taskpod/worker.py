@@ -889,9 +889,9 @@ class Worker:
                 f"commits that are not on {task.base_branch} (head {head}): opening a pull request for them",
                 Redactor())
             await self._to_pushing(s, task)
-        elif result.result == "no_changes" and await self._automatic_revision(s, task):
-            # Nobody waits for this run and the pull request is as good as before: say so there, and
-            # keep watching it. After the Revise button, no_changes is a failure the submitter sees.
+        elif result.result == "no_changes" and task.pr_url and task.merge_state != MergeState.FIXING:
+            # A revision that found nothing to change: the pull request is as good as before. Say so
+            # there, and keep watching it.
             await repo.add_event(s, task.id, STAGE_ORCHESTRATOR,
                                  f"{NO_NEW_COMMITS}: the pull request stays as it is", Redactor())
             await self._to_pushing(s, task)
@@ -948,20 +948,13 @@ class Worker:
             return None
         return cmp.head_sha if cmp.ahead_by > 0 and cmp.head_sha else None
 
-    async def _automatic_revision(self, s: AsyncSession, task: Task) -> bool:
-        """Whether this attempt is a revision that taskpod.prwatch started: it says so in an event
-        right after the revision request."""
-        if not task.pr_url or task.merge_state == MergeState.FIXING:
-            return False
-        return await self._noted(s, task, *(kind + " " for kind in prwatch.AUTOMATIC))
-
-    async def _noted(self, s: AsyncSession, task: Task, *starts: str) -> bool:
+    async def _noted(self, s: AsyncSession, task: Task, start: str) -> bool:
         """Whether an orchestrator event since the last revision request starts like this."""
         request = select(func.max(TaskEvent.id)).where(TaskEvent.task_id == task.id, TaskEvent.stage == revise.STAGE)
         return await s.scalar(select(func.count()).select_from(TaskEvent).where(
             TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR,
             TaskEvent.id > request.scalar_subquery(),
-            or_(*(TaskEvent.line.startswith(start) for start in starts)))) > 0
+            TaskEvent.line.startswith(start))) > 0
 
     # Early sandbox death (BUILD_SPEC 9): a pod killed right after it started, before the agent
     # did anything, gets a new pod for the same attempt. The restart count is the job name's
