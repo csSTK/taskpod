@@ -15,6 +15,7 @@ new wave once every child of the current wave is committed, blocked or failed.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,6 +25,9 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskpod.db.models import Task, TaskEvent, TaskStatus
+from taskpod.redact import clean_text
+
+log = logging.getLogger("taskpod.wavework")
 
 MARKER = "TASKPOD_WAVEWORK "
 ATTEMPT = re.compile(r"^starting attempt (\d+)")
@@ -74,7 +78,7 @@ def parse(line: str) -> dict | None:
         return None
     try:
         data = json.loads(line[len(MARKER):])
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) and isinstance(data.get("k"), str) else None
 
@@ -86,11 +90,11 @@ def is_progress_event(stage: str, line: str) -> bool:
 
 def _id_key(bead_id: str):
     """Natural order of child ids: e2e-x1.2 before e2e-x1.10."""
-    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", bead_id)]
+    return [int(p) if p.isdecimal() else p for p in re.split(r"(\d+)", bead_id)]
 
 
 def _str(value: Any, limit: int = 200) -> str | None:
-    return str(value)[:limit] if isinstance(value, (str, int)) and str(value) else None
+    return (clean_text(str(value))[:limit] or None) if isinstance(value, (str, int)) else None
 
 
 class _Run:
@@ -132,7 +136,8 @@ class _Run:
             if isinstance(deps, list):
                 b.deps = [x for x in (_str(v) for v in deps) if x]
         elif k == "agent" and _str(d.get("id")):
-            role = d.get("role") if d.get("role") in ROLE_TEXT else "other"
+            role = _str(d.get("role"))
+            role = role if role in ROLE_TEXT else "other"
             bead_id = _str(d.get("bead"))
             a = Agent(id=_str(d["id"]), ev=ev, desc=_str(d.get("desc")) or "", role=role,
                       type=_str(d.get("type")), bead=bead_id, start=at)
@@ -349,7 +354,11 @@ async def load(session: AsyncSession, task: Task) -> dict | None:
             and_(TaskEvent.stage == "runner", TaskEvent.line.startswith(MARKER)),
             and_(TaskEvent.stage == "orchestrator", TaskEvent.line.startswith("starting attempt "))))
         .order_by(TaskEvent.id))
-    return derive([tuple(r) for r in rows.all()], task.status)
+    try:
+        return derive([tuple(r) for r in rows.all()], task.status)
+    except Exception:  # the lines come from the sandbox: without the panel the page still works
+        log.exception("wavework progress could not be read", extra={"task_id": str(task.id)})
+        return None
 
 
 def render(progress: dict | None) -> str:
