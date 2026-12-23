@@ -6,7 +6,8 @@ Jira Cloud REST API v3, checked against Atlassian's OpenAPI document (swagger-v3
   `nextPageToken`; answers `issues`, `nextPageToken`, `isLast`. The JQL must be bounded: it always
   names the mapped projects.
 - `GET /rest/api/3/issue/{key}/changelog`: `startAt`/`maxResults` pages of `values` with `id`,
-  `author`, `created`, `items[]` (`field`, `fromString`, `toString`).
+  `author`, `created`, `items[]` (`field`, `fieldId`, `fromString`, `toString`), oldest first.
+- `GET /rest/api/3/issue/{key}`: `fields`.
 - `GET`/`POST /rest/api/3/issue/{key}/comment`: bodies in Atlassian Document Format (ADF).
 - `author.emailAddress` "may be returned as null" depending on the user's privacy settings, so a
   Taskpod user links their Jira account ID; an email matches only when Jira shows it.
@@ -33,6 +34,7 @@ log = logging.getLogger("taskpod.jira")
 
 SOURCE = "jira_issue"
 MAX_PAGES = 10
+MAX_CHANGELOG_PAGES = 100
 _KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,49}-[0-9]{1,10}$")
 _PROJECT = re.compile(r"^[A-Z][A-Z0-9_]{0,49}$")
 _ACCOUNT = re.compile(r"^[A-Za-z0-9:_-]{6,128}$")
@@ -183,35 +185,63 @@ class JiraClient:
         change added it and the first change of the labels, if any, found it there already. Labels
         are compared without case, as JQL does."""
         wanted = label.casefold()
-        latest, first_before, complete = None, None, False
+        latest, first_before = None, None
         former_keys: list[str] = []
-        start = 0
-        for _ in range(MAX_PAGES):
-            data = await self._get(f"/rest/api/3/issue/{issue.key}/changelog", startAt=start, maxResults=100)
-            values = data.get("values") or []
-            for h in values:
-                for item in h.get("items") or []:
-                    if str(item.get("field")).lower() == "key" and item.get("fromString"):
-                        former_keys.append(str(item["fromString"]))
-                    if item.get("field") != "labels":
-                        continue
-                    before = set((item.get("fromString") or "").casefold().split())
-                    after = set((item.get("toString") or "").casefold().split())
-                    if first_before is None:
-                        first_before = before
-                    if wanted in after and wanted not in before:
-                        a = h.get("author") or {}
-                        latest = Actor(event_id=str(h.get("id")), account_id=str(a.get("accountId") or ""),
-                                       email=a.get("emailAddress"), name=str(a.get("displayName") or ""),
-                                       at=_time(h.get("created")))
-            start += len(values)
-            if data.get("isLast", True) or not values:
-                complete = True
-                break
-        created_with_it = complete and (first_before is None or wanted in first_before)
+        for h in await self._changelog(issue.key):
+            for item in h.get("items") or []:
+                if str(item.get("field")).lower() == "key" and item.get("fromString"):
+                    former_keys.append(str(item["fromString"]))
+                if item.get("field") != "labels":
+                    continue
+                before = set((item.get("fromString") or "").casefold().split())
+                after = set((item.get("toString") or "").casefold().split())
+                if first_before is None:
+                    first_before = before
+                if wanted in after and wanted not in before:
+                    a = h.get("author") or {}
+                    latest = Actor(event_id=str(h.get("id")), account_id=str(a.get("accountId") or ""),
+                                   email=a.get("emailAddress"), name=str(a.get("displayName") or ""),
+                                   at=_time(h.get("created")))
+        created_with_it = first_before is None or wanted in first_before
         if latest is None and created_with_it and issue.creator_id:
             latest = Actor(event_id="created", account_id=issue.creator_id, email=issue.creator_email, name="")
         return replace(latest, former_keys=tuple(former_keys)) if latest else None
+
+    async def _changelog(self, key: str) -> list[dict]:
+        """All of the issue's changes, oldest first. JiraError rather than a part of them."""
+        found: list[dict] = []
+        for _ in range(MAX_CHANGELOG_PAGES):
+            data = await self._get(f"/rest/api/3/issue/{key}/changelog", startAt=len(found), maxResults=100)
+            values = data.get("values") or []
+            found += values
+            if data.get("isLast", len(found) >= int(data.get("total") or 0)):
+                return found
+            if not values:
+                break
+        raise JiraError("Jira did not return the whole history of the issue")
+
+    async def vouched_text(self, issue: JiraIssue, actor: Actor) -> tuple[JiraIssue, list[str]]:
+        """The issue with its text as it is now, and the names of those who edited the text after
+        `actor` labelled it (or created it with the label), other than `actor`.
+
+        The text is read before the history, so an edit in between is found. It is not the text of
+        the search, whose index can lag behind the issue."""
+        data = await self._get(f"/rest/api/3/issue/{issue.key}", fields="summary,description")
+        f = data.get("fields") or {}
+        now = replace(issue, summary=str(f.get("summary") or ""), description=adf_text(f.get("description")).strip())
+        if actor.at is None and actor.event_id != "created":
+            raise JiraError("Jira does not say when the label was added")
+        others = set()
+        for h in await self._changelog(issue.key):
+            if not any(str(i.get(name)).lower() in ("summary", "description")
+                       for i in h.get("items") or [] for name in ("field", "fieldId")):
+                continue
+            at, a = _time(h.get("created")), h.get("author") or {}
+            if actor.at is not None and at is not None and at < actor.at:
+                continue
+            if not a.get("accountId") or a["accountId"] != actor.account_id:
+                others.add(str(a.get("displayName") or "someone Jira does not name"))
+        return now, sorted(others)
 
     async def comments(self, key: str) -> list[JiraComment]:
         """The comments (the newest 1,000), oldest first, without Taskpod's own."""
@@ -389,6 +419,12 @@ class JiraIntake:
         not_ready = intake.readiness(user, "My token")
         if not_ready:
             return IntakeItem.NOT_READY, not_ready, None
+        issue, others = await self.client.vouched_text(issue, actor)
+        if others:
+            since = "the issue was created" if actor.event_id == "created" else "the label was added"
+            return IntakeItem.REJECTED, (f"the summary or description was edited after {since}, by "
+                                         f"{', '.join(others)}. Read the issue again, then remove the label and "
+                                         "add it again."), None
         base = await self.git.default_branch(repo)
         comments = await self.client.comments(issue.key)
         trusted = await self._trusted(actor, comments)

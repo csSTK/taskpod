@@ -331,7 +331,8 @@ intake:
 
 The task gets the last 30 comments by the person who added the label and by people who linked their
 Jira account in Taskpod, and says how many others were left out. An issue created with the label
-belongs to its creator, not to its reporter.
+belongs to its creator, not to its reporter. As on GitHub, an edit of the summary or description by
+someone else after that needs a new label.
 
 Users link their Jira account on **My token** (paste their Jira profile URL). The task carries the
 issue key as its ticket key, and the PR links the Jira issue.

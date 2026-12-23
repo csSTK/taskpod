@@ -20,6 +20,7 @@ from test_web import csrf
 web = test_web.web
 BASE = "https://acme.atlassian.net"
 REPO = "acme/shop"
+LABELLED = "2026-12-06T10:00:00.000+0000"
 
 
 def adf(text):
@@ -37,16 +38,21 @@ class FakeJira:
         self.posted = []  # (key, ADF body)
         self.requests = []
         self.search_status = 200
+        self.texts = {}  # key -> the issue's fields where they differ from the search's
+        self.page = 100  # most changelog entries per answer
+        self.on_text = None  # called when an issue's text was read
+        self.changelog_cut = False
 
     def add(self, key, *, summary="Fix invoice date", description="The date is wrong.", updated="2026-12-06T10:00:00.000+0000",
             labeller="acc-alice", email=None, event_id=None, creator="acc-creator"):
         event_id = event_id or "100" + key.split("-")[1]
+        self.texts.pop(key, None)
         self.issues[key] = {"summary": summary, "description": adf(description), "project": {"key": key.split("-")[0]},
                             "updated": updated, "creator": {"accountId": creator}, "reporter": {"accountId": "acc-rep"}}
         self.ids.setdefault(key, str(10_000 + len(self.ids)))
         self.changelogs[key] = [] if labeller is None else [
-            {"id": "1", "author": {"accountId": "x"}, "items": [{"field": "status", "fromString": "A", "toString": "B"}]},
-            {"id": event_id, "author": {"accountId": labeller, "emailAddress": email, "displayName": "Alice"},
+            {"id": "1", "created": LABELLED, "author": {"accountId": "x"}, "items": [{"field": "status", "fromString": "A", "toString": "B"}]},
+            {"id": event_id, "created": LABELLED, "author": {"accountId": labeller, "emailAddress": email, "displayName": "Alice"},
              "items": [{"field": "labels", "fromString": "backend", "toString": "backend taskpod"}]}]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -60,7 +66,17 @@ class FakeJira:
                 {"id": self.ids[k], "key": k, "fields": f} for k, f in self.issues.items()]}))
         if path.endswith("/changelog"):
             key = path.split("/")[5]
-            return httpx.Response(200, json={"isLast": True, "startAt": 0, "values": self.changelogs[key]})
+            start, values = int(request.url.params["startAt"]), self.changelogs[key]
+            page = [] if self.changelog_cut else values[start:start + self.page]
+            return httpx.Response(200, json={"isLast": not self.changelog_cut and start + len(page) >= len(values),
+                                             "startAt": start, "total": len(values), "values": page})
+        if path.count("/") == 5:
+            key = path.split("/")[5]
+            answer = httpx.Response(200, content=json.dumps(
+                {"key": key, "fields": self.texts.get(key) or self.issues[key]}))
+            if self.on_text:
+                self.on_text()
+            return answer
         if path.endswith("/comment") and request.method == "GET":
             key = path.split("/")[5]
             found = sorted(self.comments.get(key, []), key=lambda c: c["created"],
@@ -335,3 +351,85 @@ async def test_one_broken_issue_does_not_stop_the_others(sessions, user, git):
     assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
     assert jira.STATUS["errors"] == ["SHOP-1: unexpected error (AttributeError)"]
     assert (await tasks(sessions))[0].title == "Null  and ?"
+
+
+# Text edited after the label
+
+def edit(author, created, field="description"):
+    return history("900", field, "a", "b", author=author, created=created)
+
+
+BEFORE, AFTER = "2026-12-06T09:59:59.999+0000", "2026-12-06T10:00:01.000+0000"
+
+
+@pytest.mark.parametrize("entry, starts", [
+    (edit("acc-mallory", BEFORE), True),
+    (edit("acc-alice", AFTER), True),
+    (edit("acc-mallory", AFTER, "assignee"), True),
+    (edit("acc-mallory", AFTER), False),
+    (edit("acc-mallory", LABELLED, "summary"), False),
+    (edit(None, AFTER), False),
+    ({**edit("acc-mallory", AFTER), "created": None}, False),
+])
+async def test_edits_after_the_label(sessions, user, git, entry, starts):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-1")
+    fj.changelogs["SHOP-1"].append(entry)
+    fj.page = 1  # every entry on a page of its own
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == int(starts)
+    assert len(await tasks(sessions)) == int(starts)
+    assert ("was edited after the label was added" in text_of(fj.posted[0][1])) is not starts
+
+
+async def test_labelling_an_edited_issue_again_starts_it(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-1")
+    fj.changelogs["SHOP-1"].append(edit("acc-mallory", AFTER))
+    it = JiraIntake(settings(), sessions, git, fj.client())
+    assert await it.poll() == 0
+    fj.changelogs["SHOP-1"].append(history("901", "labels", "", "taskpod", created="2026-12-06T11:00:00.000+0000"))
+    fj.issues["SHOP-1"]["updated"] = "2026-12-06T11:00:00.000+0000"
+    assert await it.poll() == 1
+
+
+@pytest.mark.parametrize("author, starts", [("acc-creator", True), ("acc-mallory", False)])
+async def test_edits_of_an_issue_created_with_the_label(sessions, user, git, author, starts):
+    await ready(sessions, user, account="acc-creator")
+    fj = FakeJira()
+    fj.add("SHOP-1", labeller=None)
+    fj.changelogs["SHOP-1"] = [edit(author, BEFORE)]
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == int(starts)
+    assert ("was edited after the issue was created" in text_of(fj.posted[0][1])) is not starts
+
+
+async def test_an_edit_while_the_text_is_read_is_found(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-1")
+    fj.on_text = lambda: fj.changelogs["SHOP-1"].append(edit("acc-mallory", AFTER))
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 0
+    assert await tasks(sessions) == []
+
+
+async def test_the_prompt_has_the_issues_text_not_the_search_index(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-1", description="Old text.")
+    fj.texts["SHOP-1"] = {"summary": "New title", "description": adf("New text.")}
+    assert await JiraIntake(settings(), sessions, git, fj.client()).poll() == 1
+    [task] = await tasks(sessions)
+    assert task.title == "New title" and "New text." in task.prompt and "Old text." not in task.prompt
+
+
+async def test_an_incomplete_history_is_tried_again(sessions, user, git):
+    await ready(sessions, user)
+    fj = FakeJira()
+    fj.add("SHOP-1")
+    fj.on_text = lambda: setattr(fj, "changelog_cut", True)
+    it = JiraIntake(settings(), sessions, git, fj.client())
+    assert await it.poll() == 0 and fj.posted == []
+    assert "whole history" in jira.STATUS["errors"][0]
+    fj.on_text, fj.changelog_cut = None, False
+    assert await it.poll() == 1
