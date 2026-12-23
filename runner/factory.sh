@@ -165,7 +165,7 @@ factory_run_step() {
   flags+=(--disallowedTools "$(jq -r '["AskUserQuestion"] + (.disallowedTools // []) | unique | join(",")' <<<"$spec")")
   flags+=(--append-system-prompt "$system")
   # A step may opt out of saving partial work (e.g. planning that changes no files).
-  [ "$(jq -r '.savePartial // true' <<<"$spec")" = "false" ] || SAVE_ENABLED=1
+  [ "$(jq -r '.savePartial == false' <<<"$spec")" = "true" ] || SAVE_ENABLED=1
 
   step "$id" "${title}${model:+ (${model})}"
   log "running the step ${id} of ${FACTORY_NAME}${model:+ (model ${model})}"
@@ -208,9 +208,13 @@ factory_publish() {
   cd "$REPO_DIR" || finish error "" "clone directory missing"
   if [ "$FACTORY_GIT_MODE" = "local-origin" ]; then
     head="$(git -C "$FACTORY_ORIGIN" rev-parse "refs/heads/${TASKPOD_BASE_BRANCH}")"
-    [ "$head" != "$BASE_SHA" ] || finish no_changes "" "$SUMMARY"
+    if [ "$head" = "$BASE_SHA" ]; then
+      [ -z "$SAVE_ENABLED" ] || ! holds_unpushed_work \
+        || fail_with_partial stopped "The factory ended without pushing its work to origin ${TASKPOD_BASE_BRANCH}. ${SUMMARY}"
+      finish no_changes "" "$SUMMARY"
+    fi
     git -C "$FACTORY_ORIGIN" merge-base --is-ancestor "$BASE_SHA" "$head" \
-      || finish error "" "the base branch was rewritten during the run"
+      || factory_fail error "the base branch was rewritten during the run"
   else
     step push "Commit and push ${TASKPOD_WORK_BRANCH}"
     clear_stale_index_lock
@@ -221,7 +225,7 @@ factory_publish() {
     head="$(git rev-parse HEAD)"
     [ "$head" != "$BASE_SHA" ] || finish no_changes "" "$SUMMARY"
     git merge-base --is-ancestor "$BASE_SHA" "$head" \
-      || finish error "" "the factory rewrote the history it started from"
+      || factory_fail error "the factory rewrote the history it started from"
   fi
   local gitdir="$REPO_DIR"
   if [ "$FACTORY_GIT_MODE" = "local-origin" ]; then
@@ -232,6 +236,9 @@ factory_publish() {
   publish_work "$gitdir" "$head"  # finishes with push_failed when GitHub refuses the push
   head="$PUSHED"
   SAVE_ENABLED=""
+  write_result ok "$head" "$SUMMARY"  # the code is safe: a SIGTERM or a kill from here on changes nothing
+  # shellcheck disable=SC2034  # read by on_term in entrypoint.sh
+  RESULT_FINAL=ok
   # A script may publish more after the code is safe (wavework pushes its beads here).
   if declare -F factory_after_push > /dev/null; then
     factory_after_push "$head" || log "warning: factory_after_push failed"

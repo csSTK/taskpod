@@ -37,10 +37,10 @@ def install_wavework(sandbox, config=WAVEWORK_CONFIG):
         p.chmod(0o777 if p.is_dir() else 0o666)
 
 
-def run(sandbox, *, t2t="epic", nt="push", extra_env=None):
+def run(sandbox, *, t2t="epic", nt="push", extra_env=None, **kwargs):
     env = {"TASKPOD_PIPELINE": "wavework", "FAKE_T2T": t2t, "FAKE_NT": nt, **(extra_env or {})}
     return run_entrypoint(sandbox, "unused", extra_env=env, image=IMAGE,
-                          fake_claude="fake-claude-wavework.sh", fake_bd="fake-bd.sh")
+                          fake_claude="fake-claude-wavework.sh", fake_bd="fake-bd.sh", **kwargs)
 
 
 def claude_calls(sandbox) -> list[list[str]]:
@@ -527,3 +527,30 @@ def test_continue_branch_builds_on_it(sandbox):
     assert head == result["commit"] and head != earlier
     git(*gd, "merge-base", "--is-ancestor", earlier, head)  # raises unless a fast-forward
     assert git(*gd, "rev-parse", "main") == main_before
+
+
+@needs_image
+def test_sigterm_during_the_bead_push_keeps_the_ok_result(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, extra_env={"FAKE_BD_PUSH": "hang"}, stop_when_started=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert result["result"] == "ok" and "Epic e2e-x1 is done" in result["summary"]
+    assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "rev-parse", "claude/task-11111111") == result["commit"]
+
+
+@needs_image
+def test_epic_is_not_closed_when_beads_cannot_list_its_tasks(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, t2t="mixed", extra_env={"FAKE_BD_LIST": "fail-later"})
+    assert result["result"] == "error" and "bd list failed" in result["summary"], proc.stdout + proc.stderr
+    assert "database is locked" in proc.stdout + proc.stderr
+    assert result["partial_branch"] == "claude/task-11111111"  # the sub-epic's work
+    assert not any(call.startswith("bd close e2e-x1 ") for call in bd_calls(sandbox))
+
+
+@needs_image
+def test_closed_epic_whose_push_is_missing_keeps_its_commits(sandbox):
+    install_wavework(sandbox)
+    proc, result = run(sandbox, nt="unpushed")
+    assert result["result"] == "stopped" and "were not pushed" in result["summary"], proc.stdout + proc.stderr
+    assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "show", f"{result['partial_branch']}:one.txt") == "one"

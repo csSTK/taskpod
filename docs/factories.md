@@ -111,7 +111,8 @@ script) and the rules for the git mode. Taskpod pushes; the factory never opens 
   whatever it leaves uncommitted, becomes the pull request.
 - **`local-origin`**: for factories that push their finished work, as wavework does. `origin` is a
   local bare copy of the repository, so the factory can push to `origin/<base branch>` as on a
-  developer's machine. Only what reaches it becomes the pull request. GitHub's base branch is never
+  developer's machine. Only what reaches it becomes the pull request. A run that ends with work it
+  did not push there is *Stopped, work saved*, with that work on the work branch. GitHub's base branch is never
   touched.
 
 In both modes a continued run (a revision, or continuing partial work) starts from the work
@@ -132,7 +133,8 @@ sources the script before the run. It can:
 - **Add hooks to the default run.** `factory_before_steps` runs after the clone and setup,
   before the first step (for example to bootstrap a factory's database).
   `factory_after_push <commit>` runs once the code is pushed (for example to sync the factory's
-  state). If it fails, only a warning is logged.
+  state). If it fails, only a warning is logged, and the run's result is already written: stopping
+  the pod meanwhile does not fail the task.
 - **Replace the run** by defining `run_factory`. It must end the run through one of the helpers
   that finish it.
 
@@ -145,7 +147,7 @@ Helpers:
 | `run_setup` | Runs `.taskpod/setup.sh`; sets `SETUP_NOTE` |
 | `factory_run_step <id>` | Runs one manifest step (questions, output, partial work included) |
 | `factory_run_steps` | All steps in order |
-| `factory_publish` | Commits or takes the local origin's head, pushes the work branch, finishes `ok` or `no_changes` |
+| `factory_publish` | Commits or takes the local origin's head, pushes the work branch, finishes `ok`, `no_changes` or `stopped` |
 | `step <id> <title>` | Starts a step on the task page |
 | `log <text>` | A log line |
 | `run_claude <log> <prompt> [flags]`, `classify <log>` | A session of your own; sets `CODE` and `SUMMARY` |

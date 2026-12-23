@@ -870,3 +870,97 @@ def test_failing_setup_script_is_reported_not_fatal(sandbox):
     assert "warning: .taskpod/setup.sh failed with exit code 3" in proc.stdout
     prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
     assert "failed (exit code 3" in prompt and "npm ERR! 404 left-pad" in prompt
+
+
+@needs_image
+def test_setup_script_may_leave_a_background_process(sandbox):
+    add_setup_script(sandbox, "sleep 300 &\necho server started\n")
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, "edit", extra_env={"TASKPOD_SETUP_TIMEOUT_SECONDS": "100"})
+    assert time.monotonic() - started < 60, "the runner waited for the background process"
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "server started" in proc.stdout
+
+
+@needs_image
+def test_new_files_beside_setup_files_are_committed(sandbox):
+    add_setup_script(sandbox, "mkdir -p config/sub node_modules many\necho a > config/local.env\necho a > 'my file'\n"
+                              "echo a > 'config/sub/größe [1]*.txt'\necho a > 'end '\necho a > node_modules/a.js\n"
+                              "for i in $(seq 600); do : > many/$i; done\n")
+    proc, result = run_entrypoint(sandbox, "newfiles")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert remote_git(sandbox, "ls-tree", "-r", "--name-only", WORK).splitlines() == [
+        ".taskpod/setup.sh", "README.md", "config/settings.py"]
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "new files included: many/ node_modules/" in prompt
+
+
+@needs_image
+def test_merge_fix_finds_markers_in_a_file_with_a_non_ascii_name(sandbox):
+    push_to_main(sandbox, "größe.md", "start\n")
+    push_conflicting_work(sandbox)
+    work = sandbox / "seed-pr"
+    (work / "größe.md").write_text("from the PR\n")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "pr", cwd=work)
+    git("push", "-q", "origin", WORK, cwd=work)
+    pr = git("rev-parse", "HEAD", cwd=work)
+    push_to_main(sandbox, "größe.md", "from main\n")
+    proc, result = run_entrypoint(sandbox, "resolve", extra_env=MERGE_ENV)  # overlooks größe.md
+    assert result["result"] == "merge_conflicts" and "größe.md" in result["summary"], proc.stdout + proc.stderr
+    assert remote_git(sandbox, "rev-parse", WORK) == pr
+
+
+@needs_image
+def test_setup_script_is_not_blamed_for_the_conflicts_of_a_merge_fix(sandbox):
+    add_setup_script(sandbox, "echo x >> .taskpod/setup.sh\n")
+    push_conflicting_work(sandbox)
+    push_to_main(sandbox, "README.md", "# Test repo\nfrom main\n")
+    proc, result = run_entrypoint(sandbox, "resolve", extra_env=MERGE_ENV)
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "changed tracked files: .taskpod/setup.sh \n" in proc.stdout
+
+
+@needs_image
+def test_lfs_and_submodules_are_named_to_the_agent(sandbox):
+    seed = sandbox / "seed"
+    (seed / "img").mkdir()
+    (seed / "img" / ".gitattributes").write_text("*.png filter=lfs diff=lfs merge=lfs -text\n")
+    git("update-index", "--add", "--cacheinfo", f"160000,{git('rev-parse', 'HEAD', cwd=seed)},lib", cwd=seed)
+    (seed / "lib").mkdir()
+    add_setup_script(sandbox, "true\n")
+    proc, result = run_entrypoint(sandbox, "edit")
+    assert result["result"] == "ok", proc.stdout + proc.stderr
+    assert "warning: this repository uses Git LFS" in proc.stdout
+    assert "warning: this repository has submodules" in proc.stdout
+    prompt = (sandbox / "out" / "claude-args").read_text().split("\0")[1]
+    assert "no git-lfs" in prompt and "Git submodules" in prompt and "setup.sh ran before you started" in prompt
+
+
+# A remote that accepts the connection and then stays silent.
+
+def silent_remote(sandbox: Path, what: str) -> str:
+    """Sends pushes (`pushInsteadOf`) or all Git traffic (`insteadOf`) to a server that never answers.
+    Returns the container command; the server marks its first connection for `stop_when_started`."""
+    config = sandbox / "out" / "gitconfig"
+    config.write_text(f'[safe]\n\tdirectory = *\n[url "http://127.0.0.1:9418/"]\n\t{what} = file:///remote/\n')
+    config.chmod(0o666)
+    server = ("use IO::Socket::INET; $s = IO::Socket::INET->new(LocalAddr => \"127.0.0.1:9418\", Listen => 5); "
+              "while ($c = $s->accept) { push @open, $c; open F, \">/out/claude-started\"; close F }")
+    return f"perl -e '{server}' & exec /entrypoint.sh"
+
+
+@needs_image
+def test_silent_push_is_given_up(sandbox):
+    started = time.monotonic()
+    proc, result = run_entrypoint(sandbox, "edit", command=silent_remote(sandbox, "pushInsteadOf"), extra_env={
+        "TASKPOD_GIT_STALL_SECONDS": "3", "TASKPOD_PUSH_RETRY_SECONDS": "5"})
+    assert result["result"] == "push_failed", proc.stdout + proc.stderr
+    assert time.monotonic() - started < 90
+
+
+@needs_image
+@pytest.mark.parametrize("what", ["pushInsteadOf", "insteadOf"])
+def test_sigterm_is_handled_during_a_silent_push_or_clone(sandbox, what):
+    proc, result = run_entrypoint(sandbox, "edit", command=silent_remote(sandbox, what), stop_when_started=True)
+    assert proc.returncode == 1, proc.stdout + proc.stderr  # finished itself, not killed (137)
+    assert result["result"] == "error" and "SIGTERM" in result["summary"]

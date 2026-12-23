@@ -213,8 +213,49 @@ def test_local_origin_pushes_what_reached_the_local_origin(sandbox):
 def test_local_origin_without_a_push_is_no_changes(sandbox):
     setup_repo(sandbox)
     manifest = {"git": "local-origin", "steps": [{"id": "ship", "prompt": "/ship"}]}
-    proc, result = run(sandbox, manifest=manifest, fake={"ship": "commit"})
-    assert result["result"] == "no_changes"
+    proc, result = run(sandbox, manifest=manifest, fake={"ship": "noop"})
+    assert result["result"] == "no_changes" and "partial_branch" not in result
+
+
+@needs_image
+@pytest.mark.parametrize("mode, file", [("commit", "ship.txt"), ("edit", "README.md")])
+def test_local_origin_work_that_was_not_pushed_is_kept(sandbox, mode, file):
+    setup_repo(sandbox)
+    manifest = {"git": "local-origin", "steps": [{"id": "ship", "prompt": "/ship"}]}
+    proc, result = run(sandbox, manifest=manifest, fake={"ship": mode})
+    assert result["result"] == "stopped" and "without pushing" in result["summary"], proc.stdout + proc.stderr
+    assert result["partial_branch"] == "claude/task-11111111"
+    assert "from ship" in git(*gd(sandbox), "show", f"claude/task-11111111:{file}")
+
+
+@needs_image
+def test_rewritten_history_keeps_the_work(sandbox):
+    setup_repo(sandbox)
+    proc, result = run(sandbox, manifest={"steps": [{"id": "go", "prompt": "/go"}]}, fake={"go": "rewrite"})
+    assert result["result"] == "error" and "rewrote the history" in result["summary"], proc.stdout + proc.stderr
+    assert git(*gd(sandbox), "show", f"{result['partial_branch']}:go.txt") == "from go"
+
+
+@needs_image
+def test_failed_step_with_save_partial_false_saves_nothing(sandbox):
+    setup_repo(sandbox)
+    proc, result = run(sandbox, manifest=TWO_STEPS, fake={"plan": "half"})
+    assert result["result"] == "max_turns" and "partial_branch" not in result, proc.stdout + proc.stderr
+    assert remote_branches(sandbox) == ["main"]
+
+
+@needs_image
+def test_sigterm_after_the_push_keeps_the_ok_result(sandbox):
+    setup_repo(sandbox)
+    script = "factory_after_push() { touch /out/claude-started; sleep 600 & wait; }\n"
+    root = package(sandbox, {"script": "factory.sh", "steps": [{"id": "go", "prompt": "/go"}]}, script=script)
+    proc, result = run_entrypoint(
+        sandbox, "unused", fake_claude="fake-claude-factory.sh", volumes=[f"{root}:/factories:ro"],
+        stop_when_started=True,
+        extra_env={"TASKPOD_PIPELINE": "factory", "TASKPOD_FACTORY": "acme", "TASKPOD_FACTORY_ROOT": "/factories"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert result["result"] == "ok"
+    assert git(*gd(sandbox), "rev-parse", "claude/task-11111111") == result["commit"]
 
 
 @needs_image
