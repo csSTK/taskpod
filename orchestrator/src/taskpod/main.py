@@ -13,7 +13,6 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from starlette.exceptions import HTTPException
-from starlette.middleware.sessions import SessionMiddleware
 
 from taskpod import attachments, preflight
 from taskpod.api.routes import router as api_router
@@ -25,11 +24,11 @@ from taskpod.service import ServiceError
 from taskpod.ui import routes as ui
 
 log = logging.getLogger("taskpod.app")
+ISOLATION_REFRESH_SECONDS = 600
 # Shutdown has to fit in the pod's termination grace period (30 seconds): first open responses get
 # DRAIN_SECONDS (cli.cmd_serve), then the worker this long to finish its step.
 DRAIN_SECONDS = 5
 WORKER_STOP_SECONDS = 20
-ISOLATION_REFRESH_SECONDS = 600
 NO_APP_WARNING = ("Taskpod has no GitHub App yet, so tasks cannot run. An admin can create it on the "
                   "admin page.")
 # The largest request a client may send. The largest real one is a chat message with
@@ -101,8 +100,8 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
             if settings.auth_mode == "local" and await local.ensure_initial_admin(s, settings.local_admin_password):
                 log.info("admin account created or its password set from the generated Secret")
             await _sync_token_flags(s)
-        worker = worker_task = None
         background = [asyncio.create_task(_refresh_isolation())]
+        worker = worker_task = None
         if run_worker and hasattr(cluster, "run_preflight"):
             background.append(asyncio.create_task(_startup_preflight()))
         if run_worker:
@@ -112,12 +111,12 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
             background.append(worker_task)
         try:
             yield
+        finally:
             if worker_task is not None:
                 # Let the step under way finish: stopped between a merge on GitHub and the commit
                 # that records it, it would be done twice or lost.
                 worker.stopping.set()
                 await asyncio.wait([worker_task], timeout=WORKER_STOP_SECONDS)
-        finally:
             for t in background:
                 t.cancel()
 
@@ -173,8 +172,8 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.sessions = sessionmaker
     app.state.cluster = cluster
     app.state.git = git
-    app.state.stopping = lambda: False  # True once the server shuts down (cli.cmd_serve): open logs end
     app.state.repos = RepoCatalog(settings, git)
+    app.state.stopping = lambda: False  # True once the server shuts down (cli.cmd_serve): open logs end
     app.state.notify_transport = None  # httpx transport for webhook tests; tests replace it
     app.state.isolation_mode = lambda: state["isolation"]
     app.state.egress_warning = lambda: " ".join(w for w in (
@@ -194,7 +193,7 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
     app.state.run_preflight = run_preflight
 
     app.add_middleware(
-        SessionMiddleware, secret_key=settings.session_secret, session_cookie="taskpod_session",
+        sessions.SessionMiddleware, secret_key=settings.session_secret, session_cookie="taskpod_session",
         max_age=sessions.SESSION_SECONDS, same_site="lax", https_only=settings.cookie_secure,
     )
     app.add_middleware(BodyLimit, limit=MAX_BODY)
@@ -212,6 +211,8 @@ def create_app(settings: Settings, sessionmaker, cluster, git, *, start_worker: 
 
     @app.exception_handler(ServiceError)
     async def service_error(request: Request, exc: ServiceError):
+        if request.url.path in ("/auth/login", "/auth/callback"):  # OIDC: these are opened in the browser
+            return ui.render(request, "login.html", None, status=exc.status, oidc=True, error=exc.message)
         if request.url.path.startswith(("/api/", "/auth/")):
             return JSONResponse({**exc.details, "code": exc.code, "message": exc.message}, status_code=exc.status)
         if exc.status == 401:

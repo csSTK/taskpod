@@ -4,19 +4,40 @@
 <section class="card">
   <h1>Users</h1>
   {% if error %}<p class="error">{{ error }}</p>{% endif %}
-  <table>
-    <thead><tr><th>User</th><th>Email</th><th>Admin</th><th>Token</th><th>Notice</th>{% if auth_mode == "local" %}<th>Two-factor</th>{% endif %}</tr></thead>
+  <div class="table-scroll">
+  <table id="users">
+    <thead><tr><th>User</th><th>Email</th><th>Admin</th><th>Token</th><th>Notice</th><th>Linked accounts</th>{% if auth_mode == "local" %}<th>Two-factor</th>{% endif %}<th>Access</th></tr></thead>
     <tbody>
     {% for u in users %}
     <tr><td>{{ u.display_name }} <small>{{ u.subject }}</small></td><td>{{ u.email }}</td><td>{{ "yes" if u.is_admin }}</td>
       <td>{{ "saved" if u.has_token else "none" }}</td><td>{{ "accepted" if u.accepted_notice_at else "pending" }}</td>
+      <td>{% for kind, label, account in (("github", "GitHub", u.github_login), ("jira", "Jira", u.jira_account)) if account %}
+        <div>{{ label }}: {{ account }}
+        <form method="post" action="/admin/users/{{ u.id }}/links/{{ kind }}/clear" class="inline" data-confirm="Remove the {{ label }} account {{ account }} from {{ u.subject }}? Its labels then no longer start tasks as this user.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Clear</button></form></div>
+        {% endfor %}</td>
       {% if auth_mode == "local" %}<td>{% if u.mfa_enabled_at %}on
-        <form method="post" action="/admin/users/{{ u.id }}/mfa/reset" class="inline" data-confirm="Turn off two-factor authentication for {{ u.subject }}? They can then log in with their password alone.">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Reset</button></form>
-        {% elif u.password_hash %}off{% endif %}</td>{% endif %}</tr>
+        {% if u.id != user.id %}<form method="post" action="/admin/users/{{ u.id }}/mfa/reset" class="inline" data-confirm="Turn off two-factor authentication for {{ u.subject }}? They can then log in with their password alone.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Reset</button></form>{% endif %}
+        {% elif u.password_hash %}off{% endif %}</td>{% endif %}
+      <td>{% if u.disabled_at %}disabled
+        <form method="post" action="/admin/users/{{ u.id }}/enable" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link">Enable</button></form>
+        {% elif u.id != user.id %}
+        <form method="post" action="/admin/users/{{ u.id }}/disable" class="inline" data-confirm="Disable {{ u.subject }}? Their sessions end, their API tokens are deleted and none of their tasks start. A task that runs now goes on; cancel it below if it should not.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="link danger">Disable</button></form>
+        {% endif %}
+        {% if auth_mode == "local" and u.password_hash and u.id != user.id and u.subject != "admin" %}
+        <details><summary>New password</summary>
+        <form method="post" action="/admin/users/{{ u.id }}/password" data-confirm="Set a new password for {{ u.subject }}? Their sessions end and their API tokens are deleted.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label>New password <input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
+          <button type="submit">Set password</button></form></details>
+        {% endif %}</td></tr>
     {% endfor %}
     </tbody>
   </table>
+  </div>
   {% if auth_mode == "local" %}
   <h2>New user</h2>
   <form method="post" action="/admin/users" class="grid">

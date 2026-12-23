@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 
 import segno
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskpod import vault
 from taskpod.db.models import User
@@ -48,7 +49,7 @@ RECOVERY_COUNT = 10
 PENDING_SECONDS = 5 * 60
 _PURPOSE = "totp"
 _RECOVERY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o, 1/l/i
-_DIGITS_RE = re.compile(r"^\d{6}$")
+_DIGITS_RE = re.compile(r"^[0-9]{6}$")
 
 
 class MfaError(Exception):
@@ -114,7 +115,8 @@ def format_secret(secret: str) -> str:
 # Recovery codes
 
 def _normalize(code: str) -> str:
-    return re.sub(r"[\s-]", "", code).lower()
+    """Without spaces and dashes, lower-case, and with plain digits: some phone keyboards type others."""
+    return re.sub(r"\d", lambda m: str(int(m[0])), re.sub(r"[\s-]", "", code).lower())
 
 
 def _hash_recovery(code: str) -> str:
@@ -187,9 +189,16 @@ def regenerate_recovery(user: User) -> list[str]:
 
 # Checking a code
 
+async def lock(s: AsyncSession, user: User) -> None:
+    """Lock the user's row and read it again. Every caller of verify() and confirm_setup() needs
+    this first: otherwise parallel requests check their codes against the same old counters.
+    `key_share`: does not block inserts that refer to the user."""
+    await s.refresh(user, with_for_update={"key_share": True})
+
+
 def verify(master_key: bytes, user: User, code: str, *, now: float | None = None) -> None:
     """Accept a code from the app or a recovery code, or raise MfaError. Updates the user's
-    counters either way: the caller must commit even when this raises."""
+    counters either way: the caller must lock() the user first and commit even when this raises."""
     at = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
     if not enabled(user):
         raise MfaError("Two-factor authentication is off for this account.")

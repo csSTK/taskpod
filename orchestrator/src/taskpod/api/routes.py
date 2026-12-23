@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from taskpod import attachments, branches, notifications, releases, service, usage, vault, wavework
@@ -19,6 +20,12 @@ from taskpod.db.models import Task, TaskEvent, TaskStatus, User
 from taskpod.service import ServiceError
 
 router = APIRouter()
+# How often an open log stream checks that its reader is still logged in and may read the task.
+STREAM_CHECK_SECONDS = 5
+# Integers the database can hold.
+BigInt = Annotated[int, Query(ge=-2**63, le=2**63 - 1)]
+SlotPath = Annotated[int, Path(ge=-2**31, le=2**31 - 1)]
+IdPath = Annotated[int, Path(ge=-2**63, le=2**63 - 1)]
 
 
 def screenshot_response(a) -> Response:
@@ -33,6 +40,14 @@ def screenshot_response(a) -> Response:
 class Strict(BaseModel):
     # Unknown fields are rejected, so e.g. a forged `user_id` can never be smuggled in.
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("*")
+    @classmethod
+    def _no_nul(cls, value):
+        for v in value if isinstance(value, list) else (value,):
+            if isinstance(v, str) and "\0" in v:  # Postgres cannot store it
+                raise ValueError("contains a NUL character")
+        return value
 
 
 class TokenBody(Strict):
@@ -190,6 +205,15 @@ async def _user(request: Request, s, *, notice: bool = True, admin: bool = False
     return user
 
 
+async def _admin_session(request: Request, s) -> User:
+    """An admin in a browser session, for changes to accounts: a leaked API token must not become
+    an account of its own or weaken someone's login."""
+    user = await _user(request, s, admin=True)
+    if sessions.token_auth(request):
+        raise ServiceError(403, "session_required", "Manage users from Taskpod's admin page.")
+    return user
+
+
 def _db(request: Request):
     return request.app.state.sessions()
 
@@ -197,16 +221,18 @@ def _db(request: Request):
 # Auth
 
 @router.post("/auth/local/login")
-async def local_login(request: Request, body: LoginBody):
+async def local_login(request: Request, response: Response, body: LoginBody):
     if request.app.state.settings.auth_mode != "local":
         return error(404, "not_found", "Local login is disabled.")
     async with _db(request) as s, s.begin():
-        user = await local.authenticate(s, body.username, body.password)
+        user = await local.authenticate(s, body.username, body.password, device=sessions.device(request),
+                                        address=sessions.client_address(request))
         if user is None:
             return error(401, "bad_credentials", "Wrong user name or password.")
         if mfa.enabled(user):
             if not body.totp:
                 return error(401, "mfa_required", "This account has two-factor authentication on: send `totp`.")
+            await mfa.lock(s, user)
             try:
                 mfa.verify(vault.load_master_key(request.app.state.settings.master_key), user, body.totp)
             except mfa.MfaLocked as exc:
@@ -214,6 +240,7 @@ async def local_login(request: Request, body: LoginBody):
             except mfa.MfaError as exc:
                 return error(401, "bad_mfa_code", str(exc))
         sessions.login(request, user)
+        sessions.remember_device(request, response, user)
         return {"user": service.me(user, request.app.state.settings), "csrf_token": sessions.csrf_token(request)}
 
 
@@ -278,7 +305,7 @@ async def post_account(request: Request, body: AccountBody):
 
 
 @router.delete("/api/me/accounts/{slot}")
-async def delete_account(request: Request, slot: int):
+async def delete_account(request: Request, slot: SlotPath):
     async with _db(request) as s, s.begin():
         user = await _user(request, s)
         await service.delete_account(s, request.app.state.cluster, user, slot)
@@ -340,7 +367,7 @@ async def put_jira_account(request: Request, body: JiraAccountBody):
 # Notifications (BUILD_SPEC 15.3)
 
 @router.get("/api/me/notifications")
-async def get_notifications(request: Request, after: int | None = None):
+async def get_notifications(request: Request, after: BigInt | None = None):
     """Without `after`: the 50 newest, newest first. With it: newer ones, oldest first (polling)."""
     async with _db(request) as s:
         user = await _user(request, s, notice=False)
@@ -583,7 +610,7 @@ async def get_scope(request: Request, scope_id: str):
 
 
 @router.get("/api/scopes/{scope_id}/screenshots/{attachment_id}")
-async def get_screenshot(request: Request, scope_id: str, attachment_id: int):
+async def get_screenshot(request: Request, scope_id: str, attachment_id: IdPath):
     async with _db(request) as s:
         user = await _user(request, s)
         return screenshot_response(await service.get_screenshot(s, user, scope_id, attachment_id))
@@ -630,6 +657,12 @@ async def _event_stream(request: Request, task_id: uuid.UUID, last_id: int):
     # On shutdown an open log must not keep the server from stopping; the browser reconnects.
     while not request.app.state.stopping() and not await request.is_disconnected():
         async with _db(request) as s:
+            if time.monotonic() - checked >= STREAM_CHECK_SECONDS:
+                checked = time.monotonic()
+                user = await sessions.current_user(request, s)
+                task = await s.get(Task, task_id)
+                if user is None or not (task.user_id == user.id or user.is_admin):
+                    return
             rows = (await s.execute(
                 select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.id > last_id)
                 .order_by(TaskEvent.id).limit(500))).scalars().all()
@@ -690,7 +723,7 @@ async def admin_users(request: Request):
 @router.post("/api/admin/users", status_code=201)
 async def admin_create_user(request: Request, body: UserBody):
     async with _db(request) as s, s.begin():
-        await _user(request, s, admin=True)
+        await _admin_session(request, s)
         if request.app.state.settings.auth_mode != "local":
             return error(409, "oidc_mode", "With OIDC, users are created on their first login.")
         try:

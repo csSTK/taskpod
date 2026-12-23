@@ -99,8 +99,10 @@ async def last_event_time(session: AsyncSession, task_id: uuid.UUID, stage: str)
 
 
 async def users_with_queued_tasks(session: AsyncSession) -> list[uuid.UUID]:
+    """Users whose queued tasks may start; a disabled user's stay queued."""
     rows = await session.execute(
-        select(Task.user_id).where(Task.status == TaskStatus.QUEUED).distinct()
+        select(Task.user_id).join(User, User.id == Task.user_id)
+        .where(Task.status == TaskStatus.QUEUED, User.disabled_at.is_(None)).distinct()
     )
     return list(rows.scalars())
 

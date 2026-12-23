@@ -157,6 +157,8 @@ class Intake:
 
 def readiness(user: User, page: str) -> str | None:
     """Why a linked user cannot get a task yet, or None."""
+    if user.disabled_at is not None:
+        return "ask a Taskpod admin to enable your account."
     if user.accepted_notice_at is None:
         return "log in to Taskpod once and accept the usage notice."
     if not user.has_token:

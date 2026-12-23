@@ -431,6 +431,11 @@ class Worker:
             elif decision.action == "fail":
                 await self._merge_failed(s, task, decision.detail)
             elif decision.action == "fix":
+                owner = await s.get(User, task.user_id)
+                if owner.disabled_at is not None:  # the fix would run on their Claude account
+                    await self._merge_failed(s, task, f"{decision.detail}. Taskpod cannot fix that: the "
+                                                      "submitter's account is disabled")
+                    return
                 task.merge_state = MergeState.FIXING
                 task.merge_detail = decision.detail
                 await self._merge_event(s, task, decision.detail)
@@ -965,6 +970,8 @@ class Worker:
             if sc is None or sc.status not in ScopeStatus.BUSY:
                 return
             if sc.status == ScopeStatus.QUEUED:
+                if (await s.get(User, sc.user_id)).disabled_at is not None:
+                    return
                 if await self._scope_restart_backoff(s, sc):
                     return
                 running = await s.scalar(select(func.count()).select_from(ScopeSession).where(
