@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from taskpod.git.base import (CheckStatus, Commit, Comparison, Feedback, GitHostUnavailable, PullRequestSpec, PullRequestState,
                               PushRules, Release)
 from taskpod.k8s.cluster import SecretInfo
-from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, LABEL_TASK
+from taskpod.k8s.jobs import ANNOTATION_GIT_TOKEN_MINTED, ANNOTATION_TIME_LIMIT, LABEL_TASK
 from taskpod.k8s.watch import JobState, LogLine, PodState
 
 
@@ -42,6 +42,7 @@ class FakeCluster:
         self.user_secrets: dict[str, str] = {}
         self._runtime_classes = runtime_classes or []
         self.deleted_jobs: list[str] = []
+        self.deadlines_set: list[tuple[str, int]] = []
 
     # API used by the worker
 
@@ -54,7 +55,15 @@ class FakeCluster:
 
     async def create_job(self, manifest: dict) -> None:
         name = manifest["metadata"]["name"]
-        self.jobs.setdefault(name, FakeJob(manifest=manifest, state=JobState(name=name, uid=str(uuid.uuid4()))))
+        limit = manifest["metadata"].get("annotations", {}).get(ANNOTATION_TIME_LIMIT)
+        self.jobs.setdefault(name, FakeJob(manifest=manifest, state=JobState(
+            name=name, uid=str(uuid.uuid4()), started_at=utcnow(),
+            deadline_seconds=manifest.get("spec", {}).get("activeDeadlineSeconds"),
+            time_limit_seconds=int(limit) if limit else None)))
+
+    async def set_job_deadline(self, name: str, seconds: int) -> None:
+        self.deadlines_set.append((name, seconds))
+        self.jobs[name].state = replace(self.jobs[name].state, deadline_seconds=seconds)
 
     async def set_secret_owner(self, secret_name: str, job: JobState) -> None:
         self.secrets[secret_name].owner = job.uid

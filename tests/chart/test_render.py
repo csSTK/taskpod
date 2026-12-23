@@ -92,3 +92,12 @@ def test_quickstart_on_an_existing_cluster(tmp_path, has_calico, flag, ok, says)
     assert says in result.stdout + result.stderr
     if has_calico:
         assert "does not enforce" not in result.stdout
+
+
+@needs_helm
+def test_the_time_to_start_and_the_right_to_move_a_deadline():
+    assert '{name: TASKPOD_START_TIMEOUT_SECONDS, value: "1800"}' in render()
+    out = render("sandbox.startTimeoutSeconds=7200")
+    assert '{name: TASKPOD_START_TIMEOUT_SECONDS, value: "7200"}' in out
+    jobs = next(r for r in document(out, "Role", "taskpod-orchestrator").split("- apiGroups:") if '["jobs"]' in r)
+    assert '"patch"' in jobs

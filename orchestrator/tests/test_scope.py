@@ -77,7 +77,9 @@ def test_scope_job_is_read_only_and_named_apart():
     env = {e["name"]: e.get("value") for e in container["env"]}
     assert env["TASKPOD_PIPELINE"] == "scope" and env["TASKPOD_MAX_TURNS"] == "40"
     assert container["image"] == settings.runner_image
-    assert m["spec"]["activeDeadlineSeconds"] == settings.scope_timeout_seconds
+    assert m["spec"]["activeDeadlineSeconds"] == settings.start_timeout_seconds + settings.scope_timeout_seconds
+    assert m["metadata"]["annotations"][jobs.ANNOTATION_TIME_LIMIT] == str(settings.scope_timeout_seconds)
+    assert "TASKPOD_TIME_LIMIT_SECONDS" not in env  # nothing to save: the Job's deadline ends a turn
 
 
 # Worker: one Job per agent turn

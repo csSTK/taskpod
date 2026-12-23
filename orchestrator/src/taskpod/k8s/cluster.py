@@ -97,6 +97,11 @@ class Cluster:
             raise
         return job_state_from(obj)
 
+    async def set_job_deadline(self, name: str, seconds: int) -> None:
+        """activeDeadlineSeconds may change while the Job runs; it counts from the Job's start."""
+        await self._call(self._batch.patch_namespaced_job, name, self.sandbox_ns,
+                         {"spec": {"activeDeadlineSeconds": seconds}})
+
     async def get_pod(self, job_name: str) -> PodState | None:
         pods = await self._call(
             self._core.list_namespaced_pod, self.sandbox_ns, label_selector=f"job-name={job_name}"

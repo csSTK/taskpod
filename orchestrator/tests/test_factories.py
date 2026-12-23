@@ -110,7 +110,7 @@ def test_job_runs_the_factory_pipeline_with_its_image_and_timeout():
     assert env["TASKPOD_PIPELINE"] == "factory" and env["TASKPOD_FACTORY"] == "speckit"
     assert json.loads(env["TASKPOD_FACTORY_MANIFEST"]) == MANIFEST
     assert m["spec"]["template"]["spec"]["containers"][0]["image"] == "reg.io/speckit:1"
-    assert m["spec"]["activeDeadlineSeconds"] == 7200
+    assert m["spec"]["activeDeadlineSeconds"] == 1800 + 7200
 
 
 def test_job_without_an_inline_manifest_leaves_it_to_the_image():

@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -696,8 +697,8 @@ class Worker:
                 timeout = self.settings.timeout_for(task.pipeline)
                 if task.status == TaskStatus.STARTING and not saved:  # never seen running
                     await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
-                                       f"The sandbox pod was not seen running within the time limit of {timeout} seconds."
-                                       f"{await self._last_pending_note(s, task)}")
+                                       "The sandbox pod was not seen running before its Job's deadline."
+                                       f"{await self._last_pending_note(s, task, job)}")
                     return
                 await self._time_limit(s, task, saved, f"The task ran longer than {timeout} seconds")
                 return
@@ -716,8 +717,47 @@ class Worker:
                 await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR,
                                    f"The runner image could not be pulled: {pod.waiting_reason}")
                 return
+            if task.status == TaskStatus.STARTING and (why := self._not_started(job, pod)):
+                await self._finish(s, task, TaskStatus.FAILED, FailureReason.POD_ERROR, why)
+                return
 
+            await self._set_deadline(job, pod)
             await self._refresh_git_token(task)
+
+    # The time limit counts from the start of the runner container; before it the pod has
+    # start_timeout_seconds for scheduling and the image pull. A Job of an older release (no
+    # time_limit_seconds) keeps the deadline it was created with, which its runner knows too.
+
+    def _not_started(self, job, pod) -> str | None:
+        """Why the sandbox failed when its pod has used up its time to start, else None."""
+        allowed = self.settings.start_timeout_seconds
+        if (job.time_limit_seconds is None or job.started_at is None or job.succeeded
+                or pod is not None and (pod.started or pod.terminated)
+                or now() < job.started_at + timedelta(seconds=allowed)):
+            return None
+        if pod is None:
+            state = "Kubernetes created no pod"
+        else:
+            state = pod.waiting_reason or pod.phase
+            if pod.pending_message:
+                state += f": {pod.pending_message[:300]}"
+        return f"The sandbox pod did not start within {allowed} seconds. Last state: {state}"
+
+    async def _set_deadline(self, job, pod) -> None:
+        """Moves the Job's deadline to the container's start plus the time limit. Until that works,
+        the Job keeps its first deadline (time to start plus time limit)."""
+        if (job.time_limit_seconds is None or job.started_at is None or job.succeeded or job.failed_reason
+                or pod is None or pod.terminated or pod.started_at is None):
+            return
+        waited = max(math.ceil((pod.started_at - job.started_at).total_seconds()), 0)
+        seconds = waited + job.time_limit_seconds
+        if seconds == job.deadline_seconds:
+            return
+        try:
+            await self.cluster.set_job_deadline(job.name, seconds)
+        except Exception as exc:  # the next tick tries again
+            log.warning("setting a Job's deadline failed",
+                        extra={"job": job.name, "error": f"{type(exc).__name__}: {exc}"[:500]})
 
     async def _note_pending(self, s: AsyncSession, task: Task, pod) -> None:
         """Says in the task's log why its pod does not start; again only when the reason changes."""
@@ -735,8 +775,8 @@ class Worker:
             TaskEvent.task_id == task.id, TaskEvent.stage == STAGE_ORCHESTRATOR, TaskEvent.at >= since,
             TaskEvent.line.startswith(PENDING_EVENT)).order_by(TaskEvent.id.desc()).limit(1))
 
-    async def _last_pending_note(self, s: AsyncSession, task: Task) -> str:
-        since = now() - timedelta(seconds=self.settings.timeout_for(task.pipeline))  # this attempt's Job
+    async def _last_pending_note(self, s: AsyncSession, task: Task, job) -> str:
+        since = job.started_at or now() - timedelta(seconds=self.settings.timeout_for(task.pipeline))
         line = await self._last_pending(s, task, since)
         return f" Last state:{line.removeprefix(PENDING_EVENT)}" if line else ""
 
@@ -1264,6 +1304,10 @@ class Worker:
                 await self._end_scope_turn(s, sc, error=f"The agent's sandbox failed: {job.failed_reason}")
             elif pod is not None and pod.waiting_reason in IMAGE_ERRORS:
                 await self._end_scope_turn(s, sc, error=f"The runner image could not be pulled: {pod.waiting_reason}")
+            elif why := self._not_started(job, pod):
+                await self._end_scope_turn(s, sc, error=why)
+            else:
+                await self._set_deadline(job, pod)
 
     async def _start_scope_turn(self, s: AsyncSession, sc: ScopeSession) -> None:
         if not self.settings.repo_allowed(sc.repo):

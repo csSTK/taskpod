@@ -192,7 +192,8 @@ warning, and the agent is told not to change LFS files and to name what it could
 | `factories` | `{}` | Installed factories: image, timeout, limit, manifest ([docs/factories.md](docs/factories.md)) |
 | `git.repoReleases` | `{}` | Per repository: how admins release it (`promote` or `tag`), see [Merging and releases](#merging-and-releases) |
 | `sandbox.runtimeClass` | `auto` | `auto` prefers Kata, then gVisor. Also accepts a RuntimeClass name or `none` |
-| `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework) |
+| `sandbox.timeoutSeconds` | `3600` | Hard limit per task (`waveworkTimeoutSeconds` for wavework), counted from the start of its container |
+| `sandbox.startTimeoutSeconds` | `1800` | How long a pod may take to start (scheduling, image pull) before its task fails with the reason. Raise it when tasks queue for a busy cluster. Custom runner images built from an older release count the time limit from the Job's creation until they are rebuilt |
 | `sandbox.maxParallelPerUser` | `2` | Running tasks per user (`waveworkMaxParallelPerUser`: 1) |
 | `sandbox.repoImages` | `{}` | Per `"owner/name"`: the image its tasks run in, e.g. a toolchain image |
 | `sandbox.env`, `sandbox.repoEnv` | `{}` | Extra environment variables for task pods, for all repositories or per `"owner/name"` (wins over `env`). Not secret. Taskpod's own names (`TASKPOD_*`, `ANTHROPIC_*`, `CLAUDE_CODE_*`, proxy variables, `HOME`, `PATH`) are rejected. See [Tests with a database](#tests-with-a-database) |

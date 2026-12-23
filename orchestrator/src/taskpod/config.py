@@ -339,6 +339,8 @@ class Settings:
     task_timeout_seconds: int = 3600
     wavework_timeout_seconds: int = 3600
     scope_timeout_seconds: int = 900
+    # How long a pod may take to start (scheduling, image pull) before its time limit begins.
+    start_timeout_seconds: int = 1800
     scope_max_turns: int = 40
     scope_max_parallel_per_user: int = 1
     max_turns: int = 80
@@ -475,6 +477,7 @@ class Settings:
             task_timeout_seconds=_int(env, "TASKPOD_TASK_TIMEOUT_SECONDS", 3600),
             wavework_timeout_seconds=_int(env, "TASKPOD_WAVEWORK_TIMEOUT_SECONDS", 3600),
             scope_timeout_seconds=_int(env, "TASKPOD_SCOPE_TIMEOUT_SECONDS", 900),
+            start_timeout_seconds=_int(env, "TASKPOD_START_TIMEOUT_SECONDS", 1800),
             scope_max_turns=_int(env, "TASKPOD_SCOPE_MAX_TURNS", 40),
             max_turns=_int(env, "TASKPOD_MAX_TURNS", 80),
             max_parallel_per_user=_int(env, "TASKPOD_MAX_PARALLEL_PER_USER", 2),
