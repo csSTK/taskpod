@@ -443,7 +443,9 @@ there.
 ## Operations
 
 - **Metrics:** `/metrics` (Prometheus) serves tasks by status, queue length, failures by reason, and
-  task duration.
+  task duration. Scrape the Service inside the cluster (`http://taskpod.<namespace>:8080/metrics`);
+  there it needs no login. Through the Ingress it needs an API token
+  (`Authorization: Bearer tp_...`).
 - **Logs:** structured JSON on stdout. Audit lines carry `"audit": true`; they record task
   submissions, tokens saved or deleted, cancels, user creation and two-factor changes (turned on or
   off, recovery codes used or renewed, lockouts).

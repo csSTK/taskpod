@@ -820,7 +820,7 @@ A failed check stops the install with a readable message naming the check and th
 
 - Orchestrator logs structured JSON to stdout.
 - Pod logs are streamed into `task_events` after redaction.
-- `/metrics` in Prometheus format: tasks by status, task duration histogram, queue length, failures by reason. Per attempt (`task_attempts`): histograms `taskpod_attempt_duration_seconds` and `taskpod_attempt_turns` (labels `pipeline`, `end_reason`), counters `taskpod_attempt_api_equivalent_cost_usd` and `taskpod_attempt_tokens` (`kind`), all recorded when an attempt ends, and the gauge `taskpod_attempts_last_30d` (`pipeline`, `end_reason`) from Postgres at scrape time.
+- `/metrics` in Prometheus format, without login inside the cluster (`http://taskpod.<namespace>:8080/metrics`). A request that comes through the Ingress or another proxy (it names the public host, or has `X-Forwarded-For`) needs a login or an API token, else 401. It serves tasks by status, task duration histogram, queue length, failures by reason. Per attempt (`task_attempts`): histograms `taskpod_attempt_duration_seconds` and `taskpod_attempt_turns` (labels `pipeline`, `end_reason`), counters `taskpod_attempt_api_equivalent_cost_usd` and `taskpod_attempt_tokens` (`kind`), all recorded when an attempt ends, and the gauge `taskpod_attempts_last_30d` (`pipeline`, `end_reason`) from Postgres at scrape time.
 - Audit lines (who submitted what, token saved or deleted, admin actions) go to the same log with `audit=true`.
 
 ---
