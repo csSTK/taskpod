@@ -15,7 +15,7 @@ case "$1" in
              [ -f /tmp/fake-epic ] && [ "$2" = "$(cat /tmp/fake-epic)" ] || exit 1
              status="$(cat /tmp/fake-epic-status 2>/dev/null || echo open)"
              jq -cn --arg id "$2" --arg s "$status" '[{id:$id,title:"Discount epic",status:$s,issue_type:"epic"}]' ;;
-  # `list --parent <epic> --all --brief --limit 0 --json`, shaped like beads 1.3.4's output.
+  # `list --parent <epic> --all --brief --limit 0 --json`, shaped like the output of beads 1.4.2.
   # FAKE_BD_LIST=fail-later: fails once a next-task session has run.
   list)      [ "${FAKE_BD_LIST:-}" != fail-later ] || [ ! -f /out/nt-open-kids ] || { echo "database is locked" >&2; exit 1; }
              if [ -d "$store" ]; then
