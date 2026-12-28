@@ -567,3 +567,13 @@ def test_closed_epic_whose_push_is_missing_keeps_its_commits(sandbox):
     proc, result = run(sandbox, nt="unpushed")
     assert result["result"] == "stopped" and "were not pushed" in result["summary"], proc.stdout + proc.stderr
     assert git("--git-dir", str(sandbox / "remote" / "repo.git"), "show", f"{result['partial_branch']}:one.txt") == "one"
+
+
+@needs_image
+def test_unreadable_tracker_reports_the_error_of_bd(sandbox):
+    install_wavework(sandbox)
+    _, result = run(sandbox, extra_env={"FAKE_BD_SHOW": "skew"})
+    assert result["result"] == "error"
+    assert "bd could not read the epic" in result["summary"]
+    assert "schema version mismatch: database is at v74" in result["summary"]
+    assert "does not exist" not in result["summary"]
