@@ -239,7 +239,7 @@ stop_run() {
 }
 
 run_wavework() {
-  local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models
+  local origin="$WORKDIR/origin.git" base_sha new_sha epic marker questions models bd_error
 
   # 1. Bare copy of the base branch as origin, and the working clone from it. When the attempt
   #    continues earlier work (START_BRANCH, entrypoint.sh), the local origin's base branch is that
@@ -341,8 +341,14 @@ answer instead of an option."
       ;;
     *) finish error "" "text-to-task ended without an epic or questions. ${SUMMARY}" ;;
   esac
-  if ! [[ "$epic" =~ ^[A-Za-z0-9._-]+$ ]] || ! bd show "$epic" >/dev/null 2>&1; then
-    finish error "" "text-to-task reported an epic that does not exist: ${epic}"
+  [[ "$epic" =~ ^[A-Za-z0-9._-]+$ ]] || finish error "" "text-to-task reported an epic that does not exist: ${epic}"
+  if ! bd show "$epic" > "$WORKDIR/bd-show.out" 2>&1; then
+    # Only "not found" means a wrong id. Anything else (an unreadable database) is bd's own error.
+    bd_error="$(grep -v -E '^(Warning|Hint):|^[[:space:]]*$' "$WORKDIR/bd-show.out" | tail -n 1 | cut -c1-300 || true)"
+    case "$bd_error" in
+      ""|*"not found"*) finish error "" "text-to-task reported an epic that does not exist: ${epic}" ;;
+      *) finish error "" "bd could not read the epic ${epic}: ${bd_error}" ;;
+    esac
   fi
   log "epic ${epic}"
   close_committed_beads "$origin"

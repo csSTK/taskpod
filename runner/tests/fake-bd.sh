@@ -8,7 +8,9 @@ echo "bd $*" >> /out/bd-calls
 store=/tmp/fake-bd
 case "$1" in
   bootstrap) [ "${FAKE_BD_BOOTSTRAP:-ok}" = ok ] || exit 1; echo "Synced database" ;;
-  show)      if [ -d "$store" ]; then
+  # FAKE_BD_SHOW=skew: the tracker was migrated by a newer beads version.
+  show)      [ "${FAKE_BD_SHOW:-}" != skew ] || { echo "Error: schema version mismatch: database is at v74, binary knows up to v66" >&2; echo "Hint: upgrade bd" >&2; exit 1; }
+             if [ -d "$store" ]; then
                [ -f "$store/$2.json" ] || exit 1
                jq -c '[.]' "$store/$2.json"; exit 0
              fi
