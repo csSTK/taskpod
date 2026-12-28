@@ -343,7 +343,7 @@ BUILD_SPEC 10.5 and 10.6: the task page of a wavework task shows waves, beads an
   - Review rounds go back to the implementer with `SendMessage` `{"to": <agentId>}`.
   - next-task commits each child as `<child title> (<child-id>)` (next-task step 6), closes with
     `bd close <id> "<reason>"` and blocks with `bd update <id> --status blocked`.
-  - beads 1.3.4 (`taskpod-runner-wavework`): `bd list --parent <epic> --all --brief --limit 0 --json`
+  - beads 1.4.2 (`taskpod-runner-wavework`): `bd list --parent <epic> --all --brief --limit 0 --json`
     returns an array of `{id, title, status, dependencies: [{depends_on_id, type}]}`; `blocks`
     dependencies order the waves. Without `--all` closed children are left out, without `--limit 0`
     at most 50.
@@ -1451,3 +1451,15 @@ Replaces the earlier rule that image pull time counts against the limit.
 - **30 minutes to start, then `pod_error` with the pending reason.** Busy small clusters and autoscaling need more than a
   few minutes. Where pods queue longer for other tasks, raise `sandbox.startTimeoutSeconds`.
 - **Chat turns get no `TASKPOD_TIME_LIMIT_SECONDS`:** they save nothing, so stopping them early would only cost time.
+
+## The wavework runner has beads 1.4.2 (2026-12-28)
+
+Replaces beads 1.3.4 in `taskpod-runner-wavework`.
+
+- **A tracker migrated by beads 1.4 is unreadable for 1.3.** The 1.4 line moves the database from schema v66 to v74, one
+  way. Once someone pushes a migrated tracker, 1.3.4 fails on every read: text-to-task got by with
+  `--ignore-schema-skew`, but the runner's own `bd show <epic>` did not, so each task failed with "text-to-task reported
+  an epic that does not exist" after the planning session was paid for.
+- **1.4.2 also takes trackers that are still on v66.** `bd bootstrap` migrates its fresh clone, and the push after a
+  successful run publishes the migrated tracker. From then on every other clone of that repository needs beads 1.4 too:
+  `bd dolt pull` with the old version first, then the upgrade.
