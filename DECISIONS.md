@@ -1022,9 +1022,12 @@ Decided with the project owner:
 - wavework closes beads before the PR is reviewed. That is accepted for now.
 - On failure or `needs_input`, beads are not pushed.
 - A failed `bd dolt push` only logs a warning, because the code is already pushed.
-- A push that is refused because someone else pushed first pulls and pushes again (2026-12-23). `bd dolt pull`
-  merges most changes itself. Where it gives up (both sides changed a bead's notes), the published version wins
-  (`--strategy theirs`): a run must not overwrite what others already see, and its other changes still get through.
+- A push that is refused because someone else pushed first merges and pushes again (2026-12-23), through
+  `runner/beads-sync.mjs` since 2026-12-29. Two runs can give one ID to different beads (`<epic>.<n>` is counted
+  per clone): this run's bead then gets a new ID. Before, `--strategy theirs` dropped it and mixed its labels into
+  the published bead. When both sides changed the same bead, the published version still wins, and this run's
+  close and new note lines are applied on top. The script is a copy of wavework's
+  `templates/scripts/beads-sync.mjs`: the runner cannot rely on the version a repository has installed.
 
 What this needs from GitHub: the App needs write access to `refs/dolt/data` and
 `__dolt_remote_info__`. The planned ruleset that limits the App to `claude/**` has to allow

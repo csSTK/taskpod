@@ -20,7 +20,7 @@ IMAGE = os.environ.get("TASKPOD_TEST_RUNNER_IMAGE", "taskpod-runner:dev")
 # "tree" (default): run this checkout's entrypoint.sh, wavework.sh and jq files in the image, so
 # the tests cover the working tree without a rebuild. "image": the image's own copies.
 SCRIPTS = os.environ.get("TASKPOD_TEST_RUNNER_SCRIPTS", "tree")
-LIB_FILES = ("condense.jq", "waves.jq", "result.jq", "resets.jq", "usage.jq", "wavework.sh", "factory.sh")
+LIB_FILES = ("condense.jq", "waves.jq", "result.jq", "resets.jq", "usage.jq", "wavework.sh", "factory.sh", "beads-sync.mjs")
 
 
 def map_result(fixture: str) -> tuple[str, str]:

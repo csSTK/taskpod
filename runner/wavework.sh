@@ -31,20 +31,18 @@ bd_quiet() {
 }
 
 # push_beads: publishes the beads. Another task or a person may have pushed theirs since this run
-# fetched them; the push is refused until those are merged in. bd merges most of it by itself. It
-# gives up where both sides changed, for example, the notes of one bead; then the version already
-# published wins, so that the rest of this run's changes are not lost with it.
+# fetched them; the push is refused until those are merged in. beads-sync.mjs (kept in step with
+# wavework's templates/scripts/beads-sync.mjs) does that without losing a bead: when both sides gave
+# one ID to different beads, this run's bead gets a new ID; when both changed the same bead, the
+# published version wins and this run's close and notes are applied on top.
 push_beads_once() {
-  bd_quiet dolt push && return 0
-  log "beads not pushed; merging the published ones first"
-  if ! bd_quiet dolt pull; then
-    grep -qi 'conflict' "$WORKDIR/bd.out" || return 1
-    log "warning: a bead was changed here and elsewhere; keeping the published version of it"
-    bd_quiet dolt pull --strategy theirs || return 1
-  fi
-  bd_quiet dolt push
+  local out="$WORKDIR/bd.out" status=0 line
+  net "$BD_TIMEOUT" node "$LIB_DIR/beads-sync.mjs" push --published-wins \
+    --since "$BEADS_SINCE" > "$out" 2>&1 || status=$?
+  while IFS= read -r line; do log "$line"; done < <(grep '^beads-sync: ' "$out")
+  return "$status"
 }
-push_beads() { BD_TIMEOUT=300 RETRY_ATTEMPTS=6 retry push_beads_once; }  # 6 tries, 75 s of pauses
+push_beads() { BD_TIMEOUT=600 RETRY_ATTEMPTS=6 retry push_beads_once; }  # 6 tries, 75 s of pauses
 
 # wave_beads <epic>: prints the epic and its children (title, status, blocking dependencies) as
 # TASKPOD_WAVEWORK lines for the task page's wave view (BUILD_SPEC 10.6). Best effort: never fails.
@@ -292,6 +290,7 @@ pull request after this run."
   step beads "Bootstrap beads"
   git config beads.role maintainer
   log "bootstrapping beads"
+  BEADS_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"  # what changed after this is this run's work (push_beads)
   if ! retry bd_quiet bootstrap --non-interactive; then
     finish error "" "bd bootstrap failed"
   fi

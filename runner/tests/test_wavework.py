@@ -95,16 +95,50 @@ def test_epic_is_pushed_to_the_work_branch_only(sandbox):
 
 
 @needs_image
-@pytest.mark.parametrize("push, pulls", [
+@pytest.mark.parametrize("push, merge", [
     ("behind", ["bd dolt pull"]),
-    ("conflict", ["bd dolt pull", "bd dolt pull --strategy theirs"]),
+    ("conflict", ["bd vc merge origin/main --strategy theirs", "bd dolt pull"]),
 ])
-def test_beads_pushed_by_someone_else_are_merged_first(sandbox, push, pulls):
+def test_beads_pushed_by_someone_else_are_merged_first(sandbox, push, merge):
     install_wavework(sandbox)
     proc, result = run(sandbox, extra_env={"FAKE_BD_PUSH": push})
     assert result["result"] == "ok", proc.stdout + proc.stderr
-    assert bd_calls(sandbox)[-len(pulls) - 2:] == ["bd dolt push", *pulls, "bd dolt push"]
+    calls = bd_calls(sandbox)
+    assert calls[-len(merge) - 1:] == [*merge, "bd dolt push"]
+    assert calls.count("bd dolt push") == 2  # refused, then accepted
     assert "bd dolt push failed" not in proc.stdout
+
+
+# Two clones of one database, with the image's real bd. Both number a new child of the same epic
+# <epic>.1, and both change the same task.
+COLLISION = r"""
+set -euo pipefail
+export HOME=/tmp/h BD_NON_INTERACTIVE=1; mkdir -p "$HOME" /tmp/a; cd /tmp/a
+git config --global user.name t; git config --global user.email t@example.invalid; git init -q
+bd init --prefix t --non-interactive >/dev/null 2>&1
+bd dolt remote add origin file:///tmp/shared >/dev/null 2>&1
+epic="$(bd create Standing -t epic --silent 2>/dev/null)"; task="$(bd create Task --silent 2>/dev/null)"
+bd dolt push >/dev/null 2>&1; cp -r /tmp/a /tmp/b
+since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+bd create "from a" --parent "$epic" -l model:sonnet --silent >/dev/null 2>&1
+bd update "$task" --append-notes "note from a" >/dev/null 2>&1; bd dolt push >/dev/null 2>&1
+sleep 1.1; cd /tmp/b
+bd create "from b" --parent "$epic" -l model:haiku --silent >/dev/null 2>&1
+bd close "$task" --reason "Done in abc" >/dev/null 2>&1
+node /usr/local/lib/taskpod/beads-sync.mjs push --published-wins --since "$since" >&2
+cd /tmp/a; bd dolt pull >/dev/null 2>&1; bd export --all 2>/dev/null
+"""
+
+
+@needs_image
+def test_beads_with_the_same_id_all_survive(sandbox):
+    """Real bd: before beads-sync.mjs, `--strategy theirs` dropped this run's bead and its close."""
+    proc, _ = run_entrypoint(sandbox, "unused", image=IMAGE, command=COLLISION)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    beads = {b["title"]: b for b in map(json.loads, proc.stdout.splitlines()) if "title" in b}
+    assert set(beads) == {"Standing", "Task", "from a", "from b"}
+    assert beads["from a"]["labels"] == ["model:sonnet"] and beads["from b"]["labels"] == ["model:haiku"]
+    assert beads["Task"]["status"] == "closed" and "note from a" in beads["Task"]["notes"]
 
 
 @needs_image
