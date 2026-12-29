@@ -35,12 +35,17 @@ case "$1" in
                [ "$(jq -r .status "$store/$dep.json" 2>/dev/null || echo closed)" = closed ] || exit 1
              done
              jq -c '.status = "closed"' "$store/$2.json" > "$store/$2.next" && mv "$store/$2.next" "$store/$2.json" ;;
+  # For beads-sync.mjs: no bead differs; a merge with BEADS_DIR set is its rehearsal on a copy.
+  diff)      echo "[]" ;;
+  where)     jq -cn --arg p "${BEADS_DIR:-$PWD/.beads}" '{path: $p}' ;;
+  export)    : > "${!#}" ;;
+  vc)        [ -n "${BEADS_DIR:-}" ] || touch /out/bd-merged ;;
   dolt)      [ "${FAKE_BD_PUSH:-}" != hang ] || { touch /out/claude-started; sleep 600; }
              # FAKE_BD_PUSH=behind: someone else pushed first, so a pull has to come before the push.
-             # FAKE_BD_PUSH=conflict: and that pull needs a strategy.
+             # FAKE_BD_PUSH=conflict: and that pull conflicts until the published side was merged.
              case "$2:${FAKE_BD_PUSH:-}" in
                push:behind|push:conflict) [ -f /out/bd-pulled ] || { echo "hint: 'dolt pull ...') before pushing again."; exit 1; } ;;
-               pull:conflict) [ "${3:-}" = --strategy ] || { echo "Error: merge conflicts in issues require operator resolution"; exit 1; } ;;
+               pull:conflict) [ -f /out/bd-merged ] || { echo "Error: merge conflicts in issues require operator resolution"; exit 1; } ;;
              esac
              [ "$2" != pull ] || touch /out/bd-pulled
              echo "$2 complete." ;;

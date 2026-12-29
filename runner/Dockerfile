@@ -58,7 +58,7 @@ RUN set -eu; \
 USER root
 RUN ln -s /home/runner/.local/bin/claude /usr/local/bin/claude
 
-COPY condense.jq waves.jq result.jq resets.jq usage.jq wavework.sh factory.sh /usr/local/lib/taskpod/
+COPY condense.jq waves.jq result.jq resets.jq usage.jq wavework.sh factory.sh beads-sync.mjs /usr/local/lib/taskpod/
 # Factory packages (docs/factories.md) go into /usr/local/lib/taskpod/factories/<name>/; the
 # example factory ships with the image.
 COPY factories/ /usr/local/lib/taskpod/factories/
